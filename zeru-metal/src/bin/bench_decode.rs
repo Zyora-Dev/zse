@@ -9,6 +9,10 @@ use zeru_metal::attention::BEST_THREADS_PER_GROUP as ATTN_T;
 use zeru_metal::matmul::BEST_THREADS_PER_GROUP as Q4_T;
 use zeru_metal::*;
 
+// K/V projection weights are allocated but not dispatched: this benchmark
+// measures decode against a pre-filled KV cache, so only Q is projected.
+// They are kept so the resident footprint matches a real run.
+#[allow(dead_code)]
 struct Layer {
     // Attention projections, Q4.
     wq: Buffer,
@@ -157,7 +161,7 @@ fn main() {
         .unwrap();
     let btable: Vec<u32> = (0..max_pages).collect();
     let b_table = d.buffer_from(&btable, Storage::Shared).unwrap();
-    let b_lens = d.buffer_from(&vec![ctx], Storage::Shared).unwrap();
+    let b_lens = d.buffer_from(&[ctx], Storage::Shared).unwrap();
 
     let eps = 1e-6f32;
     let kv_mb = kv_elems as f64 * 2.0 * 2.0 * n_layers as f64 / 1e6;

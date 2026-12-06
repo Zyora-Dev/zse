@@ -8,6 +8,9 @@
 use zeru_metal::attention::BEST_THREADS_PER_GROUP as ATTN_T;
 use zeru_metal::*;
 
+// Indices walk several parallel arrays, so the loop variable is the
+// point rather than an accident.
+#[allow(clippy::needless_range_loop)]
 fn main() {
     let d = Device::new().unwrap();
     let lib = d.compile(PAGED_ATTENTION_SRC).unwrap();

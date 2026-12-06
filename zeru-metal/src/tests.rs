@@ -1,3 +1,11 @@
+//! Metal backend tests.
+//!
+//! Several loops index parallel arrays by position (GPU output against a
+//! CPU reference, expert ids against their slots), so the index is the
+//! point rather than an accident.
+#![allow(clippy::needless_range_loop)]
+#![allow(clippy::too_many_arguments)]
+
 //! Does the hand-written Objective-C bridge actually work?
 //!
 //! These run real kernels on the real GPU. A bridge bug here would show up
@@ -275,7 +283,6 @@ struct AttnCase {
     v: Vec<f32>,
     block_table: Vec<u32>,
     seq_lens: Vec<u32>,
-    n_pages: usize,
 }
 
 fn build_case(
@@ -341,7 +348,6 @@ fn build_case(
         v,
         block_table,
         seq_lens: lens.to_vec(),
-        n_pages,
     }
 }
 

@@ -124,7 +124,7 @@ impl Device {
         if bytes == 0 {
             return Err("zero-length buffer".into());
         }
-        if (ptr as usize) % 16384 != 0 {
+        if !(ptr as usize).is_multiple_of(16384) {
             return Err(format!(
                 "pointer {ptr:p} is not 16 KB aligned; \
 newBufferWithBytesNoCopy requires page alignment"

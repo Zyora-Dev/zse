@@ -129,7 +129,7 @@ fn main() {
     let p_q4 = d.pipeline(&lib_q4, "q4_mlx_matvec").unwrap();
     let p_norm = d.pipeline(&lib_dec, "rmsnorm").unwrap();
     let p_router = d.pipeline(&lib_dec, "router_topk").unwrap();
-    let p_swiglu = d.pipeline(&lib_dec, "swiglu").unwrap();
+    let _p_swiglu = d.pipeline(&lib_dec, "swiglu").unwrap();
     let p_accum = d.pipeline(&lib_dec, "accum_scaled").unwrap();
     let p_cast = d.pipeline(&lib_dec, "cast_f32_f16").unwrap();
     let p_attn = d.pipeline(&lib_attn, "paged_attention").unwrap();
@@ -190,10 +190,10 @@ fn main() {
     let kn = d.new_buffer(kvdim * 2, Storage::Shared).unwrap();
     let attn_out = d.new_buffer(qdim * 2, Storage::Shared).unwrap();
     let proj = d.new_buffer(dm * 4, Storage::Shared).unwrap();
-    let gate_f32 = d.new_buffer(ffn * 4, Storage::Shared).unwrap();
-    let up_f32 = d.new_buffer(ffn * 4, Storage::Shared).unwrap();
-    let act = d.new_buffer(ffn * 2, Storage::Shared).unwrap();
-    let down_f32 = d.new_buffer(dm * 4, Storage::Shared).unwrap();
+    let _gate_f32 = d.new_buffer(ffn * 4, Storage::Shared).unwrap();
+    let _up_f32 = d.new_buffer(ffn * 4, Storage::Shared).unwrap();
+    let _act = d.new_buffer(ffn * 2, Storage::Shared).unwrap();
+    let _down_f32 = d.new_buffer(dm * 4, Storage::Shared).unwrap();
     let rlogits = d.new_buffer(cfg.n_experts * 4, Storage::Shared).unwrap();
     let sel_e = d.new_buffer(cfg.n_active * 4, Storage::Shared).unwrap();
     let sel_w = d.new_buffer(cfg.n_active * 4, Storage::Shared).unwrap();
@@ -247,9 +247,10 @@ fn main() {
         .unwrap();
 
         let t_tok = std::time::Instant::now();
+        #[allow(unused_assignments)]
         let mut t_attn = 0.0f64;
         let mut t_moe = 0.0f64;
-        let mut t_cpu = 0.0f64;
+        let _t_cpu = 0.0f64;
         let cb0 = d.command_buffer();
         let e = cb0.encoder();
 
@@ -277,7 +278,7 @@ fn main() {
             eprintln!("after embed:  mean {mean:+.5} std {sd:.5}");
             eprintln!(
                 "  first 6: {:?}",
-                &v[..6]
+                v[..6]
                     .iter()
                     .map(|x| (x * 1e6).round() / 1e6)
                     .collect::<Vec<_>>()

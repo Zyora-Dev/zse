@@ -10,6 +10,3 @@ zeru-format = { path = "../zeru-format" }
 [[bin]]
 name = "zeruc"
 path = "src/main.rs"
-
-[profile.release]
-opt-level = 3

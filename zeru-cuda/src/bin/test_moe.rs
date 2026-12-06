@@ -86,6 +86,9 @@ fn make_q4(rows: usize, cols: usize, group: usize, rng: &mut u64) -> Q4 {
     Q4 { words, scales, biases, deq }
 }
 
+// Indices walk several parallel arrays, so the loop variable is the
+// point rather than an accident.
+#[allow(clippy::needless_range_loop)]
 fn main() {
     // OLMoE layer shape, all 64 experts stacked as the real model holds them.
     let (dm, ffn, ne, na, group) = (2048usize, 1024usize, 64usize, 8usize, 64usize);

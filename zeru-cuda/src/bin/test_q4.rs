@@ -45,6 +45,9 @@ fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
 }
 
+// Indices walk several parallel arrays, so the loop variable is the
+// point rather than an accident.
+#[allow(clippy::needless_range_loop)]
 fn main() {
     let d = Device::new(0).expect("device");
     let m = d.load_module(PTX.as_bytes()).expect("load q4 ptx");

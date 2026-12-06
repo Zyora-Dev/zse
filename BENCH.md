@@ -1,3 +1,30 @@
+# Zeru measurements
+
+Every number here was measured on the stated hardware. Where a figure was
+later found wrong it is corrected in place and the error recorded, because
+the mistakes have been as instructive as the results.
+
+## Corrections, newest first
+
+| Claim | Reality | Cause |
+|---|---|---|
+| Qwen3 expert cost 962 MB/token | **1019 MB** | omitted biases; MLX is asymmetric |
+| MoE kernels at 114 GB/s, 88% of roofline | **35.5 GB/s on real weights** | benchmark buffers filled with one repeated value, which the GPU caches |
+| Remaining CUDA gap is CPU encoding | **encoding is 1%** | attributed by subtraction instead of measurement |
+| CUDA graphs will give ~40% | **7.3%** | extrapolated from one isolated launch; back-to-back launches pipeline |
+| Attention limited by threadgroup count | **limited by threadgroup memory** | 16 KB of reduction slots allowed only 2 blocks per core |
+| Speculative expert prefetch will help | **slower** | the experts it predicted were already resident |
+
+Rules adopted as a result, and now followed throughout:
+
+1. Never benchmark with buffers full of a repeated value. Use real weights.
+2. Never attribute cost by subtracting one measurement from another.
+3. Any figure above the measured roofline is cache, not speed.
+4. End-to-end throughput is the result; component timings only decide what
+   to work on next.
+
+---
+
 # Measurements — M5, 16 GB, 2026-12-06
 
 All numbers measured on this machine. Where something is modeled rather than
@@ -334,8 +361,13 @@ already written; the quantised matmul kernel is where the larger win is.
 # Q4 expert matmul (2026-12-06)
 
 The kernel that actually dominates MoE decode: 8 active experts x 3
-matrices x 48 layers = **962 MB of weights read per token** for
+matrices x 48 layers = **1019 MB of weights read per token** for
 Qwen3-30B-A3B. Attention reads a fraction of that.
+
+(This section originally said 962 MB, which counted scales but not
+biases. The MLX format is asymmetric and always carries both. Every
+derived figure below is correspondingly ~6% optimistic; see the compiler
+section at the end for the corrected arithmetic.)
 
 ## Ceiling
 
@@ -1169,8 +1201,10 @@ Concretely, at 1607 GB/s the per-token expert budget changes:
 
 | Model | Expert bytes/token | Floor at 1607 GB/s |
 |---|---|---|
-| OLMoE-1B-7B | 453 MB | 0.28 ms -> ~3500 tok/s |
-| Qwen3-30B-A3B | 962 MB | 0.60 ms -> ~1670 tok/s |
+| OLMoE-1B-7B | 479 MB | 0.30 ms -> ~3350 tok/s |
+| Qwen3-30B-A3B | 1019 MB | 0.63 ms -> ~1580 tok/s |
+
+(Corrected: the first version of this table omitted biases.)
 
 Those are bandwidth floors with compute free and no dispatch overhead, so
 real figures will be well below. They set the target, not the expectation.
@@ -1476,3 +1510,75 @@ checkpoints directly, so this proves the compiler produces a correct and
 complete description -- not that the runtime consumes it. That is the next
 piece, and it is what finally delivers the cold-start claim the format was
 designed around.
+
+---
+
+# Cleanup pass (2026-12-06)
+
+Fixed four accumulated problems. Nothing user-visible changed: Metal,
+streaming Metal and CUDA all still produce the same tokens.
+
+## 1. Two artifact writers
+
+`zeru-runtime` carried its own `Builder`, written before the compiler
+existed so the loader had something to open. Its own comment said as much.
+Two writers for one format diverge silently, so it was deleted. `zeruc` is
+now the only thing that writes a `.zeru` file.
+
+This also closed the loop for the first time: the loader now opens a real
+compiler-produced artifact.
+
+```
+artifact: /tmp/olmoe.zeru (3.89 GB, 16 layers, 8/64 experts, ctx 2048)
+open() min 8 us, median 9 us
+```
+
+**9 microseconds to open 3.89 GB**, cold cache, from a file the compiler
+actually wrote. Previously this was measured against a synthetic artifact.
+
+## 2. Benchmarks that measured cache instead of memory
+
+`bench_moe`, `bench_q4` and `bench_attn` filled buffers with a single
+repeated value, which the GPU caches. `bench_moe` produced the 114 GB/s
+figure that stood in this file until a control measurement caught it; the
+real number on checkpoint weights was 35.5 GB/s.
+
+All three removed. `zeru-metal/src/bin/README.md` now states the rule and
+lists which data source each remaining benchmark uses, so the mistake is
+harder to repeat than to avoid.
+
+## 3. A wrong number that fed other numbers
+
+Qwen3's expert cost was recorded as 962 MB/token. It is 1019 MB: the
+figure counted scales but not biases, and the MLX format is asymmetric.
+Corrected where it appears, with the derived tok/s ceilings adjusted.
+
+Found by a compiler test computing it from first principles rather than
+restating the earlier arithmetic.
+
+## 4. Dead code and lints
+
+- `Placed` in the compiler: a design that did not survive
+- `phases` in the runtime: belonged to the removed synth path
+- per-crate `[profile.release]` sections, which a workspace ignores
+- 24 clippy warnings -> **0 warnings, 0 errors**
+
+## Verified after
+
+| Check | Result |
+|---|---|
+| Tests | 89 passing |
+| clippy | 0 errors, 0 warnings |
+| rustfmt | clean |
+| Metal generate | tokens unchanged |
+| Metal streaming | tokens unchanged |
+| CUDA generate | tokens unchanged |
+| Compiler | 82 ops, 163 tensors, artifact well-formed |
+| Loader on compiler output | 9 us cold |
+
+## A trap caught during verification
+
+Opening the artifact immediately after writing it measured 3256 us, not
+9 us. The page cache was hot from the write. This is the same mistake
+recorded earlier in this file, encountered again -- which is the argument
+for keeping these notes.

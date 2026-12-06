@@ -6,6 +6,5 @@
 
 pub mod map;
 pub mod sys;
-pub mod write;
 
 pub use map::{Artifact, OpenError};

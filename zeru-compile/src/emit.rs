@@ -18,13 +18,6 @@ use zeru_format::tape::*;
 
 use crate::arch::Arch;
 
-/// Where one tensor's bytes were placed in the weights section.
-struct Placed {
-    desc: TensorDesc,
-    /// Source tensor names, copied verbatim from the checkpoint.
-    sources: Vec<(String, u64)>, // (name, offset within weights section)
-}
-
 pub struct Compiler<'a> {
     arch: &'a Arch,
     st: &'a SafeTensors,
@@ -339,7 +332,7 @@ impl<'a> Compiler<'a> {
         let mut f = std::fs::File::create(path).map_err(|e| format!("create {path}: {e}"))?;
 
         let mut cursor = SECTION_ALIGN;
-        let mut sec = |len: u64, cursor: &mut u64| -> SectionRef {
+        let sec = |len: u64, cursor: &mut u64| -> SectionRef {
             let r = SectionRef {
                 offset: *cursor,
                 len,
@@ -381,8 +374,7 @@ impl<'a> Compiler<'a> {
         };
 
         let plan_bytes = core::mem::size_of::<MemoryPlan>() as u64;
-        let tape_bytes =
-            (core::mem::size_of::<TapeHeader>() + ops.len() * core::mem::size_of::<Op>()) as u64;
+        let tape_bytes = (core::mem::size_of::<TapeHeader>() + std::mem::size_of_val(ops)) as u64;
         let table_bytes = (self.tensors.len() * core::mem::size_of::<TensorDesc>()) as u64;
 
         let s_plan = sec(plan_bytes, &mut cursor);
@@ -429,7 +421,7 @@ impl<'a> Compiler<'a> {
         let thb: [u8; core::mem::size_of::<TapeHeader>()] =
             unsafe { core::mem::transmute_copy(&th) };
         wr(&mut f, s_tape.offset, &thb)?;
-        let mut tape_blob = Vec::with_capacity(ops.len() * core::mem::size_of::<Op>());
+        let mut tape_blob = Vec::with_capacity(std::mem::size_of_val(ops));
         for op in ops {
             // SAFETY: Op is repr(C) POD.
             let b: [u8; core::mem::size_of::<Op>()] = unsafe { core::mem::transmute_copy(op) };

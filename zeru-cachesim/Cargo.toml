@@ -9,7 +9,3 @@ zeru-format = { path = "../zeru-format" }
 [[bin]]
 name = "cachesim"
 path = "src/main.rs"
-
-[profile.release]
-opt-level = 3
-lto = true

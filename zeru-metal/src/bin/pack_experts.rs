@@ -5,7 +5,7 @@
 //! them once, ahead of time -- exactly the job the Zeru compiler will do.
 
 use std::io::Write;
-use zeru_metal::safetensors::{Dtype, SafeTensors};
+use zeru_metal::safetensors::SafeTensors;
 use zeru_metal::*;
 
 fn main() {

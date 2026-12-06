@@ -79,7 +79,7 @@ fn main() {
     let p_dn = d.pipeline(&lmoe, "moe_down").unwrap();
     let p_rd = d.pipeline(&lmoe, "moe_reduce").unwrap();
 
-    let (dm, hd, ffn, L) = (cfg.d_model, cfg.head_dim, cfg.ffn_dim, cfg.n_layers);
+    let (dm, hd, ffn, n_layers) = (cfg.d_model, cfg.head_dim, cfg.ffn_dim, cfg.n_layers);
     let qdim = cfg.n_heads * hd;
     let na = cfg.n_active;
     let ctx = 200u32;
@@ -247,7 +247,7 @@ fn main() {
     println!("{:-<22} {:->9} {:->6} {:->10}", "", "", "", "");
 
     let mut total = 0.0;
-    let mut row = |name: &str, per_call: f64, count: usize, total: &mut f64| {
+    let row = |name: &str, per_call: f64, count: usize, total: &mut f64| {
         let t = per_call * count as f64;
         *total += t;
         println!(
@@ -283,7 +283,7 @@ fn main() {
         e.set_bytes(4, &eps);
         e.dispatch((1, 1, 1), (256, 1, 1));
     });
-    row("rmsnorm", t, 4 * L + 1, &mut total);
+    row("rmsnorm", t, 4 * n_layers + 1, &mut total);
 
     // q/k/v/o projections: 4 per layer
     let qp = Q4MlxParams::new(qw.rows, qw.cols, cfg.group_size as u32).unwrap();
@@ -297,7 +297,7 @@ fn main() {
         e.set_bytes(5, &qp);
         e.dispatch((qw.rows as usize, 1, 1), (Q4_T, 1, 1));
     });
-    row("qkvo projections", t, 4 * L, &mut total);
+    row("qkvo projections", t, 4 * n_layers, &mut total);
 
     // cast f32->f16: 3 per layer
     let t = time(&d, 200, |e| {
@@ -307,7 +307,7 @@ fn main() {
         e.set_bytes(2, &(qdim as u32));
         e.dispatch((qdim.div_ceil(256), 1, 1), (256, 1, 1));
     });
-    row("cast f32->f16", t, 3 * L, &mut total);
+    row("cast f32->f16", t, 3 * n_layers, &mut total);
 
     // rope: 2 per layer
     let t = time(&d, 200, |e| {
@@ -319,7 +319,7 @@ fn main() {
         e.set_bytes(4, &cfg.rope_theta);
         e.dispatch(((cfg.n_heads * hd / 2).div_ceil(256), 1, 1), (256, 1, 1));
     });
-    row("rope", t, 2 * L, &mut total);
+    row("rope", t, 2 * n_layers, &mut total);
 
     // kv write: 1 per layer
     let t = time(&d, 200, |e| {
@@ -334,7 +334,7 @@ fn main() {
         e.set_bytes(7, &(hd as u32));
         e.dispatch(((cfg.n_kv_heads * hd).div_ceil(256), 1, 1), (256, 1, 1));
     });
-    row("kv write", t, L, &mut total);
+    row("kv write", t, n_layers, &mut total);
 
     // attention: 1 per layer
     let t = time(&d, 100, |e| {
@@ -348,7 +348,7 @@ fn main() {
         e.set_bytes(6, &ap);
         e.dispatch((1, cfg.n_heads, 1), (ATTN_T, 1, 1));
     });
-    row("attention", t, L, &mut total);
+    row("attention", t, n_layers, &mut total);
 
     // accum: 2 per layer
     let one = 1.0f32;
@@ -360,7 +360,7 @@ fn main() {
         e.set_bytes(3, &(dm as u32));
         e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
     });
-    row("accum", t, L, &mut total);
+    row("accum", t, n_layers, &mut total);
 
     // router matvec + topk: 1 each per layer
     let rp = Q4MlxParams::new(rtr.rows, rtr.cols, cfg.group_size as u32).unwrap();
@@ -374,7 +374,7 @@ fn main() {
         e.set_bytes(5, &rp);
         e.dispatch((cfg.n_experts, 1, 1), (Q4_T, 1, 1));
     });
-    row("router matvec", t, L, &mut total);
+    row("router matvec", t, n_layers, &mut total);
 
     let t = time(&d, 200, |e| {
         e.set_pipeline(&p_router);
@@ -386,7 +386,7 @@ fn main() {
         e.set_bytes(5, &0u32);
         e.dispatch((1, 1, 1), (64, 1, 1));
     });
-    row("router topk", t, L, &mut total);
+    row("router topk", t, n_layers, &mut total);
 
     // moe gate+up, down, reduce: 1 each per layer
     let t = time(&d, 60, |e| {
@@ -403,7 +403,7 @@ fn main() {
         e.set_bytes(9, &mp);
         e.dispatch((ffn, na, 1), (Q4_T, 1, 1));
     });
-    row("moe gate+up", t, L, &mut total);
+    row("moe gate+up", t, n_layers, &mut total);
 
     let t = time(&d, 60, |e| {
         e.set_pipeline(&p_dn);
@@ -416,7 +416,7 @@ fn main() {
         e.set_bytes(6, &mp);
         e.dispatch((dm.div_ceil(2), na, 1), (Q4_T, 1, 1));
     });
-    row("moe down", t, L, &mut total);
+    row("moe down", t, n_layers, &mut total);
 
     let t = time(&d, 200, |e| {
         e.set_pipeline(&p_rd);
@@ -426,7 +426,7 @@ fn main() {
         e.set_bytes(3, &mp);
         e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
     });
-    row("moe reduce", t, L, &mut total);
+    row("moe reduce", t, n_layers, &mut total);
 
     // lm head + argmax: 1 each
     let hp = Q4MlxParams::new(head.rows, head.cols, cfg.group_size as u32).unwrap();

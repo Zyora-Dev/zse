@@ -687,15 +687,15 @@ impl Q4MlxParams {
         if n_rows == 0 || n_cols == 0 {
             return Err("dimensions must be non-zero".into());
         }
-        if group_size == 0 || group_size % 8 != 0 {
+        if group_size == 0 || !group_size.is_multiple_of(8) {
             return Err(format!("group_size {group_size} must be a multiple of 8"));
         }
-        if n_cols % group_size != 0 {
+        if !n_cols.is_multiple_of(group_size) {
             return Err(format!(
                 "n_cols {n_cols} must be a multiple of group_size {group_size}"
             ));
         }
-        if n_cols % 8 != 0 {
+        if !n_cols.is_multiple_of(8) {
             return Err(format!(
                 "n_cols {n_cols} must be a multiple of 8 \
 (8 nibbles per u32 word)"
@@ -748,13 +748,13 @@ impl Q4Params {
         if n_rows == 0 || n_cols == 0 {
             return Err("dimensions must be non-zero".into());
         }
-        if group_size == 0 || group_size % 8 != 0 {
+        if group_size == 0 || !group_size.is_multiple_of(8) {
             return Err(format!(
                 "group_size {group_size} must be a non-zero multiple of 8 \
 (the kernel unpacks 8 weights per uchar4 load)"
             ));
         }
-        if n_cols % group_size != 0 {
+        if !n_cols.is_multiple_of(group_size) {
             return Err(format!(
                 "n_cols {n_cols} must be a multiple of group_size {group_size}"
             ));
@@ -804,7 +804,7 @@ pub fn quantize_q4(
                 let q = ((weights[base + i] / scale).round() as i32 + 8).clamp(0, 15) as u8;
                 let idx = base + i;
                 let byte = idx / 2;
-                if idx % 2 == 0 {
+                if idx.is_multiple_of(2) {
                     packed[byte] = (packed[byte] & 0xF0) | q;
                 } else {
                     packed[byte] = (packed[byte] & 0x0F) | (q << 4);
@@ -831,7 +831,11 @@ pub fn dequantize_q4(
             for i in 0..group {
                 let idx = r * n_cols + g * group + i;
                 let byte = packed[idx / 2];
-                let nib = if idx % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                let nib = if idx.is_multiple_of(2) {
+                    byte & 0x0F
+                } else {
+                    byte >> 4
+                };
                 out[idx] = (nib as f32 - 8.0) * s;
             }
         }

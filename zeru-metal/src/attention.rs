@@ -436,7 +436,7 @@ impl AttnParams {
         if n_kv_heads == 0 || n_heads == 0 {
             return Err("head counts must be non-zero".into());
         }
-        if n_heads % n_kv_heads != 0 {
+        if !n_heads.is_multiple_of(n_kv_heads) {
             return Err(format!(
                 "n_heads {n_heads} must be a multiple of n_kv_heads {n_kv_heads}"
             ));
@@ -447,7 +447,7 @@ impl AttnParams {
 (the kernel's per-thread accumulator is fixed at 128)"
             ));
         }
-        if head_dim % 4 != 0 {
+        if !head_dim.is_multiple_of(4) {
             return Err(format!(
                 "head_dim {head_dim} must be a multiple of 4: the kernel \
 loads half4 vectors. Real models use 64/80/128, all divisible by 4."
