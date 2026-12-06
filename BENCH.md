@@ -1320,3 +1320,73 @@ MB/s and finished in under a minute.
 
 Worth remembering for any future remote work: pull on the remote, do not
 push from the client.
+
+---
+
+# CUDA graphs: 144 -> 155 tok/s (2026-12-06)
+
+A decode step issues ~290 kernel launches. CUDA graphs capture that
+sequence once and replay it with a single launch.
+
+| | tok/s |
+|---|---|
+| Per-kernel launch (`ZERU_NO_GRAPH=1`) | 144.5 |
+| **CUDA graph** | **155.1** |
+
+**+7.3%**, measured with the same binary behind a flag so nothing else
+differs. Output stayed byte-identical to Metal.
+
+This is the optimisation the Metal backend cannot have: MTLCommandBuffer
+refuses a second commit ("commit an already committed command buffer"),
+verified earlier. CUDA graphs have no such restriction.
+
+## What capture forced
+
+A graph bakes argument VALUES in at capture time, so anything that changes
+per token had to move into device memory and be read through a pointer:
+
+- `embed_lookup` takes `token_ptr` instead of a `token` value
+- `rope_inplace` and `kv_write` take `pos_ptr`
+- `paged_attention_split` takes `seq_len_ptr`
+- a new `advance_step` kernel writes the argmax result into the token
+  slot and increments position, so the loop closes on device with no host
+  round trip per token
+
+That last one matters: without it the host would download the token and
+upload it again each step, which would defeat replay entirely.
+
+## My estimate was wrong
+
+I predicted ~40% from graphs, on the grounds that ~290 launches at ~10 us
+would be ~2.9 ms of a ~7 ms token. The real gain was 7.3%, so launches
+were costing roughly 0.5 ms, not 2.9 ms.
+
+The ~10 us figure came from timing a single isolated launch, which
+measures round-trip latency. Launches issued back to back pipeline, so
+their marginal cost is far lower. Measuring one launch does not predict
+the cost of 290.
+
+## Dequantisation optimisation: tried, reverted
+
+The control kernel showed unpacking is the bottleneck (1092 GB/s reading
+the same bytes vs 428 doing the real work), so the obvious fix was cheaper
+unpacking: `__byte_perm` nibble extraction plus `half2` accumulation.
+
+Result: **428.7 GB/s, exactly unchanged**, and the MoE chain's error rose
+from 0.036% to 0.255% because an f16 accumulator loses precision over 2048
+terms.
+
+Reverted. Two lessons: a faster instruction sequence does not help if the
+bottleneck sits elsewhere in the dependency chain, and f16 accumulation is
+not free even when the inputs are f16.
+
+The 428-vs-1092 gap is still open. It is not the unpack instructions
+themselves.
+
+## Where both backends stand
+
+| | Metal (M5 16GB) | CUDA (A100 80GB) |
+|---|---|---|
+| Throughput | ~89 tok/s | **155 tok/s** |
+| vs MLX on M5 (~155) | 0.57x | — |
+| Output | identical | identical |

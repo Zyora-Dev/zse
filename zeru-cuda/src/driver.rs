@@ -64,7 +64,34 @@ extern "C" {
     pub fn cuEventRecord(ev: *mut c_void, stream: CUstream) -> CUresult;
     pub fn cuEventSynchronize(ev: *mut c_void) -> CUresult;
     pub fn cuEventElapsedTime(ms: *mut f32, start: *mut c_void, end: *mut c_void) -> CUresult;
+
+    // --- streams and graphs ---
+    //
+    // A decode step issues ~290 kernel launches at roughly 10us each, which
+    // is ~2.9 ms of the ~7 ms a token takes. CUDA graphs capture that whole
+    // sequence once and replay it as a single launch.
+    //
+    // This is exactly the optimisation the Metal backend could NOT do:
+    // MTLCommandBuffer refuses a second commit ("commit an already
+    // committed command buffer"). CUDA has no such restriction.
+    pub fn cuStreamCreate(stream: *mut CUstream, flags: c_uint) -> CUresult;
+    pub fn cuStreamDestroy_v2(stream: CUstream) -> CUresult;
+    pub fn cuStreamSynchronize(stream: CUstream) -> CUresult;
+    pub fn cuStreamBeginCapture_v2(stream: CUstream, mode: c_int) -> CUresult;
+    pub fn cuStreamEndCapture(stream: CUstream, graph: *mut CUgraph) -> CUresult;
+    pub fn cuGraphInstantiateWithFlags(
+        exec: *mut CUgraphExec, graph: CUgraph, flags: u64) -> CUresult;
+    pub fn cuGraphLaunch(exec: CUgraphExec, stream: CUstream) -> CUresult;
+    pub fn cuGraphDestroy(graph: CUgraph) -> CUresult;
+    pub fn cuGraphExecDestroy(exec: CUgraphExec) -> CUresult;
 }
+
+pub type CUgraph = *mut c_void;
+pub type CUgraphExec = *mut c_void;
+
+/// Capture mode. Global would serialise against other threads' streams;
+/// Relaxed is correct here because the capture is single-threaded.
+pub const CAPTURE_MODE_RELAXED: c_int = 2;
 
 /// Turn a CUresult into a readable error.
 pub fn check(r: CUresult, what: &str) -> Result<(), String> {

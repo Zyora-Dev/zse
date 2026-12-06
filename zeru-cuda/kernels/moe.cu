@@ -18,6 +18,20 @@ struct MoeParams {
 };
 
 // Dequantise 8 nibbles from one uint32 against 8 activations.
+// Unpack 8 nibbles and dot them with 8 activations.
+//
+// A control kernel reading the same bytes without unpacking reaches
+// 1092 GB/s where this kernel manages 428, so the unpack arithmetic is the
+// critical path on an A100 -- the opposite of the Metal backend, where the
+// same code was memory-bound.
+//
+// TRIED AND REVERTED: `__byte_perm` nibble extraction with `half2`
+// accumulation. Measured 428.7 GB/s, i.e. exactly no change, while
+// pushing the MoE chain's error from 0.036% to 0.255% because the f16
+// accumulator loses precision over 2048 terms. Faster unpacking does not
+// help if the bottleneck is elsewhere in the dependency chain, and the
+// precision cost was real. Kept the straightforward version.
+
 __device__ __forceinline__ float q4_dot8(
     unsigned int word, const __half* xp, float s, float b)
 {

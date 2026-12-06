@@ -22,13 +22,20 @@ struct Q4Params { unsigned int n_rows, n_cols, group_size; };
 
 // ---- embedding -------------------------------------------------------
 
+// `token` and `pos` arrive through device memory rather than as kernel
+// arguments. A captured CUDA graph bakes argument VALUES in at capture
+// time, so a per-token scalar passed by value would be frozen at whatever
+// it held during capture. Reading it from a buffer the host updates in
+// place keeps the graph correct across tokens.
 extern "C" __global__ void embed_lookup(
     const unsigned int* __restrict__ w,
     const __half* __restrict__ scales,
     const __half* __restrict__ biases,
     __half* __restrict__ out,
-    unsigned int token, unsigned int d, unsigned int group)
+    const unsigned int* __restrict__ token_ptr,
+    unsigned int d, unsigned int group)
 {
+    const unsigned int token = token_ptr[0];
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= d) return;
     const unsigned int words_per_row = d >> 3;
@@ -82,8 +89,9 @@ extern "C" __global__ void rmsnorm(
 
 extern "C" __global__ void rope_inplace(
     __half* __restrict__ x, unsigned int n_heads, unsigned int head_dim,
-    unsigned int pos, float theta)
+    const unsigned int* __restrict__ pos_ptr, float theta)
 {
+    const unsigned int pos = pos_ptr[0];
     const unsigned int half_dim = head_dim >> 1;
     const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_heads * half_dim) return;
@@ -106,9 +114,10 @@ extern "C" __global__ void rope_inplace(
 extern "C" __global__ void kv_write(
     const __half* __restrict__ k, const __half* __restrict__ v,
     __half* __restrict__ k_pages, __half* __restrict__ v_pages,
-    unsigned int pos, unsigned int page_size,
+    const unsigned int* __restrict__ pos_ptr, unsigned int page_size,
     unsigned int n_kv_heads, unsigned int head_dim)
 {
+    const unsigned int pos = pos_ptr[0];
     const unsigned int n = n_kv_heads * head_dim;
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -138,17 +147,19 @@ extern "C" __global__ void paged_attention_split(
     float* __restrict__ part_acc,   // [head][chunk][head_dim]
     float* __restrict__ part_m,     // [head][chunk]
     float* __restrict__ part_l,
-    AttnParams p, unsigned int n_chunks)
+    AttnParams p, unsigned int n_chunks,
+    const unsigned int* __restrict__ seq_len_ptr)
 {
+    const unsigned int seq_len = seq_len_ptr[0];
     const unsigned int head  = blockIdx.x;
     const unsigned int chunk = blockIdx.y;
     if (head >= p.n_heads || chunk >= n_chunks) return;
 
     const unsigned int tid = threadIdx.x, tcount = blockDim.x;
     const unsigned int hd = p.head_dim;
-    const unsigned int per_chunk = (p.seq_len + n_chunks - 1) / n_chunks;
+    const unsigned int per_chunk = (seq_len + n_chunks - 1) / n_chunks;
     const unsigned int start = chunk * per_chunk;
-    const unsigned int end = min(start + per_chunk, p.seq_len);
+    const unsigned int end = min(start + per_chunk, seq_len);
     const size_t out_base = ((size_t)head * n_chunks + chunk) * hd;
 
     if (start >= end) {
@@ -384,4 +395,27 @@ extern "C" __global__ void argmax_kernel(
         }
         out[0] = b;
     }
+}
+
+// Copy the argmax result into the token slot and advance position.
+//
+// Closes the loop on device: without this the host would have to download
+// the token and upload it again each step, which defeats graph replay.
+extern "C" __global__ void advance_step(
+    const unsigned int* __restrict__ next_tok,
+    unsigned int* __restrict__ token,
+    unsigned int* __restrict__ pos,
+    unsigned int* __restrict__ seq_len,
+    unsigned int* __restrict__ history,
+    unsigned int prompt_len)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const unsigned int p = pos[0];
+    history[p] = token[0];
+    const unsigned int np = p + 1;
+    pos[0] = np;
+    seq_len[0] = np + 1;
+    // During the prompt, feed the next prompt token; after it, feed the
+    // model's own prediction.
+    token[0] = (np < prompt_len) ? history[np] : next_tok[0];
 }

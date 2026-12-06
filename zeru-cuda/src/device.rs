@@ -121,6 +121,14 @@ impl Device {
         Ok(buf)
     }
 
+    /// Create a stream for graph capture.
+    pub fn stream(&self) -> Result<Stream, String> {
+        let mut s: CUstream = core::ptr::null_mut();
+        // SAFETY: s is a valid out-param; flags 0 is the default stream type.
+        unsafe { check(cuStreamCreate(&mut s, 0), "cuStreamCreate")? };
+        Ok(Stream { raw: s })
+    }
+
     pub fn sync(&self) -> Result<(), String> {
         // SAFETY: context is current.
         unsafe { check(cuCtxSynchronize(), "cuCtxSynchronize") }
@@ -131,6 +139,78 @@ impl Drop for Device {
     fn drop(&mut self) {
         // SAFETY: ctx was created by us and is destroyed once.
         unsafe { cuCtxDestroy_v2(self.ctx) };
+    }
+}
+
+/// A stream, used for capturing a sequence of launches into a graph.
+pub struct Stream { pub(crate) raw: CUstream }
+
+impl Stream {
+    /// Begin recording launches instead of executing them.
+    pub fn begin_capture(&self) -> Result<(), String> {
+        // SAFETY: raw is a valid stream; relaxed mode suits single-threaded
+        // capture and avoids serialising against unrelated streams.
+        unsafe {
+            check(cuStreamBeginCapture_v2(self.raw, CAPTURE_MODE_RELAXED),
+                  "cuStreamBeginCapture")
+        }
+    }
+
+    /// Finish recording and build an executable graph.
+    ///
+    /// The returned `Graph` replays every captured launch with one call, so
+    /// per-launch overhead is paid once at build time rather than per token.
+    /// Buffer addresses and kernel arguments are baked in at capture, so the
+    /// graph is only valid while those buffers live and only correct if the
+    /// values they hold are updated in place.
+    pub fn end_capture(&self) -> Result<Graph, String> {
+        let mut g: CUgraph = core::ptr::null_mut();
+        // SAFETY: g is a valid out-param and capture is active.
+        unsafe { check(cuStreamEndCapture(self.raw, &mut g), "cuStreamEndCapture")? };
+        let mut e: CUgraphExec = core::ptr::null_mut();
+        // SAFETY: g is a freshly captured graph.
+        unsafe {
+            check(cuGraphInstantiateWithFlags(&mut e, g, 0), "cuGraphInstantiate")?;
+            cuGraphDestroy(g);
+        }
+        Ok(Graph { exec: e, stream: self.raw })
+    }
+
+    pub fn sync(&self) -> Result<(), String> {
+        // SAFETY: raw is a valid stream.
+        unsafe { check(cuStreamSynchronize(self.raw), "cuStreamSynchronize") }
+    }
+
+    /// Raw handle, for launching into this stream during capture.
+    pub fn raw(&self) -> CUstream { self.raw }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: created by us, destroyed once.
+        unsafe { cuStreamDestroy_v2(self.raw) };
+    }
+}
+
+/// An instantiated graph: one launch replays the whole captured sequence.
+pub struct Graph { exec: CUgraphExec, stream: CUstream }
+
+impl Graph {
+    pub fn launch(&self) -> Result<(), String> {
+        // SAFETY: exec and stream are both valid for the graph's lifetime.
+        unsafe { check(cuGraphLaunch(self.exec, self.stream), "cuGraphLaunch") }
+    }
+
+    pub fn sync(&self) -> Result<(), String> {
+        // SAFETY: stream is valid.
+        unsafe { check(cuStreamSynchronize(self.stream), "cuStreamSynchronize") }
+    }
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        // SAFETY: exec was instantiated by us and destroyed once.
+        unsafe { cuGraphExecDestroy(self.exec) };
     }
 }
 
@@ -186,10 +266,24 @@ impl Function {
         shared: u32, args: &mut [*mut c_void],
     ) -> Result<(), String> {
         // SAFETY: caller guarantees args matches the kernel signature.
+        unsafe { self.launch_on(core::ptr::null_mut(), grid, block, shared, args) }
+    }
+
+    /// Launch into a specific stream. Required for graph capture: launches
+    /// on the null stream are not captured.
+    ///
+    /// # Safety
+    /// As `launch`, and `stream` must be a valid stream handle.
+    pub unsafe fn launch_on(
+        &self, stream: CUstream, grid: (u32, u32, u32), block: (u32, u32, u32),
+        shared: u32, args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        // SAFETY: caller guarantees args matches the kernel signature and
+        // that stream is valid.
         unsafe {
             check(cuLaunchKernel(
                 self.raw, grid.0, grid.1, grid.2, block.0, block.1, block.2,
-                shared, core::ptr::null_mut(), args.as_mut_ptr(), core::ptr::null_mut(),
+                shared, stream, args.as_mut_ptr(), core::ptr::null_mut(),
             ), "cuLaunchKernel")
         }
     }
