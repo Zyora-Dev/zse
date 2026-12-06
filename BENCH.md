@@ -1185,3 +1185,78 @@ format's "ship PTX, cache the binary" plan workable.
 
 Kernels are written in CUDA C and compiled to PTX by `nvcc -arch=sm_80
 -ptx`, then loaded through `cuModuleLoadData`.
+
+---
+
+# CUDA kernels: Q4 matmul and fused MoE (2026-12-06)
+
+Ported from Metal and verified on an A100 80GB. Both match a CPU reference.
+
+## Correctness
+
+| Kernel | Max error vs CPU |
+|---|---|
+| `q4_mlx_matvec` | 0.00000 |
+| fused MoE chain (gate+up, SwiGLU, down, reduce) | 0.036% of output scale |
+
+The MoE figure is f16 rounding, not a format difference.
+
+## Speed, and what limits it
+
+| | GB/s | % of 1607 roofline |
+|---|---|---|
+| moe gate+up | 428 | 27% |
+| moe down | 341 | 21% |
+| **control kernel, same bytes, XOR only** | **1092** | **68%** |
+
+The control reads exactly the bytes `moe_gate_up` reads, in the same
+pattern, and does nothing with them. It reaches 1092 GB/s.
+
+**So the access pattern is not the limit -- the dequantisation arithmetic
+is.** That is the opposite of the Metal finding, where the same kernels
+were memory-bound at 165 GB/s against a 130 GB/s-class roofline.
+
+The reason is the 12.4x bandwidth gap. On the M5, unpacking nibbles was
+free relative to waiting for memory. On an A100 the memory arrives 12x
+faster while the unpack cost is unchanged, so the arithmetic becomes the
+critical path. Same source, different bottleneck.
+
+Fixing it means cheaper dequantisation: `__byte_perm`/`lop3` nibble
+extraction, `half2` arithmetic to halve the operation count, or `dp4a`.
+Not attempted yet.
+
+## A single expert matvec is too small to measure
+
+`q4_mlx_matvec` on one 1024x2048 expert reads 1.18 MB, which at roofline
+is 0.7 us. Measured time was 13.3 us at every thread count from 32 to 512.
+
+That flat profile is launch overhead, not memory: an A100 kernel launch
+costs roughly 10 us. One launch per expert per matrix would spend 15 ms
+per token on launches alone, which is why the fused kernels exist.
+
+## Two hypotheses tested and rejected
+
+**More threads per block.** Performance fell monotonically from 32 to 512
+threads (428 -> 172 GB/s). There were already 8192 blocks for 108 SMs, so
+parallelism was never short.
+
+**More rows per block (4 instead of 1),** to give each thread several
+independent loads. Measured 418.9 GB/s against 428.7 -- slightly worse.
+Correctness held, so the change is sound; the hypothesis was not. Kept at
+one row.
+
+## Test-data bug worth recording
+
+The first MoE correctness run reported `inf`. Two causes, both mine:
+
+1. The error metric divided by per-element values that pass through zero.
+2. The generated weights were ~100x too large: scale 0.01 and bias 0.05
+   over 2048 columns gives gate outputs near 410, and `silu(410)*up(410)`
+   is ~168,000 -- past f16's 65,504 maximum, so `acts` overflowed.
+
+Fixed by scaling test weights by `1/sqrt(cols)`, which is what trained
+weights actually look like, and comparing absolute error against the
+output's own magnitude.
+
+A kernel that is correct on real weights can still fail a test built on
+unrealistic ones.
