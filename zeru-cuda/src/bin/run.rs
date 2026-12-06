@@ -43,6 +43,12 @@ fn q4(t: &TensorDesc, group: u32) -> OffQ4 {
 struct LayerBind {
     norm1: u64, norm2: u64,
     q_norm: u64, k_norm: u64,
+    /// True when the q/k norm weight is [head_dim] rather than
+    /// [n_heads * head_dim], i.e. each head is normed separately.
+    /// Qwen3 does this; OLMoE does not. Decided from the tensor's own
+    /// recorded length, so neither the compiler nor the runtime has to
+    /// know which model family this is.
+    qk_norm_per_head: bool,
     q: OffQ4, k: OffQ4, v: OffQ4, o: OffQ4,
     router: OffQ4,
     moe: OffMoe,
@@ -100,6 +106,7 @@ fn main() {
     let mut pend_v = OffQ4::default();
     let mut pend_o = OffQ4::default();
     let mut pend_qk = (0u64, 0u64);
+    let mut pend_per_head = false;
 
     for op in art.ops() {
         let t = |i: usize| art.tensor(op.tensors[i]);
@@ -114,6 +121,10 @@ fn main() {
             OpKind::Prefetch => {
                 pend_qk = (t(0).map(|x| x.data_offset).unwrap_or(0),
                            t(1).map(|x| x.data_offset).unwrap_or(0));
+                // rows is the weight's element count: head_dim for a
+                // per-head norm, n_heads*head_dim for a whole-projection
+                // one.
+                pend_per_head = t(0).map(|x| x.rows as usize == hd).unwrap_or(false);
             }
             OpKind::AttnCore => pend_v = q4(t(0).expect("v"), group),
             OpKind::AttnOut => pend_o = q4(t(0).expect("o"), group),
@@ -122,6 +133,7 @@ fn main() {
                     norm1: pend_n1,
                     norm2: t(0).expect("norm2").data_offset,
                     q_norm: pend_qk.0, k_norm: pend_qk.1,
+                    qk_norm_per_head: pend_per_head,
                     q: pend_q, k: pend_k, v: pend_v, o: pend_o,
                     router: q4(t(1).expect("router"), group),
                     moe: OffMoe::default(),
@@ -165,6 +177,7 @@ fn main() {
     let f_q4 = moff.function("q4_matvec_off").unwrap();
     let f_embed = moff.function("embed_lookup_off").unwrap();
     let f_norm = moff.function("rmsnorm_off").unwrap();
+    let f_norm_heads = moff.function("rmsnorm_heads_off").unwrap();
     let f_gu = moff.function("moe_gate_up_off").unwrap();
     let f_dn = moff.function("moe_down_off").unwrap();
     let f_rd = mmoe.function("moe_reduce").unwrap();
@@ -223,6 +236,7 @@ fn main() {
         group_size: group, n_active: na as u32,
     };
 
+    let trace_layers = std::env::var("ZERU_TRACE_LAYERS").is_ok();
     let mut out_tokens: Vec<u32> = Vec::new();
     let mut all = tokens.clone();
     let t0 = std::time::Instant::now();
@@ -271,13 +285,28 @@ fn main() {
                 // q/k norm when the artifact carries them.
                 let (qsrc, ksrc) = if l.q_norm != 0 {
                     let (mut qo, mut ko) = (l.q_norm, l.k_norm);
-                    let (mut qd, mut kvd) = (qdim as u32, kvdim as u32);
-                    f_norm.launch((1,1,1),(256,1,1),0, &mut [
-                        qb.as_arg(), art.weights().ptr_arg(), qn.as_arg(),
-                        arg(&mut qo), arg(&mut qd), arg(&mut eps)]).unwrap();
-                    f_norm.launch((1,1,1),(256,1,1),0, &mut [
-                        kb.as_arg(), art.weights().ptr_arg(), kn.as_arg(),
-                        arg(&mut ko), arg(&mut kvd), arg(&mut eps)]).unwrap();
+                    if l.qk_norm_per_head {
+                        // Each head normed separately against a
+                        // [head_dim] weight.
+                        let (mut nhh, mut nkvh, mut hdd) =
+                            (shape.n_heads, shape.n_kv_heads, hd as u32);
+                        f_norm_heads.launch((shape.n_heads,1,1),(128,1,1),0, &mut [
+                            qb.as_arg(), art.weights().ptr_arg(), qn.as_arg(),
+                            arg(&mut qo), arg(&mut nhh), arg(&mut hdd),
+                            arg(&mut eps)]).unwrap();
+                        f_norm_heads.launch((shape.n_kv_heads,1,1),(128,1,1),0, &mut [
+                            kb.as_arg(), art.weights().ptr_arg(), kn.as_arg(),
+                            arg(&mut ko), arg(&mut nkvh), arg(&mut hdd),
+                            arg(&mut eps)]).unwrap();
+                    } else {
+                        let (mut qd, mut kvd) = (qdim as u32, kvdim as u32);
+                        f_norm.launch((1,1,1),(256,1,1),0, &mut [
+                            qb.as_arg(), art.weights().ptr_arg(), qn.as_arg(),
+                            arg(&mut qo), arg(&mut qd), arg(&mut eps)]).unwrap();
+                        f_norm.launch((1,1,1),(256,1,1),0, &mut [
+                            kb.as_arg(), art.weights().ptr_arg(), kn.as_arg(),
+                            arg(&mut ko), arg(&mut kvd), arg(&mut eps)]).unwrap();
+                    }
                     (&mut qn, &mut kn)
                 } else {
                     (&mut qb, &mut kb)
@@ -332,6 +361,23 @@ fn main() {
                     parts.as_arg(), arg(&mut om)]).unwrap();
                 f_rd.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
                     parts.as_arg(), selw.as_arg(), x.as_arg(), arg(&mut mpr)]).unwrap();
+
+                if trace_layers && step + 1 == tokens.len() && li < 3 {
+                    d.sync().unwrap();
+                    let probe = |b: &DeviceBuffer, n: usize, name: &str| {
+                        let h: Vec<u16> = b.download(n).unwrap();
+                        let bad = h.iter().filter(|&&x| {
+                            let e = (x >> 10) & 0x1f;
+                            e == 0x1f  // inf or NaN
+                        }).count();
+                        eprintln!("    L{li} {name}: {bad}/{n} non-finite");
+                    };
+                    probe(&qb, 16, "qb");
+                    probe(&qn, 16, "qn");
+                    probe(&ao, 16, "attn_out");
+                    probe(&acts, 16, "acts");
+                    probe(&x, 16, "x");
+                }
             }
 
             let mut fno = final_norm;
@@ -347,6 +393,38 @@ fn main() {
         }
         d.sync().unwrap();
         let _ = &mut pos;
+
+        // Compare intermediate state against a reference, layer by layer.
+        // Final output alone says something is wrong; intermediates say
+        // where.
+        if std::env::var("ZERU_TRACE").is_ok() && step + 1 == tokens.len() {
+            let xs: Vec<u16> = x.download(dm).unwrap();
+            let v: Vec<f32> = xs.iter().map(|&h| {
+                let sign = ((h & 0x8000) as u32) << 16;
+                let e = ((h >> 10) & 0x1f) as u32;
+                let m = (h & 0x3ff) as u32;
+                if e == 0 {
+                    if m == 0 { return f32::from_bits(sign); }
+                    let val = m as f32 * (1.0/16_777_216.0);
+                    return if sign != 0 { -val } else { val };
+                }
+                if e == 0x1f { return f32::from_bits(sign | 0x7f80_0000 | (m << 13)); }
+                f32::from_bits(sign | ((e + 127 - 15) << 23) | (m << 13))
+            }).collect();
+            let mean = v.iter().sum::<f32>() / v.len() as f32;
+            let sd = (v.iter().map(|a| (a-mean).powi(2)).sum::<f32>()
+                      / v.len() as f32).sqrt();
+            let nan = v.iter().filter(|a| !a.is_finite()).count();
+            eprintln!("after all layers: mean {mean:+.6} std {sd:.6} non-finite {nan}");
+            eprintln!("  first 6: {:?}",
+                &v[..6].iter().map(|x| (x*1e4).round()/1e4).collect::<Vec<_>>());
+
+            let lg: Vec<f32> = logits.download(vocab.min(2000)).unwrap();
+            let nanl = lg.iter().filter(|a| !a.is_finite()).count();
+            let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mn = lg.iter().cloned().fold(f32::INFINITY, f32::min);
+            eprintln!("logits[0..2000]: min {mn:.3} max {mx:.3} non-finite {nanl}");
+        }
 
         let nt: Vec<u32> = ntok.download(1).unwrap();
         if step + 1 >= tokens.len() {

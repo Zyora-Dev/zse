@@ -274,3 +274,56 @@ extern "C" __global__ void moe_down_off(
         if (have1) parts[(size_t)slot * p.d_model + row0 + 1] = t1;
     }
 }
+
+
+// Per-head RMSNorm, for families whose q/k norm weight is [head_dim]
+// rather than [n_heads * head_dim].
+//
+// OLMoE norms the whole projection with a 2048-length weight; Qwen3 norms
+// each of its 32 heads independently with a 128-length weight. Applying
+// the OLMoE form to Qwen3 computes one mean-square over all 4096 values
+// instead of 32 separate ones, and reads the 128-element weight far out of
+// bounds. The artifact loads, the model runs, and every token comes out 0.
+//
+// One block per head. The weight is shared across heads.
+extern "C" __global__ void rmsnorm_heads_off(
+    const __half* __restrict__ x,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    unsigned long long w_off,
+    unsigned int n_heads, unsigned int head_dim, float eps)
+{
+    const unsigned int head = blockIdx.x;
+    if (head >= n_heads) return;
+
+    const __half* weight = reinterpret_cast<const __half*>(weights + w_off);
+    const __half* xh = x + (size_t)head * head_dim;
+    __half* oh = out + (size_t)head * head_dim;
+
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < head_dim; i += n) {
+        const float v = __half2float(xh[i]);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+
+    __shared__ float partial[32];
+    __shared__ float scale_sh;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)head_dim + eps);
+    }
+    __syncthreads();
+
+    const float s = scale_sh;
+    for (unsigned int i = tid; i < head_dim; i += n) {
+        oh[i] = __float2half(__half2float(xh[i]) * s * __half2float(weight[i]));
+    }
+}

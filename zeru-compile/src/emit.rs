@@ -18,6 +18,58 @@ use zeru_format::tape::*;
 
 use crate::arch::{Arch, ExpertLayout};
 
+/// Convert BF16 bits to F16 bits.
+///
+/// Both are 16 bits but split differently: BF16 is a truncated f32 (8
+/// exponent bits, 7 mantissa), F16 has 5 exponent and 10 mantissa. Reading
+/// one as the other gives values whose exponent field is often all ones,
+/// i.e. NaN.
+///
+/// Qwen3 stores its scales and biases as BF16 where OLMoE uses F16. The
+/// kernels read `__half`, so a BF16 checkpoint produced NaN in the first
+/// MoE layer and every token came out 0. Converting here keeps the runtime
+/// and the kernels single-format.
+#[cfg(test)]
+pub(crate) fn bf16_to_f16_pub(b: u16) -> u16 {
+    bf16_to_f16(b)
+}
+
+fn bf16_to_f16(b: u16) -> u16 {
+    // BF16 -> f32 is a left shift; then f32 -> f16 with round-to-nearest.
+    let f = f32::from_bits((b as u32) << 16);
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let mut exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x7f_ffff;
+    if exp <= 0 {
+        // Subnormal in f16, or underflow to zero.
+        let scaled = f.abs() * 16_777_216.0; // 2^24
+        let m = scaled.round() as u32;
+        if m == 0 {
+            return sign;
+        }
+        if m > 0x3FF {
+            return sign | (1 << 10);
+        }
+        return sign | m as u16;
+    }
+    if exp >= 0x1f {
+        return sign | 0x7c00; // overflow to infinity
+    }
+    let mut m = (mant >> 13) as u16;
+    if (mant & 0x1000) != 0 && ((mant & 0x0fff) != 0 || (m & 1) != 0) {
+        m += 1;
+        if m == 0x400 {
+            m = 0;
+            exp += 1;
+            if exp >= 0x1f {
+                return sign | 0x7c00;
+            }
+        }
+    }
+    sign | ((exp as u16) << 10) | m
+}
+
 pub struct Compiler<'a> {
     arch: &'a Arch,
     st: &'a SafeTensors,
@@ -493,9 +545,26 @@ impl<'a> Compiler<'a> {
         wr(&mut f, s_table.offset, &table_blob)?;
 
         // Weights, copied in the order the compiler placed them.
+        //
+        // BF16 scales and biases are converted to F16 on the way: the
+        // kernels read `__half`, and a BF16 tensor read as F16 is NaN for
+        // most values.
         for (name, off) in &self.copies {
-            let src = self.st.bytes(name)?;
-            wr(&mut f, s_weights.offset + off, src)?;
+            let info = self
+                .st
+                .info(name)
+                .ok_or_else(|| format!("missing tensor '{name}' at write time"))?;
+            if info.dtype == Dtype::BF16 {
+                let src: Vec<u16> = self.st.typed(name, Dtype::BF16)?;
+                let conv: Vec<u16> = src.into_iter().map(bf16_to_f16).collect();
+                let bytes: &[u8] = unsafe {
+                    core::slice::from_raw_parts(conv.as_ptr() as *const u8, conv.len() * 2)
+                };
+                wr(&mut f, s_weights.offset + off, bytes)?;
+            } else {
+                let src = self.st.bytes(name)?;
+                wr(&mut f, s_weights.offset + off, src)?;
+            }
         }
 
         // Pad so the last section is fully backed.

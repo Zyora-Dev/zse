@@ -1785,3 +1785,54 @@ reasonable for a 4 MB output and not for a 17 GB one.
 
 Rule: check free space before writing an artifact, and overwrite one path
 rather than accumulating versions.
+
+## Qwen3: three bugs, found by tracing rather than guessing
+
+The artifact compiled, loaded in 876 ms, bound all 48 layers -- and
+produced token 0 for every position. Three distinct causes, each found
+only after the previous was fixed.
+
+**1. 3D expert tensors.** Qwen3's stacked `switch_mlp.gate_proj` is
+`[128, 768, 256]` -- expert, row, word. `place_quant` assumed two
+dimensions and read the expert count as the row count.
+
+**2. Per-head q/k norm.** Qwen3's `q_norm.weight` is `[128]`, one weight
+shared across heads and applied to each head separately. OLMoE's is
+`[2048]`, applied once across the whole projection. The OLMoE form
+computes one mean-square over 4096 values instead of 32 separate ones and
+reads a 128-element weight far out of bounds.
+
+**3. BF16 scales.** This was the one producing NaN. Qwen3 stores scales
+and biases as BF16; OLMoE uses F16. Both are 16 bits, split differently
+(BF16: 8 exponent, 7 mantissa; F16: 5 and 10). The kernels read `__half`,
+so most BF16 values land with an all-ones exponent field: NaN.
+
+The compiler now converts BF16 to F16 when writing the artifact, so the
+runtime and kernels stay single-format.
+
+## What found it
+
+Final output said only that something was wrong. Dumping intermediate
+state said where:
+
+```
+QWEN3: after all layers  mean NaN  std NaN  non-finite 2048/2048
+OLMOE: after all layers  mean +0.003116  std 0.208576  non-finite 0
+```
+
+Then per-layer:
+
+```
+L0 qb: 0/16 non-finite      <- attention fine
+L0 attn_out: 0/16           <- still fine
+L0 acts: 16/16 non-finite   <- MoE produced NaN
+```
+
+Attention clean, `acts` all NaN, so the fault was in `moe_gate_up_off`.
+Checking the kernel's indexing proved it was in range, which left the
+values themselves -- and the dtype column of the checkpoint index showed
+BF16 against OLMoE's F16.
+
+This is the same method that found the router bug on Metal: **compare
+intermediate state, not final output.** Three times now it has gone
+straight to the layer rather than circling.

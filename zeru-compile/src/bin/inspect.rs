@@ -112,6 +112,31 @@ fn main() {
     for (k, v) in &by_role {
         println!("  {k:<14} {v}");
     }
+
+    // Dimensions of the first of each role. A shape that is wrong here
+    // produces an artifact that loads cleanly and computes nonsense, so it
+    // is worth printing rather than inferring from byte counts.
+    println!("\nfirst tensor of each role (rows x cols):");
+    let mut shown = std::collections::BTreeSet::new();
+    for i in 0..n_tensors {
+        // SAFETY: the table holds n_tensors descriptors.
+        let td: TensorDesc = unsafe {
+            core::ptr::read_unaligned(
+                raw[tbo + i * core::mem::size_of::<TensorDesc>()..].as_ptr() as *const TensorDesc
+            )
+        };
+        let role = format!("{:?}", td.role);
+        if shown.insert(role.clone()) {
+            println!(
+                "  {role:<14} {} x {}  (w {:.1} MB, s {:.1} MB, b {:.1} MB)",
+                td.rows,
+                td.cols,
+                td.data_len as f64 / 1e6,
+                td.scales_len as f64 / 1e6,
+                td.biases_len as f64 / 1e6
+            );
+        }
+    }
     println!("  total tensor bytes {:.2} GB", total as f64 / 1e9);
 
     // The check that matters: no tensor may point past the weights section.

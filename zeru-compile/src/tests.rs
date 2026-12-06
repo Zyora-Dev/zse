@@ -220,3 +220,51 @@ fn stacked_expert_rows_are_per_expert_not_total() {
     assert_eq!((rows2, cols2), (768, 2048), "2D: already per-expert");
     assert_eq!(rows3, rows2, "both layouts must yield the same rows");
 }
+
+#[test]
+fn bf16_to_f16_round_trips_real_values() {
+    // Qwen3 stores scales and biases as BF16 where OLMoE uses F16. Both
+    // are 16 bits but split differently (BF16: 8 exponent, 7 mantissa;
+    // F16: 5 and 10), so reading one as the other gives NaN for most
+    // values. That produced NaN in the first MoE layer and every token
+    // came out 0.
+    fn bf(x: f32) -> u16 {
+        (x.to_bits() >> 16) as u16
+    }
+    fn f16_to_f32(h: u16) -> f32 {
+        let sign = ((h & 0x8000) as u32) << 16;
+        let e = ((h >> 10) & 0x1f) as u32;
+        let m = (h & 0x3ff) as u32;
+        if e == 0 {
+            if m == 0 {
+                return f32::from_bits(sign);
+            }
+            let v = m as f32 * (1.0 / 16_777_216.0);
+            return if sign != 0 { -v } else { v };
+        }
+        if e == 0x1f {
+            return f32::from_bits(sign | 0x7f80_0000 | (m << 13));
+        }
+        f32::from_bits(sign | ((e + 127 - 15) << 23) | (m << 13))
+    }
+
+    // Magnitudes typical of 4-bit quantisation scales and biases.
+    for &v in &[
+        0.0052f32, -0.0052, 0.047, -0.047, 1.0, -1.0, 0.0, 1e-4, -1e-4, 0.5, 65504.0,
+    ] {
+        let got = f16_to_f32(crate::emit::bf16_to_f16_pub(bf(v)));
+        // BF16 has only 7 mantissa bits, so the input is already coarse;
+        // the conversion must not add more than f16 rounding on top.
+        let want = f32::from_bits((bf(v) as u32) << 16);
+        let tol = (want.abs() * 1e-2).max(1e-7);
+        assert!(
+            (got - want).abs() <= tol,
+            "bf16 {v} -> f32 {want} -> f16 {got}, error {}",
+            (got - want).abs()
+        );
+        assert!(
+            got.is_finite() || !want.is_finite(),
+            "finite input {want} produced non-finite {got}"
+        );
+    }
+}
