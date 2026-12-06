@@ -15,6 +15,7 @@
 
 pub mod header;
 pub mod plan;
+pub mod safetensors;
 pub mod tape;
 
 pub use header::{AttnKind, Header, HeaderError, ModelShape, QuantScheme, SectionRef};

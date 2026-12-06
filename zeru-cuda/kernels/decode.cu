@@ -1,0 +1,387 @@
+// The non-MoE half of a decode step: embedding, norms, RoPE, KV write,
+// paged attention, router, and argmax.
+//
+// Ports of zeru-metal's equivalents. Where the Metal version was tuned for
+// a narrow GPU with little threadgroup memory, these are sized for an A100
+// (108 SMs, 48 KB shared per block by default).
+
+#include <cuda_fp16.h>
+#include <cstdint>
+
+struct AttnParams {
+    unsigned int n_heads;
+    unsigned int n_kv_heads;
+    unsigned int head_dim;
+    unsigned int page_size;
+    unsigned int max_pages;
+    unsigned int seq_len;
+    float scale;
+};
+
+struct Q4Params { unsigned int n_rows, n_cols, group_size; };
+
+// ---- embedding -------------------------------------------------------
+
+extern "C" __global__ void embed_lookup(
+    const unsigned int* __restrict__ w,
+    const __half* __restrict__ scales,
+    const __half* __restrict__ biases,
+    __half* __restrict__ out,
+    unsigned int token, unsigned int d, unsigned int group)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) return;
+    const unsigned int words_per_row = d >> 3;
+    const unsigned int groups_per_row = d / group;
+    const unsigned int word = w[(size_t)token * words_per_row + (i >> 3)];
+    const unsigned int nib = (word >> (4 * (i & 7))) & 0xF;
+    const size_t g = (size_t)token * groups_per_row + i / group;
+    out[i] = __float2half((float)nib * __half2float(scales[g]) + __half2float(biases[g]));
+}
+
+// ---- rmsnorm ---------------------------------------------------------
+//
+// One block. d <= 8192, so a single block with a shared-memory reduction
+// is enough; splitting it would cost more in launches than it saves.
+
+extern "C" __global__ void rmsnorm(
+    const __half* __restrict__ x, const __half* __restrict__ weight,
+    __half* __restrict__ out, unsigned int d, float eps)
+{
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = __half2float(x[i]);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+
+    __shared__ float partial[32];
+    __shared__ float scale_sh;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+
+    const float s = scale_sh;
+    for (unsigned int i = tid; i < d; i += n) {
+        out[i] = __float2half(__half2float(x[i]) * s * __half2float(weight[i]));
+    }
+}
+
+// ---- RoPE ------------------------------------------------------------
+//
+// Non-traditional (NeoX) layout: pairs (i, i + head_dim/2).
+
+extern "C" __global__ void rope_inplace(
+    __half* __restrict__ x, unsigned int n_heads, unsigned int head_dim,
+    unsigned int pos, float theta)
+{
+    const unsigned int half_dim = head_dim >> 1;
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_heads * half_dim) return;
+
+    const unsigned int h = idx / half_dim, i = idx % half_dim;
+    const float freq = __powf(theta, -(float)(2*i) / (float)head_dim);
+    const float angle = (float)pos * freq;
+    float c, s;
+    __sincosf(angle, &s, &c);
+
+    const unsigned int base = h * head_dim;
+    const float a = __half2float(x[base + i]);
+    const float b = __half2float(x[base + i + half_dim]);
+    x[base + i]            = __float2half(a*c - b*s);
+    x[base + i + half_dim] = __float2half(a*s + b*c);
+}
+
+// ---- KV cache write --------------------------------------------------
+
+extern "C" __global__ void kv_write(
+    const __half* __restrict__ k, const __half* __restrict__ v,
+    __half* __restrict__ k_pages, __half* __restrict__ v_pages,
+    unsigned int pos, unsigned int page_size,
+    unsigned int n_kv_heads, unsigned int head_dim)
+{
+    const unsigned int n = n_kv_heads * head_dim;
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    // Identity block table: logical page == physical page.
+    const size_t dst = ((size_t)pos / page_size * page_size + pos % page_size) * n + i;
+    k_pages[dst] = k[i];
+    v_pages[dst] = v[i];
+}
+
+// ---- paged attention -------------------------------------------------
+//
+// One block per (head, chunk) with an online softmax, then a merge pass.
+//
+// The Metal version used one threadgroup per head and was limited by
+// threadgroup memory (16 KB of reduction slots allowed only two groups per
+// core). An A100 has 48 KB per block and 108 SMs, but decode still gives
+// only n_heads blocks, so splitting the sequence into chunks is what
+// supplies enough parallelism here.
+
+#define ATTN_MAX_HEAD_DIM 128
+
+extern "C" __global__ void paged_attention_split(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k_pages,
+    const __half* __restrict__ v_pages,
+    const unsigned int* __restrict__ block_table,
+    float* __restrict__ part_acc,   // [head][chunk][head_dim]
+    float* __restrict__ part_m,     // [head][chunk]
+    float* __restrict__ part_l,
+    AttnParams p, unsigned int n_chunks)
+{
+    const unsigned int head  = blockIdx.x;
+    const unsigned int chunk = blockIdx.y;
+    if (head >= p.n_heads || chunk >= n_chunks) return;
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int hd = p.head_dim;
+    const unsigned int per_chunk = (p.seq_len + n_chunks - 1) / n_chunks;
+    const unsigned int start = chunk * per_chunk;
+    const unsigned int end = min(start + per_chunk, p.seq_len);
+    const size_t out_base = ((size_t)head * n_chunks + chunk) * hd;
+
+    if (start >= end) {
+        if (tid == 0) {
+            part_m[head*n_chunks + chunk] = -INFINITY;
+            part_l[head*n_chunks + chunk] = 0.0f;
+            for (unsigned int d = 0; d < hd; ++d) part_acc[out_base + d] = 0.0f;
+        }
+        return;
+    }
+
+    const unsigned int group = p.n_heads / p.n_kv_heads;
+    const unsigned int kv_head = head / group;
+    const __half* qv = q + (size_t)head * hd;
+
+    float m_i = -INFINITY, l_i = 0.0f;
+    float acc[ATTN_MAX_HEAD_DIM];
+    for (unsigned int d = 0; d < hd; ++d) acc[d] = 0.0f;
+
+    for (unsigned int pos = start + tid; pos < end; pos += tcount) {
+        const unsigned int page = block_table[pos / p.page_size];
+        const unsigned int slot = pos % p.page_size;
+        const size_t base = (((size_t)page * p.page_size + slot) * p.n_kv_heads + kv_head) * hd;
+
+        float dot = 0.0f;
+        const __half2* k2 = reinterpret_cast<const __half2*>(k_pages + base);
+        const __half2* q2 = reinterpret_cast<const __half2*>(qv);
+        for (unsigned int d = 0; d < hd/2; ++d) {
+            const float2 kf = __half22float2(k2[d]);
+            const float2 qf = __half22float2(q2[d]);
+            dot = fmaf(qf.x, kf.x, fmaf(qf.y, kf.y, dot));
+        }
+        dot *= p.scale;
+
+        const float m_new = fmaxf(m_i, dot);
+        const float corr = __expf(m_i - m_new);
+        const float w = __expf(dot - m_new);
+        const __half2* v2 = reinterpret_cast<const __half2*>(v_pages + base);
+        for (unsigned int d = 0; d < hd/2; ++d) {
+            const float2 vf = __half22float2(v2[d]);
+            acc[2*d]   = fmaf(acc[2*d],   corr, w*vf.x);
+            acc[2*d+1] = fmaf(acc[2*d+1], corr, w*vf.y);
+        }
+        l_i = fmaf(l_i, corr, w);
+        m_i = m_new;
+    }
+
+    // Merge threads within the block. Combining two online-softmax states
+    // requires rescaling both to a common max; the operation is
+    // associative, so any reduction order gives the same answer.
+    __shared__ float sh_m[32], sh_l[32];
+    __shared__ float sh_acc[32][ATTN_MAX_HEAD_DIM];
+    const unsigned int nslots = min(tcount, 32u);
+    for (unsigned int s = tid; s < 32; s += tcount) {
+        sh_m[s] = -INFINITY; sh_l[s] = 0.0f;
+        for (unsigned int d = 0; d < hd; ++d) sh_acc[s][d] = 0.0f;
+    }
+    __syncthreads();
+
+    const unsigned int my = tid % nslots;
+    const unsigned int rounds = (tcount + nslots - 1) / nslots;
+    for (unsigned int r = 0; r < rounds; ++r) {
+        if (tid / nslots == r) {
+            const float m_old = sh_m[my];
+            const float m_new = fmaxf(m_old, m_i);
+            const float c_old = (m_old == -INFINITY) ? 0.0f : __expf(m_old - m_new);
+            const float c_new = (m_i   == -INFINITY) ? 0.0f : __expf(m_i   - m_new);
+            for (unsigned int d = 0; d < hd; ++d)
+                sh_acc[my][d] = fmaf(sh_acc[my][d], c_old, acc[d]*c_new);
+            sh_l[my] = fmaf(sh_l[my], c_old, l_i*c_new);
+            sh_m[my] = m_new;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float m_f = -INFINITY, l_f = 0.0f;
+        float out_acc[ATTN_MAX_HEAD_DIM];
+        for (unsigned int d = 0; d < hd; ++d) out_acc[d] = 0.0f;
+        for (unsigned int s = 0; s < nslots; ++s) {
+            if (sh_m[s] == -INFINITY) continue;
+            const float m_new = fmaxf(m_f, sh_m[s]);
+            const float c_f = (m_f == -INFINITY) ? 0.0f : __expf(m_f - m_new);
+            const float c_s = __expf(sh_m[s] - m_new);
+            for (unsigned int d = 0; d < hd; ++d)
+                out_acc[d] = fmaf(out_acc[d], c_f, sh_acc[s][d]*c_s);
+            l_f = fmaf(l_f, c_f, sh_l[s]*c_s);
+            m_f = m_new;
+        }
+        part_m[head*n_chunks + chunk] = m_f;
+        part_l[head*n_chunks + chunk] = l_f;
+        for (unsigned int d = 0; d < hd; ++d) part_acc[out_base + d] = out_acc[d];
+    }
+}
+
+extern "C" __global__ void attention_merge(
+    const float* __restrict__ part_acc,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    __half* __restrict__ out,
+    AttnParams p, unsigned int n_chunks)
+{
+    const unsigned int head = blockIdx.x;
+    if (head >= p.n_heads || threadIdx.x != 0) return;
+    const unsigned int hd = p.head_dim;
+
+    float m_f = -INFINITY, l_f = 0.0f;
+    float acc[ATTN_MAX_HEAD_DIM];
+    for (unsigned int d = 0; d < hd; ++d) acc[d] = 0.0f;
+
+    for (unsigned int c = 0; c < n_chunks; ++c) {
+        const float m_c = part_m[head*n_chunks + c];
+        if (m_c == -INFINITY) continue;
+        const float l_c = part_l[head*n_chunks + c];
+        const size_t base = ((size_t)head*n_chunks + c) * hd;
+        const float m_new = fmaxf(m_f, m_c);
+        const float c_f = (m_f == -INFINITY) ? 0.0f : __expf(m_f - m_new);
+        const float c_c = __expf(m_c - m_new);
+        for (unsigned int d = 0; d < hd; ++d)
+            acc[d] = fmaf(acc[d], c_f, part_acc[base+d]*c_c);
+        l_f = fmaf(l_f, c_f, l_c*c_c);
+        m_f = m_new;
+    }
+
+    __half* o = out + (size_t)head * hd;
+    const float inv = (l_f > 0.0f) ? (1.0f / l_f) : 0.0f;
+    for (unsigned int d = 0; d < hd; ++d) o[d] = __float2half(acc[d] * inv);
+}
+
+// ---- router ----------------------------------------------------------
+//
+// Softmax over ALL experts, then top-k of the probabilities.
+// norm_topk_prob is FALSE for OLMoE: the selected weights are used as-is
+// and sum to slightly under 1. Qwen3 sets it true, hence the flag.
+
+extern "C" __global__ void router_topk(
+    const float* __restrict__ logits,
+    unsigned int* __restrict__ out_experts,
+    float* __restrict__ out_weights,
+    unsigned int n_experts, unsigned int k, unsigned int norm_topk)
+{
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    __shared__ float sh[256];
+    __shared__ unsigned int shi[256];
+    __shared__ bool taken[256];
+    __shared__ float maxl_sh, denom_sh;
+
+    float m = -INFINITY;
+    for (unsigned int i = tid; i < n_experts; i += tcount) m = fmaxf(m, logits[i]);
+    sh[tid] = m;
+    for (unsigned int i = tid; i < n_experts; i += tcount) taken[i] = false;
+    __syncthreads();
+    if (tid == 0) {
+        float mm = -INFINITY;
+        for (unsigned int i = 0; i < tcount; ++i) mm = fmaxf(mm, sh[i]);
+        maxl_sh = mm;
+    }
+    __syncthreads();
+    const float maxl = maxl_sh;
+
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < n_experts; i += tcount) sum += __expf(logits[i] - maxl);
+    sh[tid] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float d = 0.0f;
+        for (unsigned int i = 0; i < tcount; ++i) d += sh[i];
+        denom_sh = d;
+    }
+    __syncthreads();
+    const float denom = denom_sh;
+
+    for (unsigned int s = 0; s < k; ++s) {
+        float best = -INFINITY; unsigned int bi = 0;
+        for (unsigned int i = tid; i < n_experts; i += tcount) {
+            if (!taken[i] && logits[i] > best) { best = logits[i]; bi = i; }
+        }
+        sh[tid] = best; shi[tid] = bi;
+        __syncthreads();
+        if (tid == 0) {
+            float bv = -INFINITY; unsigned int b = 0;
+            for (unsigned int i = 0; i < tcount; ++i) {
+                if (sh[i] > bv) { bv = sh[i]; b = shi[i]; }
+            }
+            taken[b] = true;
+            out_experts[s] = b;
+            out_weights[s] = __expf(bv - maxl) / denom;
+        }
+        __syncthreads();
+    }
+
+    if (norm_topk != 0 && tid == 0) {
+        float t = 0.0f;
+        for (unsigned int s = 0; s < k; ++s) t += out_weights[s];
+        for (unsigned int s = 0; s < k; ++s) out_weights[s] /= t;
+    }
+}
+
+// ---- small utilities -------------------------------------------------
+
+extern "C" __global__ void cast_f32_f16(
+    const float* __restrict__ src, __half* __restrict__ dst, unsigned int n)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half(src[i]);
+}
+
+extern "C" __global__ void accum_scaled(
+    __half* __restrict__ dst, const float* __restrict__ src,
+    float w, unsigned int n)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half(fmaf(w, src[i], __half2float(dst[i])));
+}
+
+extern "C" __global__ void argmax_kernel(
+    const float* __restrict__ logits, unsigned int* __restrict__ out,
+    unsigned int n)
+{
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    float best = -INFINITY; unsigned int bi = 0;
+    for (unsigned int i = tid; i < n; i += tcount) {
+        if (logits[i] > best) { best = logits[i]; bi = i; }
+    }
+    __shared__ float sh[1024];
+    __shared__ unsigned int shi[1024];
+    sh[tid] = best; shi[tid] = bi;
+    __syncthreads();
+    if (tid == 0) {
+        float bv = -INFINITY; unsigned int b = 0;
+        for (unsigned int i = 0; i < tcount; ++i) {
+            if (sh[i] > bv) { bv = sh[i]; b = shi[i]; }
+        }
+        out[0] = b;
+    }
+}

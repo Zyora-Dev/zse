@@ -4,6 +4,8 @@
 //! backend, for the same reason.
 
 pub mod device;
+pub mod model;
 pub mod driver;
 
 pub use device::{Device, DeviceBuffer, Function, Module, Timer};
+pub use model::{AttnParams, ModelConfig, MoeParams, Q4Params};

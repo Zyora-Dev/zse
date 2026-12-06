@@ -10,7 +10,7 @@ pub mod expert_store;
 pub mod matmul;
 pub mod model;
 pub mod objc;
-pub mod safetensors;
+pub use zeru_format::safetensors;
 
 pub use attention::{
     AttnParams, AttnSplitParams, BEST_THREADS_PER_GROUP, PAGED_ATTENTION_SPLIT_SRC,

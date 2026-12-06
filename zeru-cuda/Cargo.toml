@@ -5,6 +5,7 @@ edition = "2021"
 description = "CUDA backend. Driver API bound by hand, no crates."
 
 [dependencies]
+zeru-format = { path = "../zeru-format" }
 
 [profile.release]
 opt-level = 3

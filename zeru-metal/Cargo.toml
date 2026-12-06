@@ -5,6 +5,7 @@ edition = "2021"
 description = "Metal backend. Objective-C runtime bindings written by hand, no crates."
 
 [dependencies]
+zeru-format = { path = "../zeru-format" }
 zeru-cache = { path = "../zeru-cache" }
 
 [profile.release]
