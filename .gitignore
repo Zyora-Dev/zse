@@ -1,0 +1,20 @@
+# Build artifacts
+target/
+**/target/
+
+# Model weights and checkpoints: gigabytes, and not ours to redistribute.
+trace-capture/model-olmoe/
+trace-capture/model/
+trace-capture/.venv/
+*.safetensors
+*.zeru
+*.bin
+
+# ...but the captured routing trace is small and is a real result.
+!trace-capture/trace-olmoe.bin
+
+# Logs and scratch
+*.log
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,12 @@
+[package]
+name = "zeru-cache"
+version = "0.0.1"
+edition = "2021"
+description = "Expert cache: keeps hot MoE experts resident, streams the rest."
+
+[dependencies]
+zeru-format = { path = "../zeru-format" }
+
+[profile.release]
+opt-level = 3
+lto = true

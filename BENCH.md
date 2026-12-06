@@ -1,0 +1,1119 @@
+# Measurements — M5, 16 GB, 2026-12-06
+
+All numbers measured on this machine. Where something is modeled rather than
+measured, it says so.
+
+## 1. Artifact open (cold start)
+
+12.89 GB artifact, cold cache, separate process:
+
+| Phase | Time |
+|---|---|
+| `open()` — open + 256 B pread + validate + mmap | **8 us** |
+| `drop()` — munmap | 3 us |
+
+Constant in file size: nothing is read or parsed. vLLM spends ~2 s on
+`import torch` before touching a model.
+
+**Caveat:** this measures the loader only. No kernels, no GPU, no tokens.
+
+## 2. Storage bandwidth — the number that governs streaming
+
+Scattered 2.36 MB reads (one expert at Q4), cold cache before every run:
+
+| Path | 1 thread | 4 | 8 | 16 |
+|---|---|---|---|---|
+| mmap page faults | 0.46 | 1.01 | 1.80 | 2.35 GB/s |
+| **pread** | **4.91** | **7.51** | **7.63** | 7.03 GB/s |
+
+Sequential whole-file read: **6.7 GB/s** (device ceiling).
+
+**Threaded pread hits device bandwidth. Page faults get 31% of it.**
+Single-threaded pread beats 16-threaded mmap.
+
+### Design consequence
+
+The loader should mmap for *layout* — zero-copy addressing, instant open —
+but expert streaming must use explicit threaded `pread` into the cache, not
+demand paging. `Residency::Mapped` stays correct for dense weights;
+MoE experts need a different path.
+
+This inverts the original plan, which assumed madvise(WILLNEED) prefetch on
+the mapping would be enough. It is not.
+
+## 3. Expert cache simulation
+
+Qwen3-30B-A3B shape, 48 layers, 8/128 experts, 2.36 MB per expert at Q4.
+Hit rates from simulation; tok/s = 7.63 GB/s ÷ bytes faulted per token.
+
+Moderate skew + locality (the plausible case):
+
+| Slots/layer | Cache RAM | Best policy | Hit rate | tok/s |
+|---|---|---|---|---|
+| 8 | 0.91 GB | LRU | 35.6% | 13.1 |
+| 16 | 1.81 GB | pinned(8)+LRU | 54.6% | 18.5 |
+| 32 | 3.63 GB | pinned(16)+LRU | 66.5% | 25.1 |
+| 48 | 5.44 GB | pinned(24)+LRU | 74.8% | 33.4 |
+| 64 | 7.25 GB | pinned(32)+LRU | 81.3% | 45.1 |
+
+Even the pessimistic case (weak skew, weak locality) gives 65% at 64 slots.
+
+**Policy ranking is stable across all three assumption sets:**
+pinned+LRU > LFU > LRU > none, with Belady 8-15 points above the best real
+policy. Profile-then-pin is worth roughly 6-8 points over plain LRU at
+mid capacities — matching what the llama.cpp PoC reported (42% pinned,
+56% pinned+LRU).
+
+**Sweet spot: 32 slots/layer. 3.6 GB of cache, ~25 tok/s, 12 GB model on
+16 GB of RAM.** That is usable, and it beats the 13 tok/s llama.cpp PoC
+figure — though against a modeled trace, not a real one.
+
+### What is modeled, not measured
+
+Routing skew and temporal locality are synthetic. The generator reproduces
+properties from the literature (Zipf-ish expert popularity, cross-token
+reuse, per-layer independence) but is not a real model's routing. Absolute
+hit rates must be rechecked against a real trace before being quoted.
+Policy *ranking* is robust across the assumption sweep; absolute numbers
+are not.
+
+## Benchmark traps hit this session
+
+**1. Sparse files.** The synthetic artifact was written by seeking past
+holes, so most of it never hit disk. Reading holes returns zeros from the
+kernel at ~50,000 GB/s. Always verify with `st_blocks * 512 ≈ st_size`.
+
+**2. Elided reads.** The C benchmark accumulated into a local the compiler
+could prove unused, so it deleted the loads. Fix: `volatile` sink. Symptom
+was 49,684 GB/s — faster than RAM, which is the tell.
+
+**3. Teardown counted as startup.** First open() measurement read 1447 us
+because it included munmap of a mapping left hot by having just written the
+file. Measure open and drop separately.
+
+**4. Insufficient eviction.** Writing and reading 18 GB on a 16 GB machine
+does not reliably evict a mapped file. A dedicated 14 GB eviction file read
+before every single run does.
+
+General rule: any result faster than ~7 GB/s on this machine is a cache hit
+or a measurement bug, not a disk read.
+
+---
+
+# Expert cache — real implementation vs simulator (2026-12-06)
+
+Replayed the captured OLMoE trace (1008 tokens, 16 layers, 8/64 experts)
+through the actual `zeru-cache` code: real LRU, real threaded pread, real
+bytes on disk.
+
+| Slots/layer | Arena | Simulator | **Measured** | GB/token |
+|---|---|---|---|---|
+| 8 | 0.40 GB | 28.4% | **28.4%** | 0.288 |
+| 16 | 0.81 GB | 54.1% | **54.1%** | 0.185 |
+| 24 | 1.21 GB | 68.0% | **68.0%** | 0.129 |
+| 32 | 1.61 GB | 78.5% | **78.5%** | 0.087 |
+| 48 | 2.42 GB | 92.6% | **92.6%** | 0.030 |
+
+Exact agreement at every capacity. The implementation does what the model
+said it would, and 0 short reads / 0 errors across 59,250 reads.
+
+## The throughput number in the replay is NOT disk bandwidth
+
+The replay reports ~27 GB/s, which is four times the measured SSD ceiling
+of 6.7 GB/s. Reason: the synthetic artifact is only 3.22 GB, so it fits in
+RAM and most reads are served by the page cache.
+
+Real disk-bound throughput is the earlier measurement: **7.63 GB/s with 8
+pread threads**. To measure streaming honestly, the artifact must exceed
+RAM, which needs the Qwen3-30B trace (128 experts, ~12 GB of experts).
+
+What the replay DOES establish: the policy is correct, the I/O path is
+correct, and the hit rates are real.
+
+## Design note: wait() per layer is conservative
+
+The replay calls `wait()` after every layer's request, serialising I/O with
+compute. The real engine should issue layer N+1's reads before computing
+layer N, using the router's lookahead. That overlap is not yet implemented
+and is where the remaining latency win lives.
+
+---
+
+# Pipelining: closing the I/O/compute gap (2026-12-06)
+
+Three modes over the real OLMoE trace, compute simulated by busy-wait
+(absolute times meaningless; ratios are the result):
+
+    serial    request -> wait -> compute
+    overlap   request -> compute -> wait
+    spec      overlap + speculative prefetch
+
+| Config | overlap | spec |
+|---|---|---|
+| 8 slots, 100us/layer | **1.21x** | 1.14x |
+| 8 slots, 400us/layer | **1.71x** | 1.51x |
+| 16 slots, 100us/layer | **1.43x** | 1.42x |
+| 16 slots, 400us/layer | **1.75x** | 1.75x |
+
+## Overlap: 1.2-1.8x for free
+
+Moving `wait()` after compute is the entire fix. No prediction, no extra
+reads, no policy change. The router finishes before expert compute begins,
+so the window already exists -- `replay.rs` was simply throwing it away.
+
+The gain grows with compute time, as expected: more compute means more I/O
+hidden behind it.
+
+## Speculation: does not work here. Dropped.
+
+Measured, as predictors of a layer's next expert set:
+
+| Predictor | Accuracy |
+|---|---|
+| Same layer, previous token | 41.0% |
+| Union of last 2 tokens | 51.2% |
+| Union of last 4 tokens | 64.3% |
+| **Layer N -> layer N+1** | **12.6%** |
+
+12.6% is chance (8 of 64 = 12.5%). **Layers route independently**, so
+nothing within a token can be predicted from the layer before it.
+
+That leaves only cross-token prediction, which has nowhere to run:
+layer l+1 of token t-1 was processed one iteration ago and is still
+resident (measured 100% already-resident). The sole genuine target is the
+next token's layer 0, prefetched while the last layer computes -- one
+prefetch per token, so the ceiling is tiny by construction.
+
+Measured at 10 slots: 1701 speculative reads, 29% already resident, and
+the result was SLOWER (2.26s vs 2.08s) with hit rate slightly down and
+6 GB of extra reads. Speculation evicts live working-set entries to make
+room for guesses.
+
+**Conclusion: implement overlap. Do not implement speculation.** The
+`prefetch()` API stays (it is correct, and tested) but nothing calls it.
+
+## Two benchmark bugs found while measuring this
+
+1. First `spec` mode prefetched `at(t,l)` -- the experts `request()` had
+   just made resident. 0 speculative reads, mode identical to overlap.
+2. Second attempt prefetched `at(t-1,l+1)`, which the loop processed one
+   iteration earlier. Also 100% resident.
+
+Both looked like working code and reported plausible speedups. The tell was
+`spec_reads == 0`; without that counter the benchmark would have "proved"
+speculation worked when it never ran.
+
+---
+
+# Metal backend + paged attention (2026-12-06)
+
+## Objective-C bridge
+
+Hand-written bindings to objc_msgSend, no `metal`/`objc` crates. About
+twenty selectors: device, queue, buffer, library, pipeline, command buffer,
+encoder, dispatch.
+
+Verified by running real kernels and checking computed values (8 tests):
+vector add, scalar passing via setBytes, oversized-buffer rejection, and
+200 repeated dispatches to catch retain/release errors.
+
+Device facts (M5): SIMD width **32** (same as an NVIDIA warp -- tiling
+should port to CUDA), max buffer 9.53 GB, unified memory, 1024 threads
+per group.
+
+## Paged attention kernel
+
+KV stored as fixed-size pages plus a per-sequence block table, so sequences
+share one pool without reserving max_seq_len each. Online (Flash-style)
+softmax keeps a running max and sum, so no [seq_len] scratch is ever
+allocated -- that array would otherwise bound context length.
+
+Supports GQA: n_kv_heads < n_heads, several query heads per KV head. The
+Qwen3-30B ratio is 32:4, an 8x KV saving before any quantisation.
+
+Validated against an independent CPU reference (naive materialise-then-
+softmax, sharing no structure with the kernel's online algebra), 9 tests:
+
+| Test | What it would catch |
+|---|---|
+| single head | basic correctness |
+| GQA 8 heads / 2 KV | head-group mapping |
+| non-contiguous pages | **block-table indexing** -- an identity mapping would hide this |
+| partial last page (len 1,7,15,17,31) | reading past seq_len into the next sequence |
+| threadgroup sizes 32/64/128/256 | online-softmax merge algebra |
+| 2048-token sequence | scratch-free reduction over 128 pages |
+
+## Two kernel bugs found
+
+**1. MSL attribute shapes.** Mixing `uint2 [[threadgroup_position_in_grid]]`
+with `uint [[thread_position_in_threadgroup]]` is rejected: all position
+attributes must agree in shape. Now all `uint3`.
+
+**2. Uninitialised threadgroup memory -> NaN.** The reduction merged into
+`sh_acc` before zeroing it, so garbage flowed through `exp()`. Single-head
+tests PASSED because with one thread the merge loop never ran. Only the
+multi-thread cases exposed it.
+
+That is the argument for testing across threadgroup sizes: a reduction bug
+is invisible at the smallest dispatch.
+
+---
+
+# Making attention fast (2026-12-06)
+
+## Roofline first
+
+A pure streaming kernel measures what the device can actually do:
+
+| Buffer | GB/s |
+|---|---|
+| 16 MB | 70 |
+| 64 MB | 107 |
+| 256 MB | 130 |
+| 1 GB | 130 |
+
+**Peak: 130-138 GB/s.** Every memory-bound kernel is judged against this,
+not against a spec sheet.
+
+## Attention: 44.6 -> 81 GB/s (1.8x)
+
+Qwen3-30B shape (32 heads / 4 KV heads / head_dim 128), 64 seqs x 2048 ctx:
+
+| Threads/group | GB/s |
+|---|---|
+| 32 | 78.5 |
+| **64** | **81.0** |
+| 96 | 80.2 |
+| 128 | 75.6 |
+| 256 | 62.4 |
+
+The 256 default was 1.3x slower than optimal. Cause: the reduction has only
+32 slots, so threads beyond ~64 queue for the same slots while the barrier
+serialises them. Raising the slot count would move this optimum -- worth
+trying if attention ever becomes the bottleneck.
+
+Reproducibility: 81.0 / 81.3 / 80.8 / 80.8 / 81.1 over five runs.
+
+**81 of 130 GB/s = 62% of roofline.** Respectable, not finished.
+
+## What did NOT work: vectorising loads
+
+Changing the inner loops from `half` to `half4` (8 bytes per load instead
+of 2) changed nothing: 44.6 GB/s before, 44.6 after. The bottleneck was
+never load width -- it was reduction serialisation. The vectorised version
+is kept because it is no worse and is the right shape for later work, but
+it earned none of the speedup.
+
+Worth recording as a reminder that the obvious optimisation was the wrong
+one, and that measuring the roofline first is what made the real cause
+findable.
+
+## Measurement trap
+
+Running the full sweep (which exercises six configurations in sequence)
+reports 62.6 GB/s for the same config that measures 81 GB/s in isolation.
+Earlier dispatches leave the GPU in a different state. Benchmark one
+configuration per process invocation.
+
+## Still open on attention
+
+- 62% of roofline, not 90%.
+- No comparison against MLX or llama.cpp attention yet.
+- simdgroup_matrix not used; this is a scalar-accumulator kernel.
+- Batch-1 decode (1 seq x 8192) hits 89 GB/s, better than batched, because
+  one long sequence gives each threadgroup more work.
+
+## Priority note
+
+For a MoE decode step, expert matmuls (3 matrices x 8 experts per layer at
+4-bit) dominate attention. Attention was optimised first because it was
+already written; the quantised matmul kernel is where the larger win is.
+
+---
+
+# Q4 expert matmul (2026-12-06)
+
+The kernel that actually dominates MoE decode: 8 active experts x 3
+matrices x 48 layers = **962 MB of weights read per token** for
+Qwen3-30B-A3B. Attention reads a fraction of that.
+
+## Ceiling
+
+Streaming the same byte volume with no unpacking: **129 GB/s**, matching
+the general roofline. So dequantisation must be free, or it costs tok/s
+directly.
+
+## Achieved
+
+768 rows x 2048 cols, group size 64:
+
+| Threads/group | GB/s | % of roofline |
+|---|---|---|
+| **32** | **89.1** | **69%** |
+| 64 | 86.8 | 67% |
+| 128 | 79.6 | 62% |
+| 256 | 64.9 | 50% |
+
+Small threadgroups win: one group per output row, and 2048 columns is only
+256 uchar4 loads to share. Extra threads add reduction cost without adding
+work. The 768 rows already supply enough threadgroups to fill the GPU.
+
+Note this is the opposite of attention's optimum (64 threads there, 32
+here) -- the right size depends on how much work one threadgroup owns, so
+it must be measured per kernel rather than set globally.
+
+## What this implies end to end
+
+| Scenario | ms/token (experts only) | tok/s ceiling |
+|---|---|---|
+| At roofline (129 GB/s) | 7.4 | 135 |
+| At current 89 GB/s | 10.8 | 93 |
+
+Those numbers assume every expert is resident. With streaming from disk the
+cache hit rate applies on top.
+
+## Format
+
+Nibble-packed, two weights per byte, index 0 in the low nibble. One f16
+scale per 64 weights along the input dimension. Value = (nibble - 8) *
+scale. Same convention as llama.cpp Q4_0 and MLX 4-bit, so existing
+checkpoints import without conversion.
+
+Known cost: scale = max|w|/7 makes the range asymmetric. The encoding has
+a -8 level but no real weight maps to it, so one of 16 levels is wasted.
+An asymmetric scheme with a zero-point would recover it. Test
+`q4_symmetric_range_is_asymmetric_by_design` pins this so it is a decision,
+not an accident.
+
+## Verified against CPU
+
+8 tests: nibble packing convention, quantise/dequantise roundtrip within
+4-bit representable error, matvec vs CPU on the real 768x2048 expert shape,
+stability across threadgroup sizes 32-256, and all-zero weights (scale 0
+must not produce NaN).
+
+Correctness is checked against the DEQUANTISED weights, not the originals.
+Comparing to the originals would hide a kernel bug inside quantisation
+noise.
+
+---
+
+# End-to-end decode: tokens/sec (2026-12-06)
+
+First number comparable to another engine. Full path per layer:
+RMSNorm -> Q projection -> paged attention -> output projection ->
+RMSNorm -> router -> 8 experts x (gate, up, SwiGLU, down) -> accumulate.
+
+## Result
+
+Qwen3-30B-A3B shape, M5 16 GB, measured at 24 layers and extrapolated to 48
+(linearity verified below):
+
+| Context | 24 layers measured | **48 layers extrapolated** |
+|---|---|---|
+| 512 | 12.3 ms/token (81 tok/s) | **27 ms/token, ~37 tok/s** |
+| 2048 | 15.9 ms/token (63 tok/s) | **32 ms/token, ~31 tok/s** |
+
+Effective bandwidth 74-96 GB/s, i.e. **57-74% of the 129 GB/s roofline**.
+
+## Why extrapolation is legitimate here
+
+Bandwidth is flat with depth, so time scales linearly:
+
+| Layers | ms/token | GB/s |
+|---|---|---|
+| 4 | 2.75 | 91.6 |
+| 8 | 5.42 | 93.0 |
+| 16 | 10.89 | 92.6 |
+| 24 | 16.26 | 93.1 |
+
+48 layers of this shape needs 15.9 GB of weights, which does not fit
+alongside the OS on a 16 GB machine -- the exact problem the expert cache
+exists to solve. Measuring 24 and doubling is honest; claiming a measured
+48-layer number would not be.
+
+## Context barely matters
+
+24 layers: 11.3 ms at ctx 128 vs 15.9 ms at ctx 2048. A 16x context
+increase costs 40% more time. Expert weights dominate, as predicted:
+481 MB/token of experts against 201 MB of KV at ctx 512.
+
+This is the structural reason MoE suits memory-constrained machines, and
+why the expert cache is the right thing to have built first.
+
+## Against the reference point
+
+llama.cpp's Metal MoE prototype reached **13 tok/s** on an M1 Pro 16 GB for
+Qwen3-30B-A3B (GitHub discussion #23324).
+
+Zeru extrapolates to **~31-37 tok/s** on an M5 16 GB.
+
+NOT a like-for-like comparison. Different silicon (M5 vs M1 Pro), and the
+llama.cpp figure includes streaming experts from disk while this one
+assumes weights are resident. The honest claim is that the kernels are in
+the right performance class, not that Zeru is 2.5x faster.
+
+## What is real and what is not
+
+REAL: paged attention, Q4 matmuls, RMSNorm, router top-k, SwiGLU, residual
+accumulation -- all running as Metal kernels on GPU, dispatched in one
+command buffer per token.
+
+NOT REAL:
+- Weights are random, not a checkpoint. Outputs are meaningless numbers.
+  This measures COST, not correctness as language modelling.
+- No embedding lookup, no LM head over the vocabulary. A real model adds
+  both, so actual tok/s will be LOWER.
+- K/V projections are not written into the cache (decode measured against
+  a pre-filled cache).
+- Experts dispatch at fixed offsets rather than the router's choice. Same
+  byte volume, same cost, but not the real indexing.
+- Router weights are a constant 0.125 rather than read from sel_w.
+
+The number is an upper bound on this hardware for this shape. Closing the
+gaps above will move it down, not up.
+
+---
+
+# Zeru vs MLX on OLMoE-1B-7B-4bit (2026-12-06)
+
+Same model, same weights, same quantisation, same GPU.
+
+## Format verification first
+
+**MLX does not use the Q4_0 convention.** Checked before trusting any
+number:
+
+| | Formula | Packing |
+|---|---|---|
+| Q4_0 / llama.cpp | `(nibble - 8) * scale` | 2 nibbles per byte |
+| **MLX** | **`nibble * scale + bias`** | **8 nibbles per u32, LE** |
+
+Verified against `mx.dequantize` on real OLMoE weights: nibbles
+[12,7,5,12...] with scale -0.005234, bias 0.047119 give
+[-0.01569, 0.01048, 0.02095...], matching exactly.
+
+Loading a checkpoint with the wrong formula produces plausible numbers, not
+an error. A second kernel (`q4_mlx_matvec`) implements the MLX scheme, and
+`verify_mlx` checks it against MLX's own computed output on a real tensor:
+
+    CPU dequantise vs MLX: max abs error 0.000331
+    GPU kernel vs MLX:     max abs error 0.000330
+
+That is f16 rounding, not a format difference. **Zeru's kernel agrees with
+MLX on real checkpoint weights.**
+
+## Throughput
+
+| Engine | tok/s | Notes |
+|---|---|---|
+| MLX (mlx-lm) | **144.7** | median of 5 runs, 100 tokens each |
+| Zeru | 138.6 | kernels only, no LM head |
+| **Zeru + LM head (estimated)** | **~126** | the honest figure |
+
+Zeru's decode path skips the embedding lookup and the LM head over 50,304
+vocab entries. That head is 58 MB/token against Zeru's measured 579 MB, so
+adding it costs ~10%: 7.22 -> 7.94 ms/token.
+
+**Honest result: Zeru is ~13% slower than MLX.**
+
+Zeru's effective bandwidth is 80.2 GB/s, 62% of the 129 GB/s roofline, so
+MLX is reaching roughly 71%. The gap is optimisation headroom, not an
+architectural deficit.
+
+## What this does and does not establish
+
+ESTABLISHED:
+- The Q4 kernel is numerically correct against a real checkpoint.
+- The kernels are competitive with a mature, Apple-optimised engine on
+  first attempt, within 13%.
+
+NOT ESTABLISHED:
+- Zeru still cannot generate text. No embedding, no LM head, no tokeniser
+  wiring, weights not loaded from the checkpoint into the decode path.
+- The comparison is decode cost only. MLX's number includes prompt
+  processing across 100-token generations.
+
+## Ollama not benchmarked
+
+Not installed, and would need ~100 MB plus a separate ~4 GB GGUF download.
+MLX is the better comparison regardless: identical weights and quantisation
+format, so the measurement isolates kernel quality. Ollama would add GGUF
+conversion differences as a confounder. Worth doing later as a third point,
+not as the primary reference.
+
+---
+
+# Zeru generates text (2026-12-06)
+
+```
+prompt: "The capital of France is"
+
+ZERU: ' Paris.\n\nThe Louvre is a world-f'
+MLX:  'Paris.\n\nThe Louvre is a world-'
+```
+
+**Identical output**, token for token, from the real OLMoE-1B-7B-4bit
+checkpoint. Logits match too: top-5 [7785, 417, 671, 247, 1051] with values
+[15.469, 11.565, 11.036, 10.993, 10.754] against MLX's
+[15.469, 11.562, 11.031, 10.992, 10.766].
+
+Zeru is an inference engine, not a benchmark.
+
+## Two bugs, both found by comparing layer-by-layer against MLX
+
+The first output was ' not at this time in the EU.' -- fluent English, but
+wrong. Fluent-but-wrong is the characteristic failure of a numerical bug in
+a transformer: RMSNorm rescales after every layer, so errors stay bounded
+and the text stays grammatical while the facts go.
+
+**Bug 1: f16 subnormal conversion.** `f16_to_f32` normalised the mantissa
+and then wrote the exponent as `e + 127 + 15` instead of `e + 127 - 15`.
+f16 bits 32 (1.907e-06) came back as 512.0, an overshoot of 2^30.
+
+Only in the CPU debug path, so it corrupted diagnostics rather than output
+-- but it made the embedding look 340,000x too large and sent the first
+investigation in the wrong direction. Every synthetic test used
+normal-range values; real checkpoint weights are full of subnormals.
+
+Fixed by computing `mant * 2^-24` directly instead of normalising, which
+removes the chance to get the exponent wrong at all.
+
+**Bug 2: the router. This was the real one.**
+
+Two errors in one kernel:
+
+1. The weight must be `softmax(logits)[expert]`, not `exp(logit)`. Softmax
+   normalises over all 64 experts, including the 56 not selected.
+2. **OLMoE sets `norm_topk_prob = false`**, so the selected weights are
+   used as-is and sum to ~0.999. The kernel divided by their sum
+   unconditionally.
+
+Together these doubled every layer's output: layer 0 std was 0.0139 against
+MLX's 0.0069. Qwen3 sets `norm_topk_prob = true`, so this is a per-model
+flag, not a constant.
+
+## Method that found it
+
+Dump the hidden state after the embedding and after each layer, from both
+engines, and compare mean and std:
+
+| | MLX | Zeru (before fix) |
+|---|---|---|
+| after embed | mean +0.00004, std 0.00311 | matched |
+| after layer 0 | std 0.00688 | **0.01389 (2x)** |
+
+The embedding matching ruled out loading and dequantisation. The exact
+factor of 2 at layer 0 pointed at a normalisation, not an indexing error.
+Breaking MLX's layer 0 into attention / residual / MoE / residual located
+it in the MoE branch within minutes.
+
+This is worth keeping as the standard procedure: **compare intermediate
+states, not final output.** Final output tells you something is wrong;
+intermediate states tell you where.
+
+## Speed with real weights
+
+31.5 tok/s generating 31 tokens, versus MLX's 144.7 tok/s on the same model.
+
+Zeru is 4.6x slower here, NOT the 13% gap the kernel benchmark suggested.
+The difference is dispatch overhead, not kernel speed: `generate` commits
+and waits three times per layer (attention, experts, head) because the
+router's choice must come back to the CPU to index expert buffers. That is
+16 layers x 3 round trips = 48 GPU synchronisations per token, against
+MLX's single graph.
+
+The fix is indirect dispatch or an expert-indexed kernel that reads the
+router's output on the GPU. The kernels themselves are already within 13%.
+
+## Status
+
+- 28 tests passing
+- Loads real safetensors (9,527 tensors, zero dependencies)
+- Matches MLX exactly on logits and generated tokens
+- 31.5 tok/s, with a known and fixable 4.6x dispatch overhead
+
+---
+
+# Closing the dispatch gap (2026-12-06)
+
+| Stage | tok/s |
+|---|---|
+| Original (per-expert dispatch, CPU readback) | 31.5 |
+| Fused MoE kernel | 48.2 |
+| **+ single command buffer per token** | **~63** |
+| MLX | ~155 |
+
+**2x faster, same tokens**: output stayed byte-identical to MLX at every
+step (`7785,15,187,187,510,6100,39798,310,247,1533,14,71`).
+
+## What the profiler actually said
+
+Per-token breakdown before the fix:
+
+    total 37.25 ms
+      attn+router  7.58 ms (20%)
+      expert path 28.49 ms (76%)   <- here
+      cpu readback 0.01 ms (0%)    <- NOT the problem
+
+The CPU readback of the router's choice cost nothing measurable. The cost
+was **640 dispatches per token** in the expert path (5 per expert x 8
+experts x 16 layers) at ~0.045 ms of fixed launch cost each: 28.5 ms of
+overhead against 5.1 ms of actual data movement.
+
+## Fix 1: fuse the expert path
+
+One kernel per stage that loops over all selected experts internally,
+reading the router's output from a GPU buffer. 40 dispatches per layer
+becomes 3.
+
+A first version looped over experts inside `moe_down_accum` with a
+threadgroup barrier in the loop, which serialised all 8. Splitting it into
+`moe_down` (one threadgroup per row x expert) plus a `moe_reduce` pass
+parallelised it.
+
+Isolated kernel performance (`bench_moe`):
+
+| Threads | gate_up | down |
+|---|---|---|
+| 32 | 0.185 ms (102 GB/s) | 0.131 ms (72 GB/s) |
+| 64 | 0.165 ms (**114 GB/s**) | 0.140 ms (68 GB/s) |
+| 128 | 0.245 ms (77 GB/s) | 0.243 ms (39 GB/s) |
+
+gate_up reaches **88% of the 129 GB/s roofline**. The kernels total
+4.88 ms/token against a 5.1 ms theoretical floor -- they are essentially
+done.
+
+## Fix 2: one command buffer per token
+
+Even fused, `generate` committed 16 times per token. Measured cost of a
+`commit_and_wait`: **0.261 ms**, so 16 of them is 4.2 ms of pure stall.
+Encoding the whole token -- embedding, all 16 layers, LM head -- into a
+single command buffer removed it.
+
+Also hoisted a per-token buffer allocation out of the loop.
+
+## Remaining gap: ~63 vs ~155 tok/s
+
+Kernels account for 4.9 ms/token. Measured is ~15.9 ms. The missing 11 ms
+is CPU-side encoding: ~130 `setBuffer`/`setBytes`/`dispatch` calls per
+token, each crossing the Objective-C message-send boundary.
+
+MLX avoids this by building the command buffer once and replaying it.
+The fix for Zeru is the same idea the compiler was designed for: the
+execution tape should be encoded once into a reusable command buffer,
+with only the changing scalars (position, sequence length) rebound.
+
+That is a real argument for the artifact format rather than a workaround --
+the tape exists precisely so dispatch can be precomputed.
+
+## Measurement note
+
+Throughput climbs across consecutive runs (54 -> 69 -> 72 tok/s) as the GPU
+clocks up. Numbers here are after a 120-token warm-up, and still vary
+59-67 tok/s run to run. Any single measurement of this engine is +/- 15%.
+
+---
+
+# Chasing the rest of the gap (2026-12-06)
+
+| Stage | tok/s |
+|---|---|
+| Original | 31.5 |
+| Fused MoE | 48.2 |
+| Single command buffer | ~63 |
+| **+ parallel router** | **~74** |
+| MLX | ~155 |
+
+**2.3x total, output unchanged** at every step.
+
+## The plan was wrong, and measuring said so
+
+Last session concluded the remaining gap was "CPU-side encoding, ~130
+message sends per token" and proposed encoding the tape once into a
+reusable command buffer.
+
+First I checked whether Metal allows that:
+
+    -[IOGPUMetalCommandBuffer validate]: failed assertion
+    'commit an already committed command buffer'
+
+**Command buffers cannot be replayed.** Indirect command buffers (ICBs) can
+be -- verified working on this M5, encode once and execute every token.
+
+Then I measured the thing ICBs would fix:
+
+    CPU encoding:     0.12 ms (1%)
+    GPU execute+wait: 11.76 ms (99%)
+
+**CPU encoding was never the bottleneck.** Building the ICB machinery would
+have been days of work for a 1% ceiling. The earlier estimate attributed the
+gap to encoding by subtraction -- total minus isolated kernel time -- which
+silently assumed everything unaccounted for was CPU cost.
+
+## Where the GPU time actually goes
+
+Each component measured in isolation:
+
+| Component | Time | Bandwidth |
+|---|---|---|
+| Expert matmuls | 4.88 ms | 102-114 GB/s |
+| Q/K/V/O projections (64) | 1.37 ms | 110 GB/s |
+| LM head | 0.49 ms | 119 GB/s |
+| RMSNorms (48) + routers (16) | 1.61 ms | n/a |
+| **Sum** | **8.34 ms** | |
+| **Measured GPU** | **11.68 ms** | |
+
+The big matmuls are at 79-92% of the 129 GB/s roofline. They are done.
+
+## The fix that worked: parallel router
+
+The router's top-k ran on ONE thread scanning 64 experts k times while the
+other 63 idled. It cost **0.066 ms per call** -- more than the entire
+50,304-row LM head matmul (0.049 ms per row-block).
+
+Rewritten as a cooperative threadgroup reduction: **0.029 ms**, a 2.3x
+improvement on that kernel and ~11 tok/s end to end.
+
+General lesson: a kernel that reads almost no data can still dominate if it
+runs at 1/64th of the GPU's width. Bandwidth is the right metric for
+matmuls and useless for control-flow kernels.
+
+## Remaining 3.3 ms, unexplained
+
+Attention plus the small utility kernels (RoPE, KV write, cast, accumulate)
+are not individually measured yet. 292 dispatches per token at ~0.01 ms of
+launch overhead would be ~3 ms, which fits -- but that is an inference, and
+the last inference of this kind was wrong. It needs measuring before any
+more work is aimed at it.
+
+## Honest status vs MLX
+
+~74 vs ~155 tok/s: Zeru is 2.1x slower. The matmul kernels are at
+roofline; the gap is dispatch count and the kernels not yet profiled.
+MLX fuses far more aggressively into fewer, larger kernels.
+
+---
+
+# CORRECTION: earlier bandwidth numbers were wrong (2026-12-06)
+
+Two claims in the sections above are retracted.
+
+## Retraction 1: "gate_up reaches 114 GB/s, 88% of roofline"
+
+`bench_moe` allocated weight buffers filled with a single repeated value
+(`0x5A5A5A5A`). The GPU caches that, so the kernel was never reading from
+memory at all. With **real checkpoint weights** the same kernel at the same
+threadgroup size measures **35.5 GB/s**, not 114.
+
+The kernels were never at 88% of roofline. That number was a measurement
+artifact of synthetic data.
+
+## Retraction 2: "the remaining gap is CPU-side encoding"
+
+Measured directly: CPU encoding is **0.12 ms of 11.9 ms, i.e. 1%**. The
+earlier claim was derived by subtracting isolated kernel times from the
+total and attributing the remainder to the CPU, without measuring it.
+
+Metal command buffers also cannot be replayed at all (verified: commit
+throws). Indirect command buffers can, and work on this M5 -- but they
+would address the 1%, so building them would have been wasted work.
+
+## What measuring every stage actually showed
+
+Each kernel timed individually, with real weights, in its own command
+buffer (`stages.rs`):
+
+| Stage | ms/token | count | ms each |
+|---|---|---|---|
+| moe gate+up | 8.49 | 16 | 0.531 |
+| moe down | 6.38 | 16 | 0.399 |
+| attention | 4.40 | 16 | 0.275 |
+| router topk | 2.16 | 16 | 0.135 |
+| qkvo projections | 1.36 | 64 | 0.021 |
+| lm_head | 0.54 | 1 | 0.540 |
+| everything else | 0.63 | 180 | — |
+
+Note the SUM is 23.96 ms while `generate` measures 11.9 ms for the same
+work. `stages.rs` uses one command buffer per kernel, so every row carries
+~0.26 ms of commit overhead. **Per-stage times here are upper bounds; the
+ratios between them are what matters.**
+
+## Threadgroup tuning, redone on real weights
+
+| Threads | gate_up GB/s | down GB/s |
+|---|---|---|
+| **32** | **165** | **101** |
+| 64 | 156 | 92 |
+| 128 | 138 | 70 |
+| 256 | 109 | 50 |
+| 512 | 80 | 30 |
+
+Reproducible to three digits across three runs. **32 threads is optimal,
+which is what was already configured** -- so no change, but now verified
+rather than assumed.
+
+These figures exceed the 129 GB/s roofline because 150 repetitions hit the
+same 8 experts, which stay cached. Real decode touches a different set each
+token, so the true figure is between this and the 35.5 GB/s cold number.
+
+## Method going forward
+
+1. Never fill benchmark buffers with repeated values. Use real weights.
+2. Never attribute time by subtraction. Measure the component directly.
+3. Check any result against the roofline; above it means caching, not speed.
+4. Report the end-to-end number as the result. Component times are for
+   deciding what to work on, not for claiming performance.
+
+## Verified end-to-end
+
+~73 tok/s (74.3 / 73.1 / 71.4 over three warmed 200-token runs), output
+byte-identical to MLX. MLX is ~155 tok/s on the same model and machine.
+
+---
+
+# Three optimisations attempted, two worked (2026-12-06)
+
+Baseline before this round: ~74 tok/s. After: **~78 tok/s** (median of six
+400-token runs: 77.4, 77.5, 77.6, 78.9, 79.3, 80.6). Output byte-identical
+to MLX throughout.
+
+All kernel numbers below are measured on REAL checkpoint weights.
+
+## 1. uint4 loads — WORKED (+2 tok/s)
+
+Changed both MoE kernels from `uint` to `uint4` loads: 16 bytes per
+instruction instead of 4.
+
+The effect was not a uniform speedup but a shift in the optimum:
+
+| Threads | gate_up before | gate_up after |
+|---|---|---|
+| 32 | **165 GB/s** | 115 |
+| 64 | 156 | **165** |
+
+Same peak bandwidth, but reached with 64 threads instead of 32. The gain
+came from `down`, which improved from 109 to 118 GB/s.
+
+## 2. Manual unroll by 2 — FAILED, reverted
+
+Issued two uint4 loads before consuming either, intending to keep a second
+memory request in flight.
+
+Measured **135 GB/s against 164** for the un-unrolled version. The compiler
+already schedules these loads well, and the branching needed for the
+odd-length tail cost more than the unroll saved. Reverted.
+
+## 3. Fusing gate+up+down — STRUCTURALLY IMPOSSIBLE
+
+`down` row r needs every one of the 1024 `acts` values for its slot, and
+those come from 1024 separate `gate_up` threadgroups. Combining them would
+need a device-wide barrier inside a dispatch, which Metal does not provide.
+
+The alternative -- one threadgroup per slot covering the whole ffn
+dimension -- means 8 threadgroups for 8.4 MB, far too little parallelism.
+
+Not attempted further. Recording it so it is not retried.
+
+## 3b. Two rows per down threadgroup — WORKED (+2 tok/s)
+
+The analysis for (3) showed why `down` was slower than `gate_up`: a down
+row is 576 bytes of weights against gate_up's 1152, so each threadgroup had
+half the sequential run.
+
+Pairing adjacent rows per threadgroup doubles the run:
+
+| | before | after |
+|---|---|---|
+| down @ 32 threads | 118 GB/s | **130.5 GB/s** |
+
+Dispatch grid halved to compensate.
+
+## Current per-kernel configuration
+
+| Kernel | Threads | GB/s |
+|---|---|---|
+| moe gate_up | 64 | 165 |
+| moe down | 32 | 130 |
+
+The two differ because their row lengths differ. A single global
+threadgroup size would leave ~10% on the table.
+
+## Status
+
+~78 tok/s against MLX's ~155. Still 2x behind, but the MoE kernels are now
+the fastest part rather than the bottleneck they were.
+
+---
+
+# Attention: the real limiter was threadgroup memory (2026-12-06)
+
+**78 -> ~89 tok/s** (median of six 400-token runs). Output byte-identical
+to MLX. 28 tests passing.
+
+## Measuring first exposed a stale number
+
+The old attention benchmark used the Qwen3-30B shape (GQA, 32/4 heads) with
+uniform synthetic KV, and reported 81 GB/s. Re-measured at OLMoE's actual
+shape (16/16 heads, full MHA) with distinct KV data:
+
+| ctx | ms | GB/s |
+|---|---|---|
+| 64 | 0.260 | 2.0 |
+| 256 | 0.277 | 7.6 |
+| 1024 | 0.343 | 24.5 |
+
+**7.6 GB/s at ctx 256 -- 6% of roofline.** And note the time barely moves
+with context: 0.26 ms for 0.5 MB, 0.28 ms for 2.1 MB. Four times the data
+for 6% more time is the signature of idle hardware, not slow memory.
+
+## First hypothesis: too few threadgroups. WRONG.
+
+Decode dispatches (1 seq x 16 heads) = 16 threadgroups on a GPU with ~10
+cores. The obvious fix is to split the sequence into chunks so each head
+gets several threadgroups, merging the partial online-softmax states
+afterwards (which is exact, since the merge is associative).
+
+Built it. **It was slower at every setting:**
+
+| chunks | ms @ ctx 256 |
+|---|---|
+| 1 (original) | 0.277 |
+| 2 | 0.293 |
+| 4 | 0.580 |
+| 16 | 1.088 |
+
+More threadgroups made it monotonically worse, which says the limit was
+never the number of threadgroups.
+
+## Actual cause: 16 KB of threadgroup memory per group
+
+The reduction used 32 slots:
+
+    threadgroup float sh_acc[32][128];   // 32 x 128 x 4 = 16 KB
+
+On a ~32 KB threadgroup memory budget that allows **two threadgroups per
+core**. Dispatching more could not help -- they queued. The split-sequence
+version made it worse because it added groups that could not be resident.
+
+Reducing to 8 slots (4 KB) allows eight groups per core:
+
+| Slots | Threadgroup mem | ms @ ctx 256 |
+|---|---|---|
+| 4 | 2 KB | 0.158 |
+| **8** | **4 KB** | **0.142** |
+| 16 | 8 KB | 0.173 |
+| 32 | 16 KB | 0.277 |
+
+**0.277 -> 0.142 ms, a 2x improvement from one constant.** 8 beats 4
+because below 8 slots the reduction itself becomes the cost.
+
+Bandwidth at ctx 256: 7.6 -> 14.8 GB/s. Still far from roofline, because
+decode attention reads only 2 MB -- it is latency-bound by nature, not
+bandwidth-bound. The gain came from hiding that latency behind more
+concurrent threadgroups.
+
+## Lesson
+
+Occupancy on Apple GPUs is limited by three things: threads per group,
+registers per thread, and **threadgroup memory per group**. The third is
+invisible in a dispatch-count analysis, and it was the binding constraint
+here. Any kernel declaring a large `threadgroup` array should have that
+size swept before anything else is tuned.
+
+The split-sequence kernel is kept in `attention.rs` as
+`PAGED_ATTENTION_SPLIT_SRC` with its measurements recorded, so the approach
+is not retried blindly. It may become useful for long-context prefill,
+where there genuinely is not enough parallelism.
+
+## Cumulative
+
+| Stage | tok/s |
+|---|---|
+| First working version | 31.5 |
+| Fused MoE | 48 |
+| Single command buffer | 63 |
+| Parallel router | 74 |
+| uint4 + 2-row down | 78 |
+| **Attention threadgroup memory** | **~89** |
+| MLX | ~155 |
+
+2.8x total. Now 1.7x behind MLX rather than 4.6x.
+
+---
+
+# Expert cache connected (2026-12-06)
+
+Experts now stream from disk instead of being uploaded in full. Output is
+byte-identical to the full-upload path:
+
+    7785,15,187,187,510,6100,39798,310,247,1533,14,71
+
+## Measured, 300 tokens
+
+| Slots/layer | Resident | Hit rate | tok/s |
+|---|---|---|---|
+| 16 | **0.91 GB** | 50.2% | 36.9 |
+| 32 | 1.81 GB | 73.1% | 29.0 |
+| 48 | 2.72 GB | 92.7% | 38.9 |
+| 64 (all) | 3.62 GB | 97.6% | 42.8 |
+
+Hit rates match what the simulator predicted from the real routing trace
+back at the start (16 slots -> 54%, 32 -> 78%, 48 -> 93%), which is the
+first end-to-end confirmation that the early analysis was sound.
+
+**0.91 GB resident against 3.62 GB of weights: a 4x reduction.**
+
+The tok/s column is not monotonic (29.0 at 32 slots vs 36.9 at 16) because
+disk reads interleave with GPU work and the page cache state differs
+between runs. Treat these as the same order of magnitude, not a ranking.
+
+## How it works
+
+1. `pack_experts` rewrites the checkpoint's scattered expert tensors into
+   fixed-size page-aligned blocks, one per (layer, expert). This is the job
+   the Zeru compiler will eventually do.
+2. `SlotMap` maps expert ids to a bounded set of slots per layer, LRU.
+3. Misses are filled by threaded `pread` into a page-aligned arena.
+4. The arena is wrapped as a Metal buffer with
+   `newBufferWithBytesNoCopy` -- on Apple Silicon the CPU and GPU share it,
+   so a cache fill needs no transfer. Verified by
+   `no_copy_buffer_shares_memory_with_cpu`, which writes from the GPU and
+   reads back through the original CPU pointer.
+5. `moe_gate_up_slots` / `moe_down_slots` index the arena by slot instead
+   of by expert id.
+
+## The bug this found
+
+First run produced token 0 at every position. The cache was healthy (97.4%
+hit, 54 reads, 0 errors), so the fault was in how the kernels read the
+arena.
+
+`ExpertSizes::offsets()` advanced past each scale section by `sb * 2`
+bytes. But `pack_experts` writes weights, then scales, then **biases** --
+so each section is `sb * 4` bytes. Every offset after the first landed
+inside the previous projection's biases.
+
+`packed_bytes()` had the same error, so the block size was 3.34 MB instead
+of 3.54 MB.
+
+The existing test passed because it asserted the same wrong arithmetic:
+
+    assert_eq!(o[2], sz.gate_w + sz.gate_sb*2);   // encoded the bug
+
+Rewritten to check that the offsets exactly tile `packed_bytes()`, which
+fails if either is wrong. That assertion then caught `packed_bytes()`
+immediately.
+
+Lesson: a test that restates the implementation's arithmetic verifies
+nothing. The assertion has to come from an independent invariant -- here,
+that the pieces tile the whole block with no gap or overlap.
+
+## What this unlocks
+
+OLMoE fits in RAM either way, so this is a demonstration rather than a
+necessity. The point is Qwen3-30B: 15.9 GB of experts, which does not fit
+on a 16 GB machine at all. At 16 slots/layer it would need ~2.3 GB
+resident.
+
+MLX cannot do this -- it loads the whole model or fails.

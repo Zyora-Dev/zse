@@ -1,0 +1,12 @@
+[package]
+name = "zeru-metal"
+version = "0.0.1"
+edition = "2021"
+description = "Metal backend. Objective-C runtime bindings written by hand, no crates."
+
+[dependencies]
+zeru-cache = { path = "../zeru-cache" }
+
+[profile.release]
+opt-level = 3
+lto = true
