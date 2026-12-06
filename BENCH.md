@@ -1260,3 +1260,63 @@ output's own magnitude.
 
 A kernel that is correct on real weights can still fail a test built on
 unrealistic ones.
+
+---
+
+# CUDA generates text (2026-12-06)
+
+Zeru runs on NVIDIA. Same checkpoint, same output as the Metal backend:
+
+```
+prompt: "The capital of France is"
+
+' Paris.\n\nThe Louvre is a world-famous art museum in Paris.\n\nThe Eiffel Tower is'
+```
+
+Token ids match Metal exactly over 25 tokens:
+
+    7785,15,187,187,510,6100,39798,310,247,1533,14,71,14919,1445,16064,
+    275,7785,15,187,187,510,444,1648,293,20610
+
+Two backends, two vendors, two instruction sets, one answer. That is the
+check that matters -- it means the model math, the quantisation format and
+the KV layout are all genuinely shared rather than coincidentally similar.
+
+## Throughput
+
+| | tok/s |
+|---|---|
+| Metal, M5 16 GB | ~89 |
+| **CUDA, A100 80GB** | **143** (142.8 / 142.9 / 143.7 / 143.9) |
+| MLX, M5, same model | ~155 |
+
+Weight upload: 2.2 s for 3.9 GB.
+
+## 1.6x for 12.4x the bandwidth
+
+The A100 has 12.4x the memory bandwidth of the M5 (1607 vs 130 GB/s) and
+returns 1.6x the tokens. That gap is the whole remaining opportunity, and
+it is explained by two things already measured:
+
+1. **Dequantisation is the bottleneck, not memory.** A control kernel
+   reading the same bytes hits 1092 GB/s where the real kernel manages
+   428. On the M5 these kernels were memory-bound; the A100's bandwidth
+   advantage moved the limit onto the nibble-unpack arithmetic.
+
+2. **Launch overhead dominates small kernels.** An A100 kernel launch
+   costs ~10 us. A decode step issues roughly 290 launches, so ~2.9 ms per
+   token goes to launches alone -- against the 7 ms a token actually takes.
+   The M5's launch cost is far lower relative to its compute.
+
+Neither is a design problem. Both are known, measured, and fixable:
+cheaper dequantisation (`__byte_perm`/`lop3`, `half2` arithmetic), and
+CUDA graphs to replay the decode step as one launch.
+
+## Getting the model there
+
+Uploading 3.9 GB from the laptop ran at 1.4 MB/s (~40 min). Downloading
+the same file onto the A100 box directly from HuggingFace ran at ~137
+MB/s and finished in under a minute.
+
+Worth remembering for any future remote work: pull on the remote, do not
+push from the client.
