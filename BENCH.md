@@ -1663,3 +1663,57 @@ flag: it makes the runtime believe it is doing something it cannot.
 The second one is the remaining piece: `run` maps all weights, so it does
 not yet stream experts. `generate_streaming` does that from a checkpoint.
 Joining them is the next step.
+
+---
+
+# CUDA runs compiled artifacts (2026-12-06)
+
+The artifact path now works on NVIDIA, producing the same tokens as the
+checkpoint path and as the Metal backend:
+
+```
+7785,15,187,187,510,6100,39798,310,247,1533,14,71
+```
+
+## Startup
+
+Both measured cold, after evicting 20 GB through the page cache:
+
+| Path | Weight loading | Total wall |
+|---|---|---|
+| Checkpoint | 2.3 s upload | **5.67 s** |
+| **Artifact** | **254 ms** | **0.52 s** |
+
+**11x end to end**, 9x on the load step itself. Less dramatic than Metal's 3,400x, and the
+reason is architectural rather than a shortcoming:
+
+- Apple Silicon shares memory between CPU and GPU, so the Metal backend
+  wraps the mapped weights with `newBufferWithBytesNoCopy` and binds them
+  in 2.4 ms without copying anything.
+- The A100 is discrete. 3.89 GB still has to cross PCIe. The artifact
+  cannot avoid that transfer -- it can only make it ONE contiguous copy of
+  bytes already in the right layout, instead of 9,527 separate uploads
+  preceded by parsing a tensor index.
+
+257 ms for 3.89 GB is about 15 GB/s, which is roughly PCIe gen4 x16 speed,
+so the transfer is running at the bus limit. There is nothing further to
+win here without keeping weights resident between runs.
+
+## Throughput unchanged
+
+146 tok/s from the artifact (145.8 / 146.7 / 146.4 over 300 tokens)
+against 144-155 from the checkpoint path. Addressing
+weights by offset into one buffer costs nothing versus thousands of
+separate allocations.
+
+## The same compiler bug appeared here
+
+The first CUDA artifact run produced `5347,5347,5347,...` -- identical to
+the first Metal artifact run, and for the same reason: the VM still had
+the compiler build that set the q/k-norm flag without placing the
+tensors. 163 tensors where 195 were needed.
+
+Worth noting because it is a useful property of the design: the artifact
+is the only thing that crossed between machines, and the same defect
+produced the same wrong tokens on completely different hardware. A bug in
+the compiler is a bug everywhere, which is the point of having one.

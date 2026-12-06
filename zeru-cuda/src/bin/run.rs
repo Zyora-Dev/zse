@@ -1,0 +1,359 @@
+//! Generate from a compiled artifact on CUDA.
+//!
+//! The checkpoint path spends seconds before the first token parsing 9,527
+//! tensor descriptors and uploading each separately. This uploads the
+//! weights section once, as one contiguous copy already in the layout the
+//! kernels want, and addresses tensors by byte offset.
+
+use zeru_cuda::*;
+use zeru_format::tape::{OpKind, TensorDesc};
+
+const PTX_OFF: &str = include_str!("../../kernels/offset.ptx");
+const PTX_MOE: &str = include_str!("../../kernels/moe.ptx");
+const PTX_DEC: &str = include_str!("../../kernels/decode.ptx");
+
+fn arg<T>(v: &mut T) -> *mut core::ffi::c_void {
+    v as *mut T as *mut core::ffi::c_void
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct OffQ4 {
+    w: u64, s: u64, b: u64,
+    rows: u32, cols: u32, group: u32, _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct OffMoe {
+    gw: u64, gs: u64, gb: u64,
+    uw: u64, us: u64, ub: u64,
+    dw: u64, ds: u64, db: u64,
+    d_model: u32, ffn_dim: u32, group_size: u32, n_active: u32,
+    e_rows: u32, d_rows: u32,
+}
+
+fn q4(t: &TensorDesc, group: u32) -> OffQ4 {
+    OffQ4 {
+        w: t.data_offset, s: t.scales_offset, b: t.biases_offset,
+        rows: t.rows, cols: t.cols, group, _pad: 0,
+    }
+}
+
+struct LayerBind {
+    norm1: u64, norm2: u64,
+    q_norm: u64, k_norm: u64,
+    q: OffQ4, k: OffQ4, v: OffQ4, o: OffQ4,
+    router: OffQ4,
+    moe: OffMoe,
+    norm_topk: u32,
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.len() < 2 {
+        eprintln!("usage: run <artifact.zeru> [token_ids] [n_new]");
+        eprintln!();
+        eprintln!("Artifacts come from `zeruc <model-dir> <out.zeru>`.");
+        std::process::exit(2);
+    }
+    let path = &a[1];
+    let tokens: Vec<u32> = a.get(2)
+        .map(|s| s.split(',').filter_map(|t| t.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![510, 5347, 273, 6181, 310]);
+    let n_new: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
+
+    let d = Device::new(0).expect("device 0");
+    eprintln!("device: {}", d.name());
+
+    // --- cold start ---
+    let t_open = std::time::Instant::now();
+    let art = Artifact::open(path, &d).expect("open artifact");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+
+    let h = *art.header();
+    let shape = h.shape;
+    eprintln!("artifact: {:.2} GB, {} layers, {}/{} experts, vocab {}",
+        art.file_len() as f64 / 1e9, shape.n_layers,
+        shape.n_experts_active, shape.n_experts, shape.vocab_size);
+    eprintln!("  opened and uploaded in {open_ms:.1} ms");
+
+    let n_layers = shape.n_layers as usize;
+    let dm = shape.d_model as usize;
+    let hd = shape.head_dim as usize;
+    let qdim = shape.n_heads as usize * hd;
+    let kvdim = shape.n_kv_heads as usize * hd;
+    let ffn = shape.ffn_dim as usize;
+    let na = shape.n_experts_active as usize;
+    let group = shape.quant_group;
+    let vocab = shape.vocab_size as usize;
+
+    // Walk the tape once. It is already in execution order, so this is a
+    // single pass with no name lookups.
+    let mut embed = OffQ4::default();
+    let mut head = OffQ4::default();
+    let mut final_norm = 0u64;
+    let mut layers: Vec<LayerBind> = Vec::new();
+    let mut pend_n1 = 0u64;
+    let mut pend_q = OffQ4::default();
+    let mut pend_k = OffQ4::default();
+    let mut pend_v = OffQ4::default();
+    let mut pend_o = OffQ4::default();
+    let mut pend_qk = (0u64, 0u64);
+
+    for op in art.ops() {
+        let t = |i: usize| art.tensor(op.tensors[i]);
+        match op.kind {
+            OpKind::Embed => embed = q4(t(0).expect("embed tensor"), group),
+            OpKind::AttnQkv => {
+                pend_n1 = t(0).expect("norm1").data_offset;
+                pend_q = q4(t(1).expect("q"), group);
+                pend_k = q4(t(2).expect("k"), group);
+            }
+            // Carries the q/k norms, which do not fit in AttnQkv's slots.
+            OpKind::Prefetch => {
+                pend_qk = (t(0).map(|x| x.data_offset).unwrap_or(0),
+                           t(1).map(|x| x.data_offset).unwrap_or(0));
+            }
+            OpKind::AttnCore => pend_v = q4(t(0).expect("v"), group),
+            OpKind::AttnOut => pend_o = q4(t(0).expect("o"), group),
+            OpKind::MoeRoute => {
+                layers.push(LayerBind {
+                    norm1: pend_n1,
+                    norm2: t(0).expect("norm2").data_offset,
+                    q_norm: pend_qk.0, k_norm: pend_qk.1,
+                    q: pend_q, k: pend_k, v: pend_v, o: pend_o,
+                    router: q4(t(1).expect("router"), group),
+                    moe: OffMoe::default(),
+                    // The flag the artifact carries, so the runtime need
+                    // not know which model family this is.
+                    norm_topk: op.imm,
+                });
+            }
+            OpKind::MoeExpert => {
+                let g = t(0).expect("gate");
+                let u = t(1).expect("up");
+                let dn = t(2).expect("down");
+                let l = layers.last_mut().expect("MoeRoute before MoeExpert");
+                l.moe = OffMoe {
+                    gw: g.data_offset, gs: g.scales_offset, gb: g.biases_offset,
+                    uw: u.data_offset, us: u.scales_offset, ub: u.biases_offset,
+                    dw: dn.data_offset, ds: dn.scales_offset, db: dn.biases_offset,
+                    d_model: dm as u32, ffn_dim: ffn as u32,
+                    group_size: group, n_active: na as u32,
+                    e_rows: g.rows, d_rows: dn.rows,
+                };
+            }
+            OpKind::LmHead => {
+                final_norm = t(0).expect("final norm").data_offset;
+                head = q4(t(1).expect("lm_head"), group);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(layers.len(), n_layers, "tape layer count disagrees with header");
+    eprintln!("  tape: {} ops over {} tensors, {} layers bound",
+              art.ops().len(), art.tensors().len(), layers.len());
+
+    let moff = d.load_module(PTX_OFF.as_bytes()).unwrap();
+    let mmoe = d.load_module(PTX_MOE.as_bytes()).unwrap();
+    let mdec = d.load_module(PTX_DEC.as_bytes()).unwrap();
+    let f_q4 = moff.function("q4_matvec_off").unwrap();
+    let f_embed = moff.function("embed_lookup_off").unwrap();
+    let f_norm = moff.function("rmsnorm_off").unwrap();
+    let f_gu = moff.function("moe_gate_up_off").unwrap();
+    let f_dn = moff.function("moe_down_off").unwrap();
+    let f_rd = mmoe.function("moe_reduce").unwrap();
+    let f_router = mdec.function("router_topk").unwrap();
+    let f_cast = mdec.function("cast_f32_f16").unwrap();
+    let f_accum = mdec.function("accum_scaled").unwrap();
+    let f_attn = mdec.function("paged_attention_split").unwrap();
+    let f_merge = mdec.function("attention_merge").unwrap();
+    let f_rope = mdec.function("rope_inplace").unwrap();
+    let f_kvw = mdec.function("kv_write").unwrap();
+    let f_argmax = mdec.function("argmax_kernel").unwrap();
+
+    let max_ctx = (tokens.len() + n_new + 16) as u32;
+    let page = 16u32;
+    let pages = max_ctx.div_ceil(page);
+    let n_chunks = 8u32;
+
+    let mut x = d.alloc(dm * 2).unwrap();
+    let mut xn = d.alloc(dm * 2).unwrap();
+    let mut tmp = d.alloc(qdim.max(dm).max(vocab) * 4).unwrap();
+    let mut qb = d.alloc(qdim * 2).unwrap();
+    let mut kb = d.alloc(kvdim * 2).unwrap();
+    let mut vb = d.alloc(kvdim * 2).unwrap();
+    let mut qn = d.alloc(qdim * 2).unwrap();
+    let mut kn = d.alloc(kvdim * 2).unwrap();
+    let mut ao = d.alloc(qdim * 2).unwrap();
+    let mut proj = d.alloc(dm * 4).unwrap();
+    let mut acts = d.alloc(na * ffn * 2).unwrap();
+    let mut parts = d.alloc(na * dm * 4).unwrap();
+    let mut rlog = d.alloc(shape.n_experts as usize * 4).unwrap();
+    let mut sel = d.alloc(na * 4).unwrap();
+    let mut selw = d.alloc(na * 4).unwrap();
+    let mut logits = d.alloc(vocab * 4).unwrap();
+    let mut ntok = d.alloc(4).unwrap();
+    let mut pacc = d.alloc(shape.n_heads as usize * n_chunks as usize * hd * 4).unwrap();
+    let mut pm = d.alloc(shape.n_heads as usize * n_chunks as usize * 4).unwrap();
+    let mut pl = d.alloc(shape.n_heads as usize * n_chunks as usize * 4).unwrap();
+    let mut d_token = d.upload(&[tokens[0]]).unwrap();
+    let mut d_pos = d.upload(&[0u32]).unwrap();
+    let mut d_seq = d.upload(&[1u32]).unwrap();
+
+    let kvel = pages as usize * page as usize * shape.n_kv_heads as usize * hd;
+    let mut kp: Vec<DeviceBuffer> =
+        (0..n_layers).map(|_| d.alloc(kvel * 2).unwrap()).collect();
+    let mut vp: Vec<DeviceBuffer> =
+        (0..n_layers).map(|_| d.alloc(kvel * 2).unwrap()).collect();
+    let mut bt = d.upload(&(0..pages).collect::<Vec<u32>>()).unwrap();
+
+    let mut ap = AttnParams {
+        n_heads: shape.n_heads, n_kv_heads: shape.n_kv_heads,
+        head_dim: hd as u32, page_size: page, max_pages: pages,
+        seq_len: 0, scale: 1.0 / (hd as f32).sqrt(),
+    };
+    let mut mpr = MoeParams {
+        d_model: dm as u32, ffn_dim: ffn as u32,
+        group_size: group, n_active: na as u32,
+    };
+
+    let mut out_tokens: Vec<u32> = Vec::new();
+    let mut all = tokens.clone();
+    let t0 = std::time::Instant::now();
+
+    for step in 0..(tokens.len() + n_new) {
+        let mut pos = step as u32;
+        let tok = if step < tokens.len() { tokens[step] } else { *all.last().unwrap() };
+        d_token = d.upload(&[tok]).unwrap();
+        d_pos = d.upload(&[pos]).unwrap();
+        d_seq = d.upload(&[pos + 1]).unwrap();
+
+        let (mut dmu, mut eps) = (dm as u32, 1e-5f32);
+        let (mut nh, mut nkv, mut hdu) = (shape.n_heads, shape.n_kv_heads, hd as u32);
+        let mut theta = 10000.0f32;
+        let mut pg = page;
+        let mut nc = n_chunks;
+        let mut nex = shape.n_experts;
+        let mut ktop = na as u32;
+        let mut one = 1.0f32;
+        let mut vs = vocab as u32;
+
+        // SAFETY (all launches): each argument list matches its kernel's
+        // parameter list in count, order and type.
+        unsafe {
+            let mut eb = embed;
+            f_embed.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
+                art.weights().ptr_arg(), x.as_arg(), arg(&mut eb), d_token.as_arg()])
+                .unwrap();
+
+            for (li, l) in layers.iter().enumerate() {
+                let mut n1 = l.norm1;
+                f_norm.launch((1,1,1),(256,1,1),0, &mut [
+                    x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
+                    arg(&mut n1), arg(&mut dmu), arg(&mut eps)]).unwrap();
+
+                for (bd, dst, n) in [(l.q,&mut qb,qdim),(l.k,&mut kb,kvdim),(l.v,&mut vb,kvdim)] {
+                    let mut p = bd;
+                    f_q4.launch((bd.rows,1,1),(32,1,1),0, &mut [
+                        art.weights().ptr_arg(), xn.as_arg(), tmp.as_arg(),
+                        arg(&mut p)]).unwrap();
+                    let mut nn = n as u32;
+                    f_cast.launch(((n as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
+                        tmp.as_arg(), dst.as_arg(), arg(&mut nn)]).unwrap();
+                }
+
+                // q/k norm when the artifact carries them.
+                let (qsrc, ksrc) = if l.q_norm != 0 {
+                    let (mut qo, mut ko) = (l.q_norm, l.k_norm);
+                    let (mut qd, mut kvd) = (qdim as u32, kvdim as u32);
+                    f_norm.launch((1,1,1),(256,1,1),0, &mut [
+                        qb.as_arg(), art.weights().ptr_arg(), qn.as_arg(),
+                        arg(&mut qo), arg(&mut qd), arg(&mut eps)]).unwrap();
+                    f_norm.launch((1,1,1),(256,1,1),0, &mut [
+                        kb.as_arg(), art.weights().ptr_arg(), kn.as_arg(),
+                        arg(&mut ko), arg(&mut kvd), arg(&mut eps)]).unwrap();
+                    (&mut qn, &mut kn)
+                } else {
+                    (&mut qb, &mut kb)
+                };
+
+                f_rope.launch((((shape.n_heads as usize*hd/2) as u32).div_ceil(256),1,1),
+                    (256,1,1),0, &mut [qsrc.as_arg(), arg(&mut nh), arg(&mut hdu),
+                                       d_pos.as_arg(), arg(&mut theta)]).unwrap();
+                f_rope.launch((((shape.n_kv_heads as usize*hd/2) as u32).div_ceil(256),1,1),
+                    (256,1,1),0, &mut [ksrc.as_arg(), arg(&mut nkv), arg(&mut hdu),
+                                       d_pos.as_arg(), arg(&mut theta)]).unwrap();
+
+                f_kvw.launch(((kvdim as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
+                    ksrc.as_arg(), vb.as_arg(), kp[li].as_arg(), vp[li].as_arg(),
+                    d_pos.as_arg(), arg(&mut pg), arg(&mut nkv), arg(&mut hdu)]).unwrap();
+
+                f_attn.launch((shape.n_heads, n_chunks, 1),(64,1,1),0, &mut [
+                    qsrc.as_arg(), kp[li].as_arg(), vp[li].as_arg(), bt.as_arg(),
+                    pacc.as_arg(), pm.as_arg(), pl.as_arg(),
+                    arg(&mut ap), arg(&mut nc), d_seq.as_arg()]).unwrap();
+                f_merge.launch((shape.n_heads,1,1),(1,1,1),0, &mut [
+                    pacc.as_arg(), pm.as_arg(), pl.as_arg(), ao.as_arg(),
+                    arg(&mut ap), arg(&mut nc)]).unwrap();
+
+                let mut po = l.o;
+                f_q4.launch((l.o.rows,1,1),(32,1,1),0, &mut [
+                    art.weights().ptr_arg(), ao.as_arg(), proj.as_arg(),
+                    arg(&mut po)]).unwrap();
+                f_accum.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
+                    x.as_arg(), proj.as_arg(), arg(&mut one), arg(&mut dmu)]).unwrap();
+
+                let mut n2 = l.norm2;
+                f_norm.launch((1,1,1),(256,1,1),0, &mut [
+                    x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
+                    arg(&mut n2), arg(&mut dmu), arg(&mut eps)]).unwrap();
+
+                let mut pr = l.router;
+                f_q4.launch((l.router.rows,1,1),(32,1,1),0, &mut [
+                    art.weights().ptr_arg(), xn.as_arg(), rlog.as_arg(),
+                    arg(&mut pr)]).unwrap();
+                let mut ntk = l.norm_topk;
+                f_router.launch((1,1,1),(64,1,1),0, &mut [
+                    rlog.as_arg(), sel.as_arg(), selw.as_arg(),
+                    arg(&mut nex), arg(&mut ktop), arg(&mut ntk)]).unwrap();
+
+                let mut om = l.moe;
+                f_gu.launch((ffn as u32, na as u32, 1),(32,1,1),0, &mut [
+                    art.weights().ptr_arg(), xn.as_arg(), sel.as_arg(),
+                    acts.as_arg(), arg(&mut om)]).unwrap();
+                f_dn.launch(((dm as u32).div_ceil(2), na as u32, 1),(32,1,1),0, &mut [
+                    art.weights().ptr_arg(), acts.as_arg(), sel.as_arg(),
+                    parts.as_arg(), arg(&mut om)]).unwrap();
+                f_rd.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
+                    parts.as_arg(), selw.as_arg(), x.as_arg(), arg(&mut mpr)]).unwrap();
+            }
+
+            let mut fno = final_norm;
+            f_norm.launch((1,1,1),(256,1,1),0, &mut [
+                x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
+                arg(&mut fno), arg(&mut dmu), arg(&mut eps)]).unwrap();
+            let mut ph = head;
+            f_q4.launch((head.rows,1,1),(32,1,1),0, &mut [
+                art.weights().ptr_arg(), xn.as_arg(), logits.as_arg(),
+                arg(&mut ph)]).unwrap();
+            f_argmax.launch((1,1,1),(1024,1,1),0, &mut [
+                logits.as_arg(), ntok.as_arg(), arg(&mut vs)]).unwrap();
+        }
+        d.sync().unwrap();
+        let _ = &mut pos;
+
+        let nt: Vec<u32> = ntok.download(1).unwrap();
+        if step + 1 >= tokens.len() {
+            out_tokens.push(nt[0]);
+            all.push(nt[0]);
+        }
+    }
+
+    let dt = t0.elapsed().as_secs_f64();
+    eprintln!("\ngenerated {} tokens in {:.2}s = {:.1} tok/s",
+              out_tokens.len(), dt, out_tokens.len() as f64 / dt);
+    println!("{}", out_tokens.iter().map(|t| t.to_string())
+             .collect::<Vec<_>>().join(","));
+}

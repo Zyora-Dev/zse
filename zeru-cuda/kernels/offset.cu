@@ -1,0 +1,276 @@
+// Offset-addressed kernels, for running a compiled artifact.
+//
+// The checkpoint path gives every tensor its own allocation: 9,527 of them
+// for OLMoE. An artifact uploads the whole weights section once and
+// addresses tensors by byte offset into it.
+//
+// Same math as q4_mlx.cu / moe.cu, with pointer arguments replaced by
+// (buffer, offset) pairs carried in a params struct.
+
+#include <cuda_fp16.h>
+#include <cstdint>
+
+struct OffQ4 {
+    unsigned long long w;   // byte offsets into the weights buffer
+    unsigned long long s;
+    unsigned long long b;
+    unsigned int rows;
+    unsigned int cols;
+    unsigned int group;
+    unsigned int _pad;
+};
+
+struct OffMoe {
+    unsigned long long gw, gs, gb;
+    unsigned long long uw, us, ub;
+    unsigned long long dw, ds, db;
+    unsigned int d_model, ffn_dim, group_size, n_active;
+    unsigned int e_rows;   // rows per expert in gate/up
+    unsigned int d_rows;   // rows per expert in down
+};
+
+__device__ __forceinline__ float q4_dot8_off(
+    unsigned int word, const __half* xp, float s, float b)
+{
+    const __half2* x2 = reinterpret_cast<const __half2*>(xp);
+    float nx = 0.0f, sx = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float2 f = __half22float2(x2[k]);
+        const float a0 = (float)((word >> (8*k))     & 0xF);
+        const float a1 = (float)((word >> (8*k + 4)) & 0xF);
+        nx += a0 * f.x + a1 * f.y;
+        sx += f.x + f.y;
+    }
+    return fmaf(s, nx, b * sx);
+}
+
+extern "C" __global__ void q4_matvec_off(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    float* __restrict__ out,
+    OffQ4 p)
+{
+    const unsigned int row = blockIdx.x;
+    if (row >= p.rows) return;
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int quads = words_per_row >> 2;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+
+    const uint4* wr = reinterpret_cast<const uint4*>(weights + p.w)
+                    + (size_t)row * quads;
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s)
+                     + (size_t)row * groups_per_row;
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b)
+                     + (size_t)row * groups_per_row;
+
+    float acc = 0.0f;
+    for (unsigned int q = tid; q < quads; q += tcount) {
+        const uint4 packed = wr[q];
+        const unsigned int vbase = q << 2;
+        #pragma unroll
+        for (unsigned int j = 0; j < 4; ++j) {
+            const unsigned int v = vbase + j;
+            const unsigned int g = v / words_per_group;
+            const __half* xp = x + (v << 3);
+            const unsigned int word = (j==0)?packed.x:(j==1)?packed.y
+                                    :(j==2)?packed.z:packed.w;
+            acc += q4_dot8_off(word, xp, __half2float(sc[g]), __half2float(bi[g]));
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffff, acc, off);
+    __shared__ float warp_sums[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) warp_sums[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int nw = (tcount + 31) >> 5;
+        float t = 0.0f;
+        for (unsigned int i = 0; i < nw; ++i) t += warp_sums[i];
+        out[row] = t;
+    }
+}
+
+extern "C" __global__ void embed_lookup_off(
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    OffQ4 p,
+    const unsigned int* __restrict__ token_ptr)
+{
+    const unsigned int token = token_ptr[0];
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.cols) return;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int* w = reinterpret_cast<const unsigned int*>(weights + p.w);
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s);
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b);
+    const unsigned int word = w[(size_t)token * words_per_row + (i >> 3)];
+    const unsigned int nib = (word >> (4 * (i & 7))) & 0xF;
+    const size_t g = (size_t)token * groups_per_row + i / p.group;
+    out[i] = __float2half((float)nib * __half2float(sc[g]) + __half2float(bi[g]));
+}
+
+extern "C" __global__ void rmsnorm_off(
+    const __half* __restrict__ x,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    unsigned long long w_off, unsigned int d, float eps)
+{
+    const __half* weight = reinterpret_cast<const __half*>(weights + w_off);
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = __half2float(x[i]);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+    __shared__ float partial[32];
+    __shared__ float scale_sh;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+    const float s = scale_sh;
+    for (unsigned int i = tid; i < d; i += n) {
+        out[i] = __float2half(__half2float(x[i]) * s * __half2float(weight[i]));
+    }
+}
+
+extern "C" __global__ void moe_gate_up_off(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    const unsigned int* __restrict__ sel,
+    __half* __restrict__ acts,
+    OffMoe p)
+{
+    const unsigned int row  = blockIdx.x;
+    const unsigned int slot = blockIdx.y;
+    if (row >= p.ffn_dim || slot >= p.n_active) return;
+
+    const unsigned int expert = sel[slot];
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.d_model >> 3;
+    const unsigned int quads = words_per_row >> 2;
+    const unsigned int groups_per_row = p.d_model / p.group_size;
+    const unsigned int words_per_group = p.group_size >> 3;
+
+    const size_t wrow = (size_t)expert * p.e_rows + row;
+    const uint4* wg = reinterpret_cast<const uint4*>(weights + p.gw) + wrow*quads;
+    const uint4* wu = reinterpret_cast<const uint4*>(weights + p.uw) + wrow*quads;
+    const __half* sg = reinterpret_cast<const __half*>(weights + p.gs) + wrow*groups_per_row;
+    const __half* bg = reinterpret_cast<const __half*>(weights + p.gb) + wrow*groups_per_row;
+    const __half* su = reinterpret_cast<const __half*>(weights + p.us) + wrow*groups_per_row;
+    const __half* bu = reinterpret_cast<const __half*>(weights + p.ub) + wrow*groups_per_row;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (unsigned int q = tid; q < quads; q += tcount) {
+        const uint4 pg = wg[q];
+        const uint4 pu = wu[q];
+        const unsigned int vbase = q << 2;
+        #pragma unroll
+        for (unsigned int j = 0; j < 4; ++j) {
+            const unsigned int v = vbase + j;
+            const unsigned int g = v / words_per_group;
+            const __half* xp = x + (v << 3);
+            const unsigned int gw_ = (j==0)?pg.x:(j==1)?pg.y:(j==2)?pg.z:pg.w;
+            const unsigned int uw_ = (j==0)?pu.x:(j==1)?pu.y:(j==2)?pu.z:pu.w;
+            acc_g += q4_dot8_off(gw_, xp, __half2float(sg[g]), __half2float(bg[g]));
+            acc_u += q4_dot8_off(uw_, xp, __half2float(su[g]), __half2float(bu[g]));
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc_g += __shfl_down_sync(0xffffffff, acc_g, off);
+        acc_u += __shfl_down_sync(0xffffffff, acc_u, off);
+    }
+    __shared__ float gs_sh[32], us_sh[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) { gs_sh[warp] = acc_g; us_sh[warp] = acc_u; }
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int nw = (tcount + 31) >> 5;
+        float tg = 0.0f, tu = 0.0f;
+        for (unsigned int i = 0; i < nw; ++i) { tg += gs_sh[i]; tu += us_sh[i]; }
+        acts[(size_t)slot * p.ffn_dim + row] =
+            __float2half((tg / (1.0f + __expf(-tg))) * tu);
+    }
+}
+
+extern "C" __global__ void moe_down_off(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ acts,
+    const unsigned int* __restrict__ sel,
+    float* __restrict__ parts,
+    OffMoe p)
+{
+    const unsigned int row0 = blockIdx.x << 1;
+    const unsigned int slot = blockIdx.y;
+    if (row0 >= p.d_model || slot >= p.n_active) return;
+    const bool have1 = (row0 + 1) < p.d_model;
+
+    const unsigned int expert = sel[slot];
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.ffn_dim >> 3;
+    const unsigned int quads = words_per_row >> 2;
+    const unsigned int groups_per_row = p.ffn_dim / p.group_size;
+    const unsigned int words_per_group = p.group_size >> 3;
+
+    const size_t wrow = (size_t)expert * p.d_rows + row0;
+    const uint4* wd  = reinterpret_cast<const uint4*>(weights + p.dw) + wrow*quads;
+    const uint4* wd1 = wd + quads;
+    const __half* sd  = reinterpret_cast<const __half*>(weights + p.ds) + wrow*groups_per_row;
+    const __half* bd  = reinterpret_cast<const __half*>(weights + p.db) + wrow*groups_per_row;
+    const __half* sd1 = sd + groups_per_row;
+    const __half* bd1 = bd + groups_per_row;
+    const __half* a = acts + (size_t)slot * p.ffn_dim;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (unsigned int q = tid; q < quads; q += tcount) {
+        const uint4 k0 = wd[q];
+        const uint4 k1 = have1 ? wd1[q] : make_uint4(0,0,0,0);
+        const unsigned int vbase = q << 2;
+        #pragma unroll
+        for (unsigned int j = 0; j < 4; ++j) {
+            const unsigned int v = vbase + j;
+            const unsigned int g = v / words_per_group;
+            const __half* ap = a + (v << 3);
+            const unsigned int w0 = (j==0)?k0.x:(j==1)?k0.y:(j==2)?k0.z:k0.w;
+            acc0 += q4_dot8_off(w0, ap, __half2float(sd[g]), __half2float(bd[g]));
+            if (have1) {
+                const unsigned int w1 = (j==0)?k1.x:(j==1)?k1.y:(j==2)?k1.z:k1.w;
+                acc1 += q4_dot8_off(w1, ap, __half2float(sd1[g]), __half2float(bd1[g]));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_down_sync(0xffffffff, acc0, off);
+        acc1 += __shfl_down_sync(0xffffffff, acc1, off);
+    }
+    __shared__ float s0[32], s1[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) { s0[warp] = acc0; s1[warp] = acc1; }
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int nw = (tcount + 31) >> 5;
+        float t0 = 0.0f, t1 = 0.0f;
+        for (unsigned int i = 0; i < nw; ++i) { t0 += s0[i]; t1 += s1[i]; }
+        parts[(size_t)slot * p.d_model + row0] = t0;
+        if (have1) parts[(size_t)slot * p.d_model + row0 + 1] = t1;
+    }
+}

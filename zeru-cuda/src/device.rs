@@ -300,6 +300,16 @@ impl DeviceBuffer {
         &mut self.ptr as *mut CUdeviceptr as *mut c_void
     }
 
+    /// As `as_arg` but through a shared reference.
+    ///
+    /// cuLaunchKernel reads the pointed-to value and does not write it, so
+    /// a shared borrow is sound. This exists because the artifact's weights
+    /// buffer is bound by nearly every launch and taking it mutably each
+    /// time would conflict with reading the tensor table alongside it.
+    pub fn ptr_arg(&self) -> *mut c_void {
+        &self.ptr as *const CUdeviceptr as *mut c_void
+    }
+
     pub fn download<T: Copy + Default>(&self, n: usize) -> Result<Vec<T>, String> {
         let want = n * core::mem::size_of::<T>();
         if want > self.len {
