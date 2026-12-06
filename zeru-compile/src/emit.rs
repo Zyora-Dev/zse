@@ -16,7 +16,7 @@ use zeru_format::plan::*;
 use zeru_format::safetensors::{Dtype, SafeTensors};
 use zeru_format::tape::*;
 
-use crate::arch::Arch;
+use crate::arch::{Arch, ExpertLayout};
 
 pub struct Compiler<'a> {
     arch: &'a Arch,
@@ -65,9 +65,30 @@ impl<'a> Compiler<'a> {
             .st
             .info(&format!("{base}.weight"))
             .ok_or_else(|| format!("missing '{base}.weight'"))?;
-        let rows = wi.shape[0] as u32;
-        // u32 words hold 8 nibbles at 4 bits.
-        let cols = (wi.shape[1] * (32 / self.arch.bits)) as u32;
+
+        // Shape is [rows, words] for a plain matrix, but [experts, rows,
+        // words] for a pre-stacked expert tensor. Qwen3's
+        // `switch_mlp.gate_proj` is [128, 768, 256]; reading shape[0] as
+        // the row count there gives 128 (the expert count) and a column
+        // count of 6144, which produced an artifact that loaded cleanly
+        // and generated nothing but token 0.
+        //
+        // For an ExpertStack the recorded `rows` is always ROWS PER EXPERT,
+        // whichever layout the checkpoint used. A 3D tensor's leading
+        // dimension is the expert count and is dropped; a per-expert
+        // tensor already has the right value. The runtime then indexes
+        // expert e at row e*rows with no knowledge of the source layout.
+        let (rows, cols) = if wi.shape.len() == 3 {
+            (
+                wi.shape[1] as u32,
+                (wi.shape[2] * (32 / self.arch.bits)) as u32,
+            )
+        } else {
+            (
+                wi.shape[0] as u32,
+                (wi.shape[1] * (32 / self.arch.bits)) as u32,
+            )
+        };
 
         self.align();
         let w_off = self.cursor;
@@ -150,6 +171,14 @@ impl<'a> Compiler<'a> {
     /// all selected experts: the runtime indexes expert e at row e*rows
     /// rather than binding a different buffer per expert.
     fn place_expert_stack(&mut self, layer: usize, proj: &str) -> Result<TensorId, String> {
+        // A checkpoint that already stacks its experts needs no
+        // concatenation: the tensor is placed as-is, and the row count is
+        // experts * rows_per_expert, which the kernels divide out.
+        if self.arch.expert_layout == ExpertLayout::Stacked {
+            let base = self.arch.tensor(proj, layer, 0);
+            return self.place_quant(proj, &base, TensorRole::ExpertStack);
+        }
+
         let key = format!("__stack.{layer}.{proj}");
         if let Some(&id) = self.index.get(&key) {
             return Ok(id);

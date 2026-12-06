@@ -17,7 +17,7 @@ fn main() {
         eprintln!("config.json: {e}");
         std::process::exit(1)
     });
-    let st = SafeTensors::open(&format!("{dir}/model.safetensors")).unwrap_or_else(|e| {
+    let st = SafeTensors::open_dir(dir).unwrap_or_else(|e| {
         eprintln!("checkpoint: {e}");
         std::process::exit(1)
     });

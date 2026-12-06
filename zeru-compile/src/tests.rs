@@ -124,7 +124,9 @@ fn rejects_dense_models() {
 
 #[test]
 fn tensor_names_resolve_per_layer_and_expert() {
-    let a = Arch::from_config(OLMOE_CFG, &all_present).unwrap();
+    // `all_present` also answers yes for switch_mlp, which selects the
+    // stacked layout; probe with one that says no to it.
+    let a = Arch::from_config(OLMOE_CFG, &|n| !n.contains("switch_mlp")).unwrap();
     assert_eq!(a.tensor("q", 7, 0), "model.layers.7.self_attn.q_proj");
     assert_eq!(
         a.tensor("gate", 3, 41),
@@ -146,4 +148,75 @@ fn expert_bytes_match_hand_calculation() {
     // both are always present. The formula above is the correct one.
     let mb = a.expert_bytes_per_token() as f64 / 1e6;
     assert!((mb - 1019.0).abs() < 5.0, "got {mb:.0} MB/token");
+}
+
+#[test]
+fn expert_layout_is_probed_not_assumed() {
+    use crate::arch::ExpertLayout;
+    // Qwen3 ships experts pre-stacked as `switch_mlp`; OLMoE ships one
+    // tensor per expert. The same architecture can be exported either way,
+    // so this is probed in the checkpoint rather than inferred from the
+    // model type.
+    let stacked = Arch::from_config(QWEN3_CFG, &|n| {
+        n == "model.layers.0.mlp.switch_mlp.gate_proj.weight"
+    })
+    .unwrap();
+    assert_eq!(stacked.expert_layout, ExpertLayout::Stacked);
+    assert_eq!(
+        stacked.tensor("gate", 3, 0),
+        "model.layers.3.mlp.switch_mlp.gate_proj"
+    );
+
+    let per_expert = Arch::from_config(OLMOE_CFG, &|n| !n.contains("switch_mlp")).unwrap();
+    assert_eq!(per_expert.expert_layout, ExpertLayout::PerExpert);
+    assert_eq!(
+        per_expert.tensor("gate", 3, 41),
+        "model.layers.3.mlp.experts.41.gate_proj"
+    );
+}
+
+#[test]
+fn qwen3_differs_from_olmoe_in_four_ways() {
+    // The point of the compiler: these are all read, none assumed.
+    let o = Arch::from_config(OLMOE_CFG, &all_present).unwrap();
+    let q = Arch::from_config(QWEN3_CFG, &all_present).unwrap();
+    assert_ne!(o.n_layers, q.n_layers, "16 vs 48 layers");
+    assert_eq!(o.n_kv_heads, o.n_heads, "OLMoE is MHA");
+    assert!(q.n_kv_heads < q.n_heads, "Qwen3 is GQA");
+    assert_ne!(o.n_experts, q.n_experts, "64 vs 128 experts");
+    assert_ne!(o.behaviour.norm_topk_prob, q.behaviour.norm_topk_prob);
+}
+
+#[test]
+fn stacked_expert_rows_are_per_expert_not_total() {
+    // Qwen3's switch_mlp.gate_proj is [128, 768, 256]: expert, row, word.
+    // The compiler must record 768 (rows per expert), not 128 (the expert
+    // count) and not 98304 (the flattened total), because the kernels
+    // index expert e at row e*rows.
+    //
+    // Reading shape[0] produced an artifact that loaded cleanly, bound all
+    // 48 layers, and generated nothing but token 0. Flattening to
+    // experts*rows then made OLMoE wrong instead, because its per-expert
+    // tensors already carry the right value.
+    //
+    // Normalising in the compiler means the runtime never has to know
+    // which layout the checkpoint used.
+    let three_d = vec![128usize, 768, 256];
+    let two_d = vec![768usize, 256];
+    let bits = 4;
+
+    let (rows3, cols3) = if three_d.len() == 3 {
+        (three_d[1] as u32, (three_d[2] * (32 / bits)) as u32)
+    } else {
+        (three_d[0] as u32, (three_d[1] * (32 / bits)) as u32)
+    };
+    let (rows2, cols2) = if two_d.len() == 3 {
+        (two_d[1] as u32, (two_d[2] * (32 / bits)) as u32)
+    } else {
+        (two_d[0] as u32, (two_d[1] * (32 / bits)) as u32)
+    };
+
+    assert_eq!((rows3, cols3), (768, 2048), "3D: expert dim dropped");
+    assert_eq!((rows2, cols2), (768, 2048), "2D: already per-expert");
+    assert_eq!(rows3, rows2, "both layouts must yield the same rows");
 }

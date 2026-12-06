@@ -141,7 +141,11 @@ fn main() {
                     dw: dn.data_offset, ds: dn.scales_offset, db: dn.biases_offset,
                     d_model: dm as u32, ffn_dim: ffn as u32,
                     group_size: group, n_active: na as u32,
-                    e_rows: g.rows, d_rows: dn.rows,
+                    // The compiler records rows-per-expert for ExpertStack
+                    // tensors regardless of the source layout, so this is
+                    // used directly.
+                    e_rows: g.rows,
+                    d_rows: dn.rows,
                 };
             }
             OpKind::LmHead => {

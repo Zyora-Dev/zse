@@ -11,6 +11,24 @@
 
 use std::collections::BTreeMap;
 
+/// How a checkpoint stores its expert weights.
+///
+/// Two layouts exist in the wild and they need different handling:
+///
+///   PerExpert   `mlp.experts.{e}.gate_proj` -- one tensor per expert, as
+///               OLMoE ships. The compiler concatenates them so a single
+///               kernel launch can cover every selected expert.
+///   Stacked     `mlp.switch_mlp.gate_proj` -- already one tensor holding
+///               all experts, as Qwen3 ships. Nothing to concatenate.
+///
+/// Detected by probing the checkpoint, not inferred from the model type,
+/// because the same architecture can be exported either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertLayout {
+    PerExpert,
+    Stacked,
+}
+
 /// Behavioural differences between MoE families that change the math.
 ///
 /// These are the ones that produced wrong output when assumed rather than
@@ -30,6 +48,7 @@ pub struct Behaviour {
 #[derive(Debug, Clone)]
 pub struct Arch {
     pub name: String,
+    pub expert_layout: ExpertLayout,
     pub n_layers: usize,
     pub d_model: usize,
     pub n_heads: usize,
@@ -114,6 +133,13 @@ fn hf_names() -> BTreeMap<&'static str, String> {
     m
 }
 
+/// Names for checkpoints that already stack their experts.
+fn stacked_expert_names(m: &mut BTreeMap<&'static str, String>) {
+    m.insert("gate", "model.layers.{l}.mlp.switch_mlp.gate_proj".into());
+    m.insert("up", "model.layers.{l}.mlp.switch_mlp.up_proj".into());
+    m.insert("down", "model.layers.{l}.mlp.switch_mlp.down_proj".into());
+}
+
 impl Arch {
     /// Read an architecture from config.json.
     ///
@@ -138,7 +164,17 @@ cannot compile a model whose shape is unknown"
             .ok_or("not a MoE model: no 'num_experts' or 'num_local_experts'")?
             as usize;
 
-        let names = hf_names();
+        let mut names = hf_names();
+
+        // Probe for the expert layout. Qwen3 ships experts pre-stacked as
+        // `switch_mlp`; OLMoE ships one tensor per expert.
+        let expert_layout = if present("model.layers.0.mlp.switch_mlp.gate_proj.weight") {
+            stacked_expert_names(&mut names);
+            ExpertLayout::Stacked
+        } else {
+            ExpertLayout::PerExpert
+        };
+
         // q_norm/k_norm exist in OLMoE and Qwen3 but not every family;
         // probe the checkpoint rather than assuming.
         let qk_norm = present(&names["q_norm"].replace("{l}", "0"));
@@ -148,6 +184,7 @@ cannot compile a model whose shape is unknown"
         let norm_topk = flag(json, "norm_topk_prob").unwrap_or(false);
 
         Ok(Arch {
+            expert_layout,
             name: if model_type.is_empty() {
                 "unknown".into()
             } else {

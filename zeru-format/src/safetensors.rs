@@ -62,6 +62,13 @@ pub struct SafeTensors {
     data: Vec<u8>,
     data_start: usize,
     tensors: HashMap<String, TensorInfo>,
+    /// For sharded checkpoints: the other shards, loaded lazily.
+    ///
+    /// Large models ship split across several files with an index naming
+    /// which tensor lives where. Qwen3-30B is four shards totalling 17 GB.
+    shards: Vec<SafeTensors>,
+    /// Tensor name -> index into `shards`. Empty for single-file models.
+    shard_of: HashMap<String, usize>,
 }
 
 impl SafeTensors {
@@ -106,19 +113,111 @@ impl SafeTensors {
             data,
             data_start,
             tensors,
+            shards: Vec::new(),
+            shard_of: HashMap::new(),
         })
     }
 
+    /// Open a checkpoint that may be sharded across several files.
+    ///
+    /// Uses `dir/model.safetensors` when present. Otherwise reads
+    /// `model.safetensors.index.json`, which names which shard holds each
+    /// tensor, and opens them all. Qwen3-30B is four shards totalling
+    /// 17 GB; a single-file reader cannot load it at all.
+    pub fn open_dir(dir: &str) -> Result<Self, String> {
+        let single = format!("{dir}/model.safetensors");
+        if std::path::Path::new(&single).exists() {
+            return Self::open(&single);
+        }
+
+        let index_path = format!("{dir}/model.safetensors.index.json");
+        let index = std::fs::read_to_string(&index_path)
+            .map_err(|e| format!("no model.safetensors and no index: {e}"))?;
+
+        let map_start = index
+            .find("\"weight_map\"")
+            .ok_or("index.json has no weight_map")?;
+        let body = &index[map_start..];
+
+        let mut files: Vec<String> = Vec::new();
+        let mut shard_of: HashMap<String, usize> = HashMap::new();
+        let mut i = body.find('{').ok_or("malformed weight_map")? + 1;
+        loop {
+            let Some(k0) = body[i..].find('"') else { break };
+            let ks = i + k0 + 1;
+            let Some(k1) = body[ks..].find('"') else {
+                break;
+            };
+            let key = &body[ks..ks + k1];
+            let after = ks + k1 + 1;
+            let Some(c) = body[after..].find(':') else {
+                break;
+            };
+            let vs0 = after + c + 1;
+            let Some(v0) = body[vs0..].find('"') else {
+                break;
+            };
+            let vs = vs0 + v0 + 1;
+            let Some(v1) = body[vs..].find('"') else {
+                break;
+            };
+            let val = &body[vs..vs + v1];
+            i = vs + v1 + 1;
+
+            let idx = match files.iter().position(|f| f == val) {
+                Some(n) => n,
+                None => {
+                    files.push(val.to_string());
+                    files.len() - 1
+                }
+            };
+            shard_of.insert(key.to_string(), idx);
+
+            if body[i..].trim_start().starts_with('}') {
+                break;
+            }
+            if i >= body.len() {
+                break;
+            }
+        }
+
+        if files.is_empty() {
+            return Err("weight_map named no shards".into());
+        }
+
+        let mut shards = Vec::with_capacity(files.len());
+        for f in &files {
+            shards.push(Self::open(&format!("{dir}/{f}"))?);
+        }
+
+        // Shard 0 becomes this struct; the rest hang off it, and lookups
+        // consult `shard_of` to find the owner.
+        let mut head = shards.remove(0);
+        head.shards = shards;
+        head.shard_of = shard_of;
+        Ok(head)
+    }
+
+    /// Which SafeTensors actually holds a given tensor.
+    fn owner(&self, name: &str) -> &SafeTensors {
+        match self.shard_of.get(name) {
+            Some(&0) | None => self,
+            Some(&n) => &self.shards[n - 1],
+        }
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &String> {
-        self.tensors.keys()
+        self.tensors
+            .keys()
+            .chain(self.shards.iter().flat_map(|s| s.tensors.keys()))
     }
 
     pub fn info(&self, name: &str) -> Option<&TensorInfo> {
-        self.tensors.get(name)
+        self.owner(name).tensors.get(name)
     }
 
     pub fn len(&self) -> usize {
-        self.tensors.len()
+        self.tensors.len() + self.shards.iter().map(|s| s.tensors.len()).sum::<usize>()
     }
     pub fn is_empty(&self) -> bool {
         self.tensors.is_empty()
@@ -126,16 +225,18 @@ impl SafeTensors {
 
     /// Raw bytes of a tensor.
     pub fn bytes(&self, name: &str) -> Result<&[u8], String> {
-        let t = self
+        let o = self.owner(name);
+        let t = o
             .tensors
             .get(name)
             .ok_or_else(|| format!("no tensor named '{name}'"))?;
-        Ok(&self.data[self.data_start + t.start..self.data_start + t.end])
+        Ok(&o.data[o.data_start + t.start..o.data_start + t.end])
     }
 
     /// Reinterpret a tensor as a slice of T. Checks the dtype matches.
     pub fn typed<T: Copy>(&self, name: &str, want: Dtype) -> Result<Vec<T>, String> {
         let t = self
+            .owner(name)
             .tensors
             .get(name)
             .ok_or_else(|| format!("no tensor named '{name}'"))?;

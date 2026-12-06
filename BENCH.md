@@ -1717,3 +1717,71 @@ Worth noting because it is a useful property of the design: the artifact
 is the only thing that crossed between machines, and the same defect
 produced the same wrong tokens on completely different hardware. A bug in
 the compiler is a bug everywhere, which is the point of having one.
+
+---
+
+# Qwen3-30B-A3B: a second architecture (2026-12-06)
+
+The compiler's real test: a model with nothing in common with OLMoE
+except being MoE.
+
+| | OLMoE | Qwen3-30B |
+|---|---|---|
+| Layers | 16 | **48** |
+| Attention | MHA 16/16 | **GQA 32/4** |
+| Experts | 64 | **128** |
+| `norm_topk_prob` | false | **true** |
+| Expert storage | one tensor per expert | **pre-stacked `switch_mlp`** |
+| Checkpoint | one file, 3.9 GB | **four shards, 17.2 GB** |
+| Tape | 98 ops, 195 tensors | **290 ops, 579 tensors** |
+
+All read from the checkpoint, none assumed.
+
+## Two things the compiler had to learn
+
+**Sharded checkpoints.** The reader handled one file. Qwen3 is four,
+with `model.safetensors.index.json` naming which tensor lives where.
+`SafeTensors::open_dir` now reads that index and opens every shard, with
+lookups routed to the owner.
+
+**Pre-stacked experts.** OLMoE ships `mlp.experts.{e}.gate_proj`, one
+tensor per expert, which the compiler concatenates. Qwen3 ships
+`mlp.switch_mlp.gate_proj` with the experts already stacked. Probed in
+the checkpoint rather than inferred from the model type, since the same
+architecture can be exported either way.
+
+## The bug, and the bug the fix caused
+
+Qwen3's stacked tensors are THREE-dimensional: `[128, 768, 256]` is
+expert, row, word. `place_quant` assumed two dimensions and read
+`shape[0]` as the row count, getting 128 -- the expert count -- and a
+column count of 6144.
+
+The artifact loaded cleanly, bound all 48 layers, and generated nothing
+but token 0.
+
+First fix: flatten expert and row, recording `rows = 128 * 768`. Qwen3
+then had plausible shapes, and the runtime divided by `n_experts` to
+recover rows-per-expert. **That broke OLMoE**, whose per-expert tensors
+already carry the right value -- it went from correct output to repeating
+token 13521.
+
+Correct fix: the compiler records **rows-per-expert** for every
+`ExpertStack`, whichever layout the source used. A 3D tensor's leading
+dimension is dropped; a 2D tensor is already right. The runtime uses the
+value directly and never learns which layout the checkpoint had.
+
+That is the division of labour the format is for: the compiler absorbs
+the differences, the runtime sees one shape.
+
+OLMoE verified correct on CUDA after the change.
+
+## Disk discipline
+
+Compiling Qwen3 three times while chasing this left three 17 GB artifacts
+on the VM and filled a 247 GB disk to 100%. Each compile wrote to a new
+filename to avoid destroying a working artifact mid-debug, which is
+reasonable for a 4 MB output and not for a 17 GB one.
+
+Rule: check free space before writing an artifact, and overwrite one path
+rather than accumulating versions.
