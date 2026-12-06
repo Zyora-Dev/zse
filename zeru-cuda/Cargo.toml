@@ -1,0 +1,10 @@
+[package]
+name = "zeru-cuda"
+version = "0.0.1"
+edition = "2021"
+description = "CUDA backend. Driver API bound by hand, no crates."
+
+[dependencies]
+
+[profile.release]
+opt-level = 3

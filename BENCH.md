@@ -1117,3 +1117,71 @@ on a 16 GB machine at all. At 16 slots/layer it would need ~2.3 GB
 resident.
 
 MLX cannot do this -- it loads the whole model or fails.
+
+---
+
+# CUDA backend: first contact (2026-12-06)
+
+Hardware: Azure `vasanth`, 2x A100 80GB PCIe, driver 580.178.04, CUDA 12.0.
+Both GPUs idle; two of the owner's processes were running (a `tp_nccl.py`
+and a `llama-server`) and were left alone.
+
+## Portability confirmed
+
+The four non-Metal crates built and passed on Linux x86_64 with no changes:
+
+    zeru-format    19 passed
+    zeru-cache     15 passed
+    zeru-cachesim   9 passed
+    zeru-runtime     0 (no tests)
+
+That is the architecture claim verified rather than asserted: the artifact
+format, the mmap loader with its hand-written syscalls, and the expert
+cache are genuinely vendor-neutral. Only kernels are per-backend.
+
+## Device facts
+
+| | M5 (Metal) | A100 80GB (CUDA) |
+|---|---|---|
+| Compute units | ~10 cores | 108 SMs |
+| SIMD / warp width | 32 | 32 |
+| Max threads per group | 1024 | 1024 |
+| Shared / threadgroup memory | ~32 KB | 48 KB default, 164 KB opt-in |
+| Memory | 16 GB unified | 85 GB device |
+| **Measured read bandwidth** | **130 GB/s** | **1607 GB/s** |
+| Theoretical peak | — | 1935 GB/s (83% achieved) |
+
+**12.4x more bandwidth.** Warp width is identical, so tiling choices should
+carry over; occupancy will not, since the A100 has ten times the SMs and
+more shared memory per block.
+
+## What this changes
+
+The Mac work was shaped by scarcity: a 9.53 GB per-buffer cap, 16 GB total,
+and an attention kernel limited by 16 KB of threadgroup memory. None of
+those bind here. OLMoE's 3.6 GB of weights is 4% of one A100.
+
+So the expert cache is not needed on this hardware for models of this size
+-- it stays in the stack for the local half of the product, and for models
+that exceed 80 GB.
+
+Concretely, at 1607 GB/s the per-token expert budget changes:
+
+| Model | Expert bytes/token | Floor at 1607 GB/s |
+|---|---|---|
+| OLMoE-1B-7B | 453 MB | 0.28 ms -> ~3500 tok/s |
+| Qwen3-30B-A3B | 962 MB | 0.60 ms -> ~1670 tok/s |
+
+Those are bandwidth floors with compute free and no dispatch overhead, so
+real figures will be well below. They set the target, not the expectation.
+
+## Driver API, not runtime API
+
+The backend binds `libcuda` directly (15 entry points, hand-written) rather
+than linking the CUDA runtime. Same reasoning as the Metal backend: the
+project owns its stack, and the driver API loads PTX at runtime, which
+matches how MSL is compiled on the Metal side and keeps the artifact
+format's "ship PTX, cache the binary" plan workable.
+
+Kernels are written in CUDA C and compiled to PTX by `nvcc -arch=sm_80
+-ptx`, then loaded through `cuModuleLoadData`.
