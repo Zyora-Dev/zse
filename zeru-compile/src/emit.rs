@@ -1,0 +1,481 @@
+//! Emitting a .zeru artifact.
+//!
+//! Takes an architecture and a checkpoint and writes the file the runtime
+//! mmaps. Everything a conventional engine does at startup -- resolving
+//! tensor names, computing offsets, planning memory, deciding op order --
+//! happens here instead, once.
+//!
+//! Layout follows `zeru_format`: a fixed header, then page-aligned
+//! sections for the memory plan, tape, tensor table, weights and tokeniser.
+
+use std::collections::HashMap;
+use std::io::{Seek, SeekFrom, Write};
+
+use zeru_format::header::*;
+use zeru_format::plan::*;
+use zeru_format::safetensors::{Dtype, SafeTensors};
+use zeru_format::tape::*;
+
+use crate::arch::Arch;
+
+/// Where one tensor's bytes were placed in the weights section.
+struct Placed {
+    desc: TensorDesc,
+    /// Source tensor names, copied verbatim from the checkpoint.
+    sources: Vec<(String, u64)>, // (name, offset within weights section)
+}
+
+pub struct Compiler<'a> {
+    arch: &'a Arch,
+    st: &'a SafeTensors,
+    tensors: Vec<TensorDesc>,
+    /// Name -> index, so ops can reference tensors without string lookups
+    /// at runtime.
+    index: HashMap<String, TensorId>,
+    /// Flat list of (source name, destination offset) to copy.
+    copies: Vec<(String, u64)>,
+    cursor: u64,
+}
+
+impl<'a> Compiler<'a> {
+    pub fn new(arch: &'a Arch, st: &'a SafeTensors) -> Self {
+        Compiler {
+            arch,
+            st,
+            tensors: Vec::new(),
+            index: HashMap::new(),
+            copies: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    fn align(&mut self) {
+        // Keep every tensor on a 64-byte boundary so vector loads are
+        // aligned on both backends.
+        self.cursor = (self.cursor + 63) & !63;
+    }
+
+    fn size_of(&self, name: &str) -> Result<u64, String> {
+        let t = self
+            .st
+            .info(name)
+            .ok_or_else(|| format!("checkpoint has no tensor '{name}'"))?;
+        Ok((t.end - t.start) as u64)
+    }
+
+    /// Place a quantised tensor (weights + scales + biases) and record it.
+    fn place_quant(&mut self, key: &str, base: &str, role: TensorRole) -> Result<TensorId, String> {
+        if let Some(&id) = self.index.get(base) {
+            return Ok(id);
+        }
+        let wi = self
+            .st
+            .info(&format!("{base}.weight"))
+            .ok_or_else(|| format!("missing '{base}.weight'"))?;
+        let rows = wi.shape[0] as u32;
+        // u32 words hold 8 nibbles at 4 bits.
+        let cols = (wi.shape[1] * (32 / self.arch.bits)) as u32;
+
+        self.align();
+        let w_off = self.cursor;
+        let w_len = self.size_of(&format!("{base}.weight"))?;
+        self.copies.push((format!("{base}.weight"), w_off));
+        self.cursor += w_len;
+
+        self.align();
+        let s_off = self.cursor;
+        let s_len = self.size_of(&format!("{base}.scales"))?;
+        self.copies.push((format!("{base}.scales"), s_off));
+        self.cursor += s_len;
+
+        // Biases are absent for symmetric schemes; record len 0 then.
+        let (b_off, b_len) = match self.st.info(&format!("{base}.biases")) {
+            Some(_) => {
+                self.align();
+                let o = self.cursor;
+                let l = self.size_of(&format!("{base}.biases"))?;
+                self.copies.push((format!("{base}.biases"), o));
+                self.cursor += l;
+                (o, l)
+            }
+            None => (0, 0),
+        };
+
+        let id = self.tensors.len() as TensorId;
+        self.tensors.push(TensorDesc {
+            data_offset: w_off,
+            data_len: w_len,
+            scales_offset: s_off,
+            scales_len: s_len,
+            biases_offset: b_off,
+            biases_len: b_len,
+            rows,
+            cols,
+            role,
+            _pad: [0; 3],
+        });
+        self.index.insert(base.to_string(), id);
+        let _ = key;
+        Ok(id)
+    }
+
+    /// Place an f16 vector, e.g. a norm weight.
+    fn place_norm(&mut self, name: &str) -> Result<TensorId, String> {
+        if let Some(&id) = self.index.get(name) {
+            return Ok(id);
+        }
+        let t = self
+            .st
+            .info(name)
+            .ok_or_else(|| format!("missing norm tensor '{name}'"))?;
+        self.align();
+        let off = self.cursor;
+        let len = (t.end - t.start) as u64;
+        self.copies.push((name.to_string(), off));
+        self.cursor += len;
+
+        let id = self.tensors.len() as TensorId;
+        self.tensors.push(TensorDesc {
+            data_offset: off,
+            data_len: len,
+            scales_offset: 0,
+            scales_len: 0,
+            biases_offset: 0,
+            biases_len: 0,
+            rows: t.shape[0] as u32,
+            cols: 1,
+            role: TensorRole::Norm,
+            _pad: [0; 3],
+        });
+        self.index.insert(name.to_string(), id);
+        Ok(id)
+    }
+
+    /// Place every expert of one layer as one stacked tensor.
+    ///
+    /// Stacking at compile time is what lets a single kernel launch cover
+    /// all selected experts: the runtime indexes expert e at row e*rows
+    /// rather than binding a different buffer per expert.
+    fn place_expert_stack(&mut self, layer: usize, proj: &str) -> Result<TensorId, String> {
+        let key = format!("__stack.{layer}.{proj}");
+        if let Some(&id) = self.index.get(&key) {
+            return Ok(id);
+        }
+        let first = self.arch.tensor(proj, layer, 0);
+        let wi = self
+            .st
+            .info(&format!("{first}.weight"))
+            .ok_or_else(|| format!("missing '{first}.weight'"))?;
+        let rows = wi.shape[0] as u32;
+        let cols = (wi.shape[1] * (32 / self.arch.bits)) as u32;
+
+        self.align();
+        let w_off = self.cursor;
+        for e in 0..self.arch.n_experts {
+            let n = format!("{}.weight", self.arch.tensor(proj, layer, e));
+            let len = self.size_of(&n)?;
+            self.copies.push((n, self.cursor));
+            self.cursor += len;
+        }
+        let w_len = self.cursor - w_off;
+
+        self.align();
+        let s_off = self.cursor;
+        for e in 0..self.arch.n_experts {
+            let n = format!("{}.scales", self.arch.tensor(proj, layer, e));
+            let len = self.size_of(&n)?;
+            self.copies.push((n, self.cursor));
+            self.cursor += len;
+        }
+        let s_len = self.cursor - s_off;
+
+        self.align();
+        let b_off = self.cursor;
+        let mut b_len = 0u64;
+        if self.st.info(&format!("{first}.biases")).is_some() {
+            for e in 0..self.arch.n_experts {
+                let n = format!("{}.biases", self.arch.tensor(proj, layer, e));
+                let len = self.size_of(&n)?;
+                self.copies.push((n, self.cursor));
+                self.cursor += len;
+            }
+            b_len = self.cursor - b_off;
+        }
+
+        let id = self.tensors.len() as TensorId;
+        self.tensors.push(TensorDesc {
+            data_offset: w_off,
+            data_len: w_len,
+            scales_offset: s_off,
+            scales_len: s_len,
+            biases_offset: if b_len > 0 { b_off } else { 0 },
+            biases_len: b_len,
+            rows,
+            cols,
+            role: TensorRole::ExpertStack,
+            _pad: [0; 3],
+        });
+        self.index.insert(key, id);
+        Ok(id)
+    }
+
+    /// Build the tape: the ordered op list for one decode step.
+    pub fn build(&mut self) -> Result<Vec<Op>, String> {
+        let a = self.arch;
+        let mut ops = Vec::new();
+        let t = |x: TensorId| [x, INVALID_TENSOR, INVALID_TENSOR];
+
+        let embed = self.place_quant("embed", &a.names["embed"].clone(), TensorRole::QuantTable)?;
+        ops.push(Op {
+            kind: OpKind::Embed,
+            layer: 0,
+            kernel: 0,
+            inputs: [INVALID_BUFFER; 4],
+            outputs: [0, INVALID_BUFFER],
+            imm: 0,
+            tensors: t(embed),
+            grid: [0, 1, 1],
+        });
+
+        for l in 0..a.n_layers {
+            let n1 = self.place_norm(&a.tensor("norm1", l, 0))?;
+            let q = self.place_quant("q", &a.tensor("q", l, 0), TensorRole::QuantMatrix)?;
+            let k = self.place_quant("k", &a.tensor("k", l, 0), TensorRole::QuantMatrix)?;
+            let v = self.place_quant("v", &a.tensor("v", l, 0), TensorRole::QuantMatrix)?;
+            let o = self.place_quant("o", &a.tensor("o", l, 0), TensorRole::QuantMatrix)?;
+
+            ops.push(Op {
+                kind: OpKind::AttnQkv,
+                layer: l as u16,
+                kernel: 0,
+                inputs: [0, INVALID_BUFFER, INVALID_BUFFER, INVALID_BUFFER],
+                outputs: [1, INVALID_BUFFER],
+                imm: a.behaviour.qk_norm as u32,
+                tensors: [n1, q, k],
+                grid: [0, 1, 1],
+            });
+            ops.push(Op {
+                kind: OpKind::AttnCore,
+                layer: l as u16,
+                kernel: 0,
+                inputs: [1, INVALID_BUFFER, INVALID_BUFFER, INVALID_BUFFER],
+                outputs: [2, INVALID_BUFFER],
+                imm: 0,
+                tensors: t(v),
+                grid: [0, 1, 1],
+            });
+            ops.push(Op {
+                kind: OpKind::AttnOut,
+                layer: l as u16,
+                kernel: 0,
+                inputs: [2, INVALID_BUFFER, INVALID_BUFFER, INVALID_BUFFER],
+                outputs: [0, INVALID_BUFFER],
+                imm: 0,
+                tensors: t(o),
+                grid: [0, 1, 1],
+            });
+
+            let n2 = self.place_norm(&a.tensor("norm2", l, 0))?;
+            let router =
+                self.place_quant("router", &a.tensor("router", l, 0), TensorRole::QuantMatrix)?;
+            ops.push(Op {
+                kind: OpKind::MoeRoute,
+                layer: l as u16,
+                kernel: 0,
+                inputs: [0, INVALID_BUFFER, INVALID_BUFFER, INVALID_BUFFER],
+                outputs: [3, INVALID_BUFFER],
+                // The flag that changes the math, carried in the artifact
+                // rather than assumed by the runtime.
+                imm: a.behaviour.norm_topk_prob as u32,
+                tensors: [n2, router, INVALID_TENSOR],
+                grid: [0, 1, 1],
+            });
+
+            let g = self.place_expert_stack(l, "gate")?;
+            let u = self.place_expert_stack(l, "up")?;
+            let dn = self.place_expert_stack(l, "down")?;
+            ops.push(Op {
+                kind: OpKind::MoeExpert,
+                layer: l as u16,
+                kernel: 0,
+                inputs: [3, INVALID_BUFFER, INVALID_BUFFER, INVALID_BUFFER],
+                outputs: [0, INVALID_BUFFER],
+                imm: a.n_active as u32,
+                tensors: [g, u, dn],
+                grid: [0, 1, 1],
+            });
+        }
+
+        let fnorm = self.place_norm(&a.names["final_norm"].clone())?;
+        let head = self.place_quant(
+            "lm_head",
+            &a.names["lm_head"].clone(),
+            TensorRole::QuantTable,
+        )?;
+        ops.push(Op {
+            kind: OpKind::LmHead,
+            layer: 0,
+            kernel: 0,
+            inputs: [0, INVALID_BUFFER, INVALID_BUFFER, INVALID_BUFFER],
+            outputs: [4, INVALID_BUFFER],
+            imm: 0,
+            tensors: [fnorm, head, INVALID_TENSOR],
+            grid: [0, 1, 1],
+        });
+
+        Ok(ops)
+    }
+
+    pub fn weights_len(&self) -> u64 {
+        self.cursor
+    }
+    pub fn tensors(&self) -> &[TensorDesc] {
+        &self.tensors
+    }
+
+    /// Write the artifact.
+    pub fn write(&self, path: &str, ops: &[Op], max_seq: u32) -> Result<Header, String> {
+        let a = self.arch;
+        let mut f = std::fs::File::create(path).map_err(|e| format!("create {path}: {e}"))?;
+
+        let mut cursor = SECTION_ALIGN;
+        let mut sec = |len: u64, cursor: &mut u64| -> SectionRef {
+            let r = SectionRef {
+                offset: *cursor,
+                len,
+            };
+            *cursor += len.div_ceil(SECTION_ALIGN).max(1) * SECTION_ALIGN;
+            r
+        };
+
+        // Memory plan, computed here so the runtime allocates once.
+        let kv_elem = 2u64;
+        let shape = ModelShape {
+            n_layers: a.n_layers as u32,
+            d_model: a.d_model as u32,
+            n_heads: a.n_heads as u32,
+            n_kv_heads: a.n_kv_heads as u32,
+            head_dim: a.head_dim as u32,
+            ffn_dim: a.ffn_dim as u32,
+            vocab_size: a.vocab_size as u32,
+            max_seq_len: max_seq,
+            window: 0,
+            quant_group: a.group_size as u32,
+            n_experts: a.n_experts as u32,
+            n_experts_active: a.n_active as u32,
+        };
+        let kv_bytes = shape.kv_bytes_per_token(kv_elem) * max_seq as u64;
+        let activation_bytes = (a.d_model * 8 + a.ffn_dim * 8 + a.vocab_size * 4) as u64;
+        let arena = kv_bytes + activation_bytes;
+        let plan = MemoryPlan {
+            arena_bytes: arena,
+            kv_bytes,
+            mapped_weight_bytes: self.cursor,
+            // Only the active experts need to be resident, which is the
+            // whole reason a model can exceed memory.
+            peak_resident_bytes: arena + a.expert_bytes_per_token() / a.n_layers as u64 * 2,
+            n_buffers: 0,
+            n_arenas: MemoryPlan::arenas_needed(self.cursor + arena, DEFAULT_MAX_BUFFER_BYTES)
+                .max(1),
+            max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
+        };
+
+        let plan_bytes = core::mem::size_of::<MemoryPlan>() as u64;
+        let tape_bytes =
+            (core::mem::size_of::<TapeHeader>() + ops.len() * core::mem::size_of::<Op>()) as u64;
+        let table_bytes = (self.tensors.len() * core::mem::size_of::<TensorDesc>()) as u64;
+
+        let s_plan = sec(plan_bytes, &mut cursor);
+        let s_tape = sec(tape_bytes, &mut cursor);
+        let s_table = sec(table_bytes, &mut cursor);
+        let s_weights = sec(self.cursor, &mut cursor);
+
+        let header = Header {
+            magic: MAGIC,
+            format_version: FORMAT_VERSION,
+            attn: if a.n_kv_heads < a.n_heads {
+                AttnKind::Gqa
+            } else {
+                AttnKind::Mha
+            },
+            quant: QuantScheme::Q4Outlier, // MLX affine: nibble*scale + bias
+            shape,
+            memory_plan: s_plan,
+            tape: s_tape,
+            tensor_table: s_table,
+            weights: s_weights,
+            expert_index: SectionRef { offset: 0, len: 0 },
+            tokenizer: SectionRef { offset: 0, len: 0 },
+            metadata: SectionRef { offset: 0, len: 0 },
+            content_digest: [0u8; 32],
+            _reserved: [0u8; 24],
+        };
+
+        let wr = |f: &mut std::fs::File, at: u64, bytes: &[u8]| -> Result<(), String> {
+            f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+            f.write_all(bytes).map_err(|e| e.to_string())
+        };
+
+        // SAFETY: MemoryPlan is repr(C) and entirely POD.
+        let pb: [u8; core::mem::size_of::<MemoryPlan>()] =
+            unsafe { core::mem::transmute_copy(&plan) };
+        wr(&mut f, s_plan.offset, &pb)?;
+
+        let th = TapeHeader {
+            n_ops: ops.len() as u32,
+            decode_entry: 1,
+        };
+        // SAFETY: TapeHeader is repr(C) POD.
+        let thb: [u8; core::mem::size_of::<TapeHeader>()] =
+            unsafe { core::mem::transmute_copy(&th) };
+        wr(&mut f, s_tape.offset, &thb)?;
+        let mut tape_blob = Vec::with_capacity(ops.len() * core::mem::size_of::<Op>());
+        for op in ops {
+            // SAFETY: Op is repr(C) POD.
+            let b: [u8; core::mem::size_of::<Op>()] = unsafe { core::mem::transmute_copy(op) };
+            tape_blob.extend_from_slice(&b);
+        }
+        wr(&mut f, s_tape.offset + thb.len() as u64, &tape_blob)?;
+
+        let mut table_blob = Vec::with_capacity(table_bytes as usize);
+        for td in &self.tensors {
+            // SAFETY: TensorDesc is repr(C) POD.
+            let b: [u8; core::mem::size_of::<TensorDesc>()] =
+                unsafe { core::mem::transmute_copy(td) };
+            table_blob.extend_from_slice(&b);
+        }
+        wr(&mut f, s_table.offset, &table_blob)?;
+
+        // Weights, copied in the order the compiler placed them.
+        for (name, off) in &self.copies {
+            let src = self.st.bytes(name)?;
+            wr(&mut f, s_weights.offset + off, src)?;
+        }
+
+        // Pad so the last section is fully backed.
+        f.seek(SeekFrom::Start(cursor.saturating_sub(1)))
+            .map_err(|e| e.to_string())?;
+        f.write_all(&[0u8]).map_err(|e| e.to_string())?;
+
+        // Header last: a torn write then leaves a bad magic rather than a
+        // valid header pointing at absent data.
+        // SAFETY: Header is repr(C) POD.
+        let hb: [u8; core::mem::size_of::<Header>()] =
+            unsafe { core::mem::transmute_copy(&header) };
+        wr(&mut f, 0, &hb)?;
+        f.write_all(&vec![0u8; HEADER_SIZE - hb.len()])
+            .map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+
+        Ok(header)
+    }
+}
+
+/// Dtype helper so callers do not need the safetensors module directly.
+pub fn is_quantised(st: &SafeTensors, base: &str) -> bool {
+    st.info(&format!("{base}.scales")).is_some()
+        && st
+            .info(&format!("{base}.weight"))
+            .map(|t| t.dtype == Dtype::U32)
+            .unwrap_or(false)
+}

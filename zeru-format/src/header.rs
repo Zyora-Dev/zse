@@ -9,7 +9,11 @@
 pub const MAGIC: u32 = u32::from_le_bytes(*b"ZERU");
 
 /// Bump on any layout change. Runtime refuses artifacts it does not know.
-pub const FORMAT_VERSION: u16 = 1;
+///
+/// v2 added `Op::tensors`, so ops can name the weights they read. Without
+/// it the tape described the order of operations but not what they
+/// operated on, which made it impossible to drive a real model.
+pub const FORMAT_VERSION: u16 = 2;
 
 /// Header occupies a full page-friendly block so section 0 starts aligned.
 pub const HEADER_SIZE: usize = 256;

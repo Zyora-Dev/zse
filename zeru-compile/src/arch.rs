@@ -1,0 +1,199 @@
+//! Recognising a model architecture from its checkpoint.
+//!
+//! The engine currently hardcodes OLMoE: 16 layers, 64 experts, specific
+//! tensor names, `norm_topk_prob = false`. Everything here exists to
+//! replace that with something read from the file.
+//!
+//! A model is described by three things the runtime cannot guess:
+//!   - its shape (layers, heads, dims), from config.json
+//!   - where its weights live, by tensor name
+//!   - the handful of behavioural flags that differ between families
+
+use std::collections::BTreeMap;
+
+/// Behavioural differences between MoE families that change the math.
+///
+/// These are the ones that produced wrong output when assumed rather than
+/// read: `norm_topk_prob` is false for OLMoE and true for Qwen3, and
+/// getting it wrong doubled every layer's output while still producing
+/// fluent text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Behaviour {
+    /// Divide the selected router weights by their sum.
+    pub norm_topk_prob: bool,
+    /// RMSNorm applied to the full Q/K projection before the head reshape.
+    pub qk_norm: bool,
+    /// RoPE pairs (i, i + head_dim/2) rather than (2i, 2i+1).
+    pub rope_neox: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Arch {
+    pub name: String,
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub ffn_dim: usize,
+    pub n_experts: usize,
+    pub n_active: usize,
+    pub vocab_size: usize,
+    pub group_size: usize,
+    pub bits: usize,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+    pub behaviour: Behaviour,
+    /// Tensor-name templates, with `{l}` for the layer and `{e}` for the
+    /// expert. Keeping these as data rather than code is what lets a new
+    /// architecture be added without touching the compiler.
+    pub names: BTreeMap<&'static str, String>,
+}
+
+fn num(json: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{key}\"");
+    let i = json.find(&pat)?;
+    let rest = &json[i + pat.len()..];
+    let c = rest.find(':')? + 1;
+    let tail = rest[c..].trim_start();
+    let end = tail
+        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == 'e' || ch == '+'))
+        .unwrap_or(tail.len());
+    tail[..end].parse::<f64>().ok()
+}
+
+fn flag(json: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{key}\"");
+    let i = json.find(&pat)?;
+    let rest = &json[i + pat.len()..];
+    let c = rest.find(':')? + 1;
+    let tail = rest[c..].trim_start();
+    if tail.starts_with("true") {
+        Some(true)
+    } else if tail.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn text(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let i = json.find(&pat)?;
+    let rest = &json[i + pat.len()..];
+    let c = rest.find(':')? + 1;
+    let tail = rest[c..].trim_start();
+    if !tail.starts_with('"') {
+        return None;
+    }
+    let end = tail[1..].find('"')?;
+    Some(tail[1..1 + end].to_string())
+}
+
+/// Standard HuggingFace naming, used by OLMoE, Qwen3-MoE and most others.
+fn hf_names() -> BTreeMap<&'static str, String> {
+    let mut m = BTreeMap::new();
+    m.insert("embed", "model.embed_tokens".into());
+    m.insert("lm_head", "lm_head".into());
+    m.insert("final_norm", "model.norm.weight".into());
+    m.insert("norm1", "model.layers.{l}.input_layernorm.weight".into());
+    m.insert(
+        "norm2",
+        "model.layers.{l}.post_attention_layernorm.weight".into(),
+    );
+    m.insert("q", "model.layers.{l}.self_attn.q_proj".into());
+    m.insert("k", "model.layers.{l}.self_attn.k_proj".into());
+    m.insert("v", "model.layers.{l}.self_attn.v_proj".into());
+    m.insert("o", "model.layers.{l}.self_attn.o_proj".into());
+    m.insert("q_norm", "model.layers.{l}.self_attn.q_norm.weight".into());
+    m.insert("k_norm", "model.layers.{l}.self_attn.k_norm.weight".into());
+    m.insert("router", "model.layers.{l}.mlp.gate".into());
+    m.insert("gate", "model.layers.{l}.mlp.experts.{e}.gate_proj".into());
+    m.insert("up", "model.layers.{l}.mlp.experts.{e}.up_proj".into());
+    m.insert("down", "model.layers.{l}.mlp.experts.{e}.down_proj".into());
+    m
+}
+
+impl Arch {
+    /// Read an architecture from config.json.
+    ///
+    /// Returns an error rather than guessing when a required field is
+    /// absent: a wrong default here produces fluent nonsense, which is far
+    /// harder to debug than a refusal.
+    pub fn from_config(json: &str, present: &dyn Fn(&str) -> bool) -> Result<Self, String> {
+        let model_type = text(json, "model_type").unwrap_or_default();
+        let need = |k: &str| {
+            num(json, k).ok_or_else(|| {
+                format!(
+                    "config.json has no '{k}'; \
+cannot compile a model whose shape is unknown"
+                )
+            })
+        };
+
+        let d_model = need("hidden_size")? as usize;
+        let n_heads = need("num_attention_heads")? as usize;
+        let n_experts = num(json, "num_experts")
+            .or_else(|| num(json, "num_local_experts"))
+            .ok_or("not a MoE model: no 'num_experts' or 'num_local_experts'")?
+            as usize;
+
+        let names = hf_names();
+        // q_norm/k_norm exist in OLMoE and Qwen3 but not every family;
+        // probe the checkpoint rather than assuming.
+        let qk_norm = present(&names["q_norm"].replace("{l}", "0"));
+
+        // norm_topk_prob defaults differ by family. OLMoE omits it and
+        // means false; Qwen3 sets it true explicitly.
+        let norm_topk = flag(json, "norm_topk_prob").unwrap_or(false);
+
+        Ok(Arch {
+            name: if model_type.is_empty() {
+                "unknown".into()
+            } else {
+                model_type
+            },
+            n_layers: need("num_hidden_layers")? as usize,
+            d_model,
+            n_heads,
+            n_kv_heads: num(json, "num_key_value_heads").unwrap_or(n_heads as f64) as usize,
+            head_dim: num(json, "head_dim")
+                .map(|v| v as usize)
+                .unwrap_or(d_model / n_heads),
+            ffn_dim: num(json, "moe_intermediate_size")
+                .or_else(|| num(json, "intermediate_size"))
+                .ok_or("no 'moe_intermediate_size' or 'intermediate_size'")?
+                as usize,
+            n_experts,
+            n_active: need("num_experts_per_tok")? as usize,
+            vocab_size: need("vocab_size")? as usize,
+            group_size: num(json, "group_size").unwrap_or(64.0) as usize,
+            bits: num(json, "bits").unwrap_or(4.0) as usize,
+            rms_eps: num(json, "rms_norm_eps").unwrap_or(1e-5) as f32,
+            rope_theta: num(json, "rope_theta").unwrap_or(10000.0) as f32,
+            behaviour: Behaviour {
+                norm_topk_prob: norm_topk,
+                qk_norm,
+                rope_neox: !flag(json, "rope_traditional").unwrap_or(false),
+            },
+            names,
+        })
+    }
+
+    /// Resolve a name template for a given layer and expert.
+    pub fn tensor(&self, key: &str, layer: usize, expert: usize) -> String {
+        self.names
+            .get(key)
+            .unwrap_or_else(|| panic!("unknown tensor key '{key}'"))
+            .replace("{l}", &layer.to_string())
+            .replace("{e}", &expert.to_string())
+    }
+
+    /// Bytes of expert weight read per token, across all layers.
+    pub fn expert_bytes_per_token(&self) -> u64 {
+        let per_matrix = self.ffn_dim as u64 * self.d_model as u64;
+        let w = per_matrix * 3 * self.bits as u64 / 8;
+        let sb = per_matrix * 3 / self.group_size as u64 * 4;
+        (w + sb) * self.n_active as u64 * self.n_layers as u64
+    }
+}

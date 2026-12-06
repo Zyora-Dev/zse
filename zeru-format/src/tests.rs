@@ -80,11 +80,45 @@ fn header_fits_reserved_block() {
 }
 
 #[test]
+fn tensor_desc_layout_is_stable() {
+    // Bumping FORMAT_VERSION is required if this changes.
+    assert_eq!(size_of::<TensorDesc>(), 64);
+    assert_eq!(align_of::<TensorDesc>(), 8);
+}
+
+#[test]
+fn tensor_desc_end_covers_every_part() {
+    // A quantised matrix stores weights, scales and biases at independent
+    // offsets; `end` must cover whichever lies last so bounds checks work.
+    let t = TensorDesc {
+        data_offset: 0,
+        data_len: 1000,
+        scales_offset: 2000,
+        scales_len: 100,
+        biases_offset: 1200,
+        biases_len: 100,
+        rows: 10,
+        cols: 10,
+        role: TensorRole::QuantMatrix,
+        _pad: [0; 3],
+    };
+    assert_eq!(t.end(), 2100, "end must be max over all three ranges");
+    assert!(t.is_asymmetric());
+
+    let sym = TensorDesc { biases_len: 0, ..t };
+    assert!(
+        !sym.is_asymmetric(),
+        "no biases means symmetric quantisation"
+    );
+}
+
+#[test]
 fn layouts_are_stable() {
     // If any of these change, FORMAT_VERSION must be bumped.
     assert_eq!(size_of::<SectionRef>(), 16);
     assert_eq!(size_of::<BufferDesc>(), 32);
-    assert_eq!(size_of::<Op>(), 48);
+    // 60 bytes since v2 added the 12-byte `tensors` array.
+    assert_eq!(size_of::<Op>(), 60);
     assert_eq!(align_of::<Op>(), 4);
 }
 
@@ -287,6 +321,7 @@ fn tape_op_slots_filter_correctly() {
         inputs: [1, 2, INVALID_BUFFER, INVALID_BUFFER],
         outputs: [9, INVALID_BUFFER],
         imm: 0,
+        tensors: [7, INVALID_TENSOR, INVALID_TENSOR],
         grid: [64, 1, 1],
     };
     assert_eq!(op.input_ids().collect::<Vec<_>>(), vec![1, 2]);

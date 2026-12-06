@@ -17,6 +17,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeru-compile"
+version = "0.0.1"
+dependencies = [
+ "zeru-format",
+]
+
+[[package]]
 name = "zeru-format"
 version = "0.0.1"
 

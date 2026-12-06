@@ -53,6 +53,16 @@ pub struct Op {
     /// Op-specific immediate (e.g. scale factor bits, expert count).
     pub imm: u32,
 
+    /// Weights this op reads, as tensor-table indices. `INVALID_TENSOR`
+    /// marks unused slots.
+    ///
+    /// Three is enough for every op the engine runs: attention projections
+    /// take one matrix, a MoE expert step takes gate/up/down, and norms
+    /// take a single vector. Without this the tape could describe the
+    /// order of operations but not what they operate on, which is why the
+    /// first version of the format could not drive a real model.
+    pub tensors: [TensorId; 3],
+
     /// Dispatch geometry, resolved at compile time where shapes are static.
     /// A value of 0 means "derive from the runtime sequence length" — the
     /// one place the tape is shape-parameterized rather than fixed.
@@ -60,6 +70,66 @@ pub struct Op {
 }
 
 pub const INVALID_BUFFER: BufferId = u32::MAX;
+
+/// Index into the tensor table. Ops reference weights by this rather than
+/// by name, so the runtime never does string lookups and the tape stays
+/// position-independent.
+pub type TensorId = u32;
+pub const INVALID_TENSOR: TensorId = u32::MAX;
+
+/// What a tensor is and how it is stored. The runtime needs this to bind a
+/// weight correctly without knowing the model architecture.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorRole {
+    /// Quantised matrix: words + scales + biases.
+    QuantMatrix = 0,
+    /// f16 vector, e.g. an RMSNorm weight.
+    Norm = 1,
+    /// Quantised embedding or LM head table.
+    QuantTable = 2,
+    /// All experts of one layer, stacked so expert e starts at row e*rows.
+    ExpertStack = 3,
+}
+
+/// One entry in the tensor table.
+///
+/// `scales` and `biases` are separate because the MLX 4-bit format keeps
+/// them as distinct tensors; a symmetric scheme leaves `biases` empty.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TensorDesc {
+    /// Byte offset of the weight data within the weights section.
+    pub data_offset: u64,
+    pub data_len: u64,
+    /// Scales, relative to the weights section. len 0 if unquantised.
+    pub scales_offset: u64,
+    pub scales_len: u64,
+    /// Biases. len 0 for symmetric quantisation.
+    pub biases_offset: u64,
+    pub biases_len: u64,
+    pub rows: u32,
+    pub cols: u32,
+    pub role: TensorRole,
+    pub _pad: [u8; 3],
+}
+
+impl TensorDesc {
+    pub const fn is_asymmetric(&self) -> bool {
+        self.biases_len > 0
+    }
+    pub const fn end(&self) -> u64 {
+        let a = self.data_offset + self.data_len;
+        let b = self.scales_offset + self.scales_len;
+        let c = self.biases_offset + self.biases_len;
+        let m = if a > b { a } else { b };
+        if m > c {
+            m
+        } else {
+            c
+        }
+    }
+}
 
 /// Head of the tape section.
 #[repr(C)]

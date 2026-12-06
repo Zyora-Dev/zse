@@ -1,0 +1,15 @@
+[package]
+name = "zeru-compile"
+version = "0.0.1"
+edition = "2021"
+description = "Reads a checkpoint, emits a .zeru artifact."
+
+[dependencies]
+zeru-format = { path = "../zeru-format" }
+
+[[bin]]
+name = "zeruc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3

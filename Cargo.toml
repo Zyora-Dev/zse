@@ -6,6 +6,7 @@ members = [
     "zeru-cache",
     "zeru-cachesim",
     "zeru-metal",
+    "zeru-compile",
 ]
 
 [workspace.package]

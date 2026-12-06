@@ -20,7 +20,9 @@ pub mod tape;
 
 pub use header::{AttnKind, Header, HeaderError, ModelShape, QuantScheme, SectionRef};
 pub use plan::{ArenaDesc, BufferDesc, BufferId, MemoryPlan, Residency, DEFAULT_MAX_BUFFER_BYTES};
-pub use tape::{Op, OpKind, TapeHeader};
+pub use tape::{
+    Op, OpKind, TapeHeader, TensorDesc, TensorId, TensorRole, INVALID_BUFFER, INVALID_TENSOR,
+};
 
 #[cfg(test)]
 mod tests;

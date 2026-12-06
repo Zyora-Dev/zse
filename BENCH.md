@@ -1390,3 +1390,89 @@ themselves.
 | Throughput | ~89 tok/s | **155 tok/s** |
 | vs MLX on M5 (~155) | 0.57x | — |
 | Output | identical | identical |
+
+---
+
+# The compiler (2026-12-06)
+
+`zeruc` reads a checkpoint and emits a `.zeru` artifact. It replaces what
+the engine hardcoded: `generate.rs` knew OLMoE had 16 layers and 64
+experts and where every tensor lived.
+
+## Compiling OLMoE
+
+```
+model: olmoe (16 layers, d_model 2048, 8/64 experts, vocab 50304)
+  attention: 16 heads / 16 kv, head_dim 128, q/k norm
+  quant: 4-bit, group 64
+  norm_topk_prob: false
+
+tape: 82 ops, tensor table: 163 entries
+wrote /tmp/olmoe.zeru: 3.89 GB in 2.3s
+```
+
+Everything above was read from the checkpoint, including the two details
+that previously had to be discovered by debugging wrong output:
+
+- **`norm_topk_prob: false`** -- assuming true doubled every layer's
+  output while still producing fluent English
+- **q/k norm present** -- probed by looking for the tensor rather than
+  inferred from the config, since not every family has it
+
+## The format gained tensor references
+
+`Op` had no way to say which weights it reads. The tape could describe the
+order of operations but not what they operated on, so it could not drive a
+real model.
+
+v2 adds `Op::tensors: [TensorId; 3]` and a `TensorDesc` table carrying
+offsets for weights, scales and biases separately -- three slots because a
+MoE expert step needs gate, up and down. `Op` grew 48 -> 60 bytes, so
+`FORMAT_VERSION` went to 2.
+
+## Verified
+
+`inspect` reads the artifact back and checks it:
+
+```
+header: VALID (version 2)
+tape: 82 ops   (16 x AttnQkv/AttnCore/AttnOut/MoeRoute/MoeExpert, Embed, LmHead)
+tensor table: 163 entries
+  ExpertStack 48, Norm 33, QuantMatrix 80, QuantTable 2
+all 163 tensors lie inside the 3.89 GB weights section
+```
+
+That last check is the one that matters: a tensor pointing past its
+section would load fine and read whatever followed.
+
+## It handles a model the engine cannot run
+
+Given only Qwen3-30B-A3B's config, with no weights present:
+
+```
+qwen3_moe -- 48 layers, d_model 2048
+  attention 32 heads / 4 kv (head_dim 128)     <- GQA, unlike OLMoE's MHA
+  MoE 8/128 experts, ffn 768                   <- 128 experts, not 64
+  norm_topk_prob true                          <- opposite of OLMoE
+  expert bytes/token 1019 MB
+```
+
+Three structural differences from OLMoE, all read rather than assumed.
+
+## A test corrected an earlier number
+
+`expert_bytes_match_hand_calculation` computes Qwen3's per-token expert
+cost from first principles and got 1019 MB, where BENCH.md had recorded
+962 MB. The old figure counted scales but not biases; the MLX format is
+asymmetric, so both are always present. The earlier number was 6% low.
+
+Worth noting because that figure fed every tok/s ceiling estimate for
+Qwen3 in this file. Those ceilings were 6% optimistic.
+
+## Still missing
+
+The runtime does not yet execute an artifact. Both backends still load
+checkpoints directly, so this proves the compiler produces a correct and
+complete description -- not that the runtime consumes it. That is the next
+piece, and it is what finally delivers the cold-start claim the format was
+designed around.
