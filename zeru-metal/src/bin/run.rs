@@ -1,0 +1,563 @@
+//! Generate from a compiled artifact.
+//!
+//! The checkpoint path spends 8.4 s before the first token: 0.84 s parsing
+//! 9,527 tensor descriptors and 7.55 s uploading them one at a time. None
+//! of that depends on the prompt.
+//!
+//! This maps the artifact and binds its whole weights section as one GPU
+//! buffer. Tensors become offsets. Startup is an mmap.
+
+use zeru_format::tape::{OpKind, TensorDesc};
+use zeru_metal::artifact::Artifact;
+use zeru_metal::attention::BEST_THREADS_PER_GROUP as ATTN_T;
+use zeru_metal::matmul::BEST_THREADS_PER_GROUP as Q4_T;
+use zeru_metal::*;
+
+/// Byte offsets of one quantised tensor within the weights buffer.
+struct Bound {
+    w: u64,
+    s: u64,
+    b: u64,
+    rows: u32,
+    cols: u32,
+}
+
+fn bind(t: &TensorDesc) -> Bound {
+    Bound {
+        w: t.data_offset,
+        s: t.scales_offset,
+        b: t.biases_offset,
+        rows: t.rows,
+        cols: t.cols,
+    }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.len() < 2 {
+        eprintln!("usage: run <artifact.zeru> [token_ids] [n_new]");
+        eprintln!();
+        eprintln!("Artifacts come from `zeruc <model-dir> <out.zeru>`.");
+        std::process::exit(2);
+    }
+    let path = &a[1];
+    let tokens: Vec<u32> = a
+        .get(2)
+        .map(|s| s.split(',').filter_map(|t| t.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![510, 5347, 273, 6181, 310]);
+    let n_new: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
+
+    let d = Device::new().expect("device");
+
+    // --- cold start ---
+    let t_open = std::time::Instant::now();
+    let art = Artifact::open(path, &d).expect("open artifact");
+    let open_us = t_open.elapsed().as_secs_f64() * 1e6;
+
+    let h = *art.header();
+    let shape = h.shape;
+    eprintln!(
+        "artifact: {:.2} GB, {} layers, {}/{} experts, vocab {}",
+        art.file_len() as f64 / 1e9,
+        shape.n_layers,
+        shape.n_experts_active,
+        shape.n_experts,
+        shape.vocab_size
+    );
+    eprintln!("  opened and bound in {open_us:.0} us");
+    eprintln!("  (checkpoint path: 840000 us parse + 7550000 us upload)");
+
+    let cfg_layers = shape.n_layers as usize;
+    let dm = shape.d_model as usize;
+    let hd = shape.head_dim as usize;
+    let qdim = shape.n_heads as usize * hd;
+    let kvdim = shape.n_kv_heads as usize * hd;
+    let ffn = shape.ffn_dim as usize;
+    let na = shape.n_experts_active as usize;
+    let group = shape.quant_group;
+    let vocab = shape.vocab_size as usize;
+
+    // Walk the tape once to collect each layer's tensor bindings. The tape
+    // is already in execution order, so this is a single pass with no
+    // name lookups.
+    struct LayerBind {
+        norm1: u64,
+        norm2: u64,
+        // 0 when the family has no q/k norm. The compiler decides; the
+        // runtime only applies what the artifact carries.
+        q_norm: u64,
+        k_norm: u64,
+        q: Bound,
+        k: Bound,
+        v: Bound,
+        o: Bound,
+        router: Bound,
+        gate: Bound,
+        up: Bound,
+        down: Bound,
+        norm_topk: u32,
+    }
+    let mut embed: Option<Bound> = None;
+    let mut head: Option<Bound> = None;
+    let mut final_norm = 0u64;
+    let mut pending: Vec<(u64, Bound, Bound, Bound)> = Vec::new(); // norm1,q,k,o
+    let mut pending_qk: (u64, u64) = (0, 0);
+    let mut layers: Vec<LayerBind> = Vec::new();
+    let mut cur_v: Option<Bound> = None;
+
+    for op in art.ops() {
+        let t = |i: usize| art.tensor(op.tensors[i]).expect("tensor id in range");
+        match op.kind {
+            OpKind::Embed => embed = Some(bind(t(0))),
+            OpKind::AttnQkv => {
+                pending.push((
+                    t(0).data_offset,
+                    bind(t(1)),
+                    bind(t(2)),
+                    Bound {
+                        w: 0,
+                        s: 0,
+                        b: 0,
+                        rows: 0,
+                        cols: 0,
+                    },
+                ));
+            }
+            OpKind::Prefetch => {
+                // Carries q/k norm offsets, or INVALID when absent.
+                let qn = art
+                    .tensor(op.tensors[0])
+                    .map(|x| x.data_offset)
+                    .unwrap_or(0);
+                let kn = art
+                    .tensor(op.tensors[1])
+                    .map(|x| x.data_offset)
+                    .unwrap_or(0);
+                pending_qk = (qn, kn);
+            }
+            OpKind::AttnCore => cur_v = Some(bind(t(0))),
+            OpKind::AttnOut => {
+                if let Some(last) = pending.last_mut() {
+                    last.3 = bind(t(0));
+                }
+            }
+            OpKind::MoeRoute => {
+                let (n1, q, k, o) = pending.pop().expect("AttnQkv before MoeRoute");
+                layers.push(LayerBind {
+                    norm1: n1,
+                    norm2: t(0).data_offset,
+                    q_norm: pending_qk.0,
+                    k_norm: pending_qk.1,
+                    q,
+                    k,
+                    v: cur_v.take().expect("AttnCore before MoeRoute"),
+                    o,
+                    router: bind(t(1)),
+                    gate: Bound {
+                        w: 0,
+                        s: 0,
+                        b: 0,
+                        rows: 0,
+                        cols: 0,
+                    },
+                    up: Bound {
+                        w: 0,
+                        s: 0,
+                        b: 0,
+                        rows: 0,
+                        cols: 0,
+                    },
+                    down: Bound {
+                        w: 0,
+                        s: 0,
+                        b: 0,
+                        rows: 0,
+                        cols: 0,
+                    },
+                    // The flag the artifact carries so the runtime does not
+                    // have to know which model family this is.
+                    norm_topk: op.imm,
+                });
+            }
+            OpKind::MoeExpert => {
+                let l = layers.last_mut().expect("MoeRoute before MoeExpert");
+                l.gate = bind(t(0));
+                l.up = bind(t(1));
+                l.down = bind(t(2));
+            }
+            OpKind::LmHead => {
+                final_norm = t(0).data_offset;
+                head = Some(bind(t(1)));
+            }
+            _ => {}
+        }
+    }
+    let embed = embed.expect("tape has no Embed op");
+    let head = head.expect("tape has no LmHead op");
+    assert_eq!(
+        layers.len(),
+        cfg_layers,
+        "tape layer count disagrees with header"
+    );
+
+    eprintln!(
+        "  tape: {} ops over {} tensors, {} layers bound",
+        art.ops().len(),
+        art.tensors().len(),
+        layers.len()
+    );
+
+    // Everything below is the same decode path as `generate`, but reading
+    // weights as offsets into one buffer instead of per-tensor buffers.
+    let lq = d.compile(Q4_OFFSET_SRC).unwrap();
+    let ld = d.compile(DECODE_SRC).unwrap();
+    let la = d.compile(PAGED_ATTENTION_SRC).unwrap();
+    let lm = d.compile(MODEL_SRC).unwrap();
+    let lmoe = d.compile(MOE_OFFSET_SRC).unwrap();
+    let lmoe2 = d.compile(MOE_FUSED_SRC).unwrap();
+    let p_q4 = d.pipeline(&lq, "q4_mlx_matvec_off").unwrap();
+    let p_norm = d.pipeline(&ld, "rmsnorm_off").unwrap();
+    let p_router = d.pipeline(&ld, "router_topk").unwrap();
+    let p_cast = d.pipeline(&ld, "cast_f32_f16").unwrap();
+    let p_accum = d.pipeline(&ld, "accum_scaled").unwrap();
+    let p_attn = d.pipeline(&la, "paged_attention").unwrap();
+    let p_rope = d.pipeline(&lm, "rope_inplace").unwrap();
+    let p_kvw = d.pipeline(&lm, "kv_write").unwrap();
+    let p_embed = d.pipeline(&lm, "embed_lookup_off").unwrap();
+    let p_argmax = d.pipeline(&lm, "argmax").unwrap();
+    let p_gu = d.pipeline(&lmoe, "moe_gate_up_off").unwrap();
+    let p_dn = d.pipeline(&lmoe, "moe_down_off").unwrap();
+    let p_rd = d.pipeline(&lmoe2, "moe_reduce").unwrap();
+
+    let max_ctx = (tokens.len() + n_new + 16) as u32;
+    let page = 16u32;
+    let pages = max_ctx.div_ceil(page);
+    let w = art.weights();
+
+    let x = d.new_buffer(dm * 2, Storage::Shared).unwrap();
+    let xn = d.new_buffer(dm * 2, Storage::Shared).unwrap();
+    let tmp = d
+        .new_buffer(qdim.max(dm).max(vocab) * 4, Storage::Shared)
+        .unwrap();
+    let qb = d.new_buffer(qdim * 2, Storage::Shared).unwrap();
+    let kb = d.new_buffer(kvdim * 2, Storage::Shared).unwrap();
+    let vb = d.new_buffer(kvdim * 2, Storage::Shared).unwrap();
+    let qn = d.new_buffer(qdim * 2, Storage::Shared).unwrap();
+    let kn = d.new_buffer(kvdim * 2, Storage::Shared).unwrap();
+    let ao = d.new_buffer(qdim * 2, Storage::Shared).unwrap();
+    let proj = d.new_buffer(dm * 4, Storage::Shared).unwrap();
+    let acts = d.new_buffer(na * ffn * 2, Storage::Shared).unwrap();
+    let parts = d.new_buffer(na * dm * 4, Storage::Shared).unwrap();
+    let rlog = d
+        .new_buffer(shape.n_experts as usize * 4, Storage::Shared)
+        .unwrap();
+    let sel = d.new_buffer(na * 4, Storage::Shared).unwrap();
+    let selw = d.new_buffer(na * 4, Storage::Shared).unwrap();
+    let logits = d.new_buffer(vocab * 4, Storage::Shared).unwrap();
+    let ntok = d.new_buffer(4, Storage::Shared).unwrap();
+
+    let kvel = pages as usize * page as usize * shape.n_kv_heads as usize * hd;
+    let kp: Vec<Buffer> = (0..cfg_layers)
+        .map(|_| d.new_buffer(kvel * 2, Storage::Shared).unwrap())
+        .collect();
+    let vp: Vec<Buffer> = (0..cfg_layers)
+        .map(|_| d.new_buffer(kvel * 2, Storage::Shared).unwrap())
+        .collect();
+    let bt = d
+        .buffer_from(&(0..pages).collect::<Vec<u32>>(), Storage::Shared)
+        .unwrap();
+    let bl = d.new_buffer(4, Storage::Shared).unwrap();
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct OffQ4 {
+        w: u64,
+        s: u64,
+        b: u64,
+        rows: u32,
+        cols: u32,
+        group: u32,
+        _p: u32,
+    }
+    let q4 = |bd: &Bound| OffQ4 {
+        w: bd.w,
+        s: bd.s,
+        b: bd.b,
+        rows: bd.rows,
+        cols: bd.cols,
+        group,
+        _p: 0,
+    };
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct OffMoe {
+        gw: u64,
+        gs: u64,
+        gb: u64,
+        uw: u64,
+        us: u64,
+        ub: u64,
+        dw: u64,
+        ds: u64,
+        db: u64,
+        d_model: u32,
+        ffn_dim: u32,
+        group_size: u32,
+        n_active: u32,
+        e_rows: u32,
+        d_rows: u32,
+    }
+
+    let eps = 1e-5f32;
+    let theta = 10000.0f32;
+    let mut out_tokens: Vec<u32> = Vec::new();
+    let mut all = tokens.clone();
+    let t0 = std::time::Instant::now();
+
+    for step in 0..(tokens.len() + n_new) {
+        let pos = step as u32;
+        let tok = if step < tokens.len() {
+            tokens[step]
+        } else {
+            *all.last().unwrap()
+        };
+        // SAFETY: Shared buffer, no GPU work in flight.
+        unsafe { *(bl.contents() as *mut u32) = pos + 1 };
+        let ap =
+            AttnParams::new(1, shape.n_heads, shape.n_kv_heads, hd as u32, page, pages).unwrap();
+
+        let cb = d.command_buffer();
+        let e = cb.encoder();
+
+        let eb = q4(&embed);
+        e.set_pipeline(&p_embed);
+        e.set_buffer(0, w);
+        e.set_buffer(1, &x);
+        e.set_bytes(2, &eb);
+        e.set_bytes(3, &tok);
+        e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+
+        for (li, l) in layers.iter().enumerate() {
+            e.set_pipeline(&p_norm);
+            e.set_buffer(0, &x);
+            e.set_buffer(1, w);
+            e.set_buffer(2, &xn);
+            e.set_bytes(3, &l.norm1);
+            e.set_bytes(4, &(dm as u32));
+            e.set_bytes(5, &eps);
+            e.dispatch((1, 1, 1), (256, 1, 1));
+
+            for (bd, dst, n) in [(&l.q, &qb, qdim), (&l.k, &kb, kvdim), (&l.v, &vb, kvdim)] {
+                let p = q4(bd);
+                e.set_pipeline(&p_q4);
+                e.set_buffer(0, w);
+                e.set_buffer(1, &xn);
+                e.set_buffer(2, &tmp);
+                e.set_bytes(3, &p);
+                e.dispatch((bd.rows as usize, 1, 1), (Q4_T, 1, 1));
+                e.set_pipeline(&p_cast);
+                e.set_buffer(0, &tmp);
+                e.set_buffer(1, dst);
+                e.set_bytes(2, &(n as u32));
+                e.dispatch((n.div_ceil(256), 1, 1), (256, 1, 1));
+            }
+
+            // q/k norm, if the artifact carries them. RMSNorm over the FULL
+            // projection before the head reshape, matching mlx_lm.
+            if l.q_norm != 0 {
+                e.set_pipeline(&p_norm);
+                e.set_buffer(0, &qb);
+                e.set_buffer(1, w);
+                e.set_buffer(2, &qn);
+                e.set_bytes(3, &l.q_norm);
+                e.set_bytes(4, &(qdim as u32));
+                e.set_bytes(5, &eps);
+                e.dispatch((1, 1, 1), (256, 1, 1));
+                e.set_buffer(0, &kb);
+                e.set_buffer(2, &kn);
+                e.set_bytes(3, &l.k_norm);
+                e.set_bytes(4, &(kvdim as u32));
+                e.dispatch((1, 1, 1), (256, 1, 1));
+            }
+            let (qsrc, ksrc) = if l.q_norm != 0 {
+                (&qn, &kn)
+            } else {
+                (&qb, &kb)
+            };
+
+            e.set_pipeline(&p_rope);
+            e.set_buffer(0, qsrc);
+            e.set_bytes(1, &shape.n_heads);
+            e.set_bytes(2, &(hd as u32));
+            e.set_bytes(3, &pos);
+            e.set_bytes(4, &theta);
+            e.dispatch(
+                ((shape.n_heads as usize * hd / 2).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+            e.set_buffer(0, ksrc);
+            e.set_bytes(1, &shape.n_kv_heads);
+            e.dispatch(
+                ((shape.n_kv_heads as usize * hd / 2).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            );
+
+            e.set_pipeline(&p_kvw);
+            e.set_buffer(0, ksrc);
+            e.set_buffer(1, &vb);
+            e.set_buffer(2, &kp[li]);
+            e.set_buffer(3, &vp[li]);
+            e.set_bytes(4, &pos);
+            e.set_bytes(5, &page);
+            e.set_bytes(6, &shape.n_kv_heads);
+            e.set_bytes(7, &(hd as u32));
+            e.dispatch((kvdim.div_ceil(256), 1, 1), (256, 1, 1));
+
+            e.set_pipeline(&p_attn);
+            e.set_buffer(0, qsrc);
+            e.set_buffer(1, &kp[li]);
+            e.set_buffer(2, &vp[li]);
+            e.set_buffer(3, &bt);
+            e.set_buffer(4, &bl);
+            e.set_buffer(5, &ao);
+            e.set_bytes(6, &ap);
+            e.dispatch((1, shape.n_heads as usize, 1), (ATTN_T, 1, 1));
+
+            let po = q4(&l.o);
+            e.set_pipeline(&p_q4);
+            e.set_buffer(0, w);
+            e.set_buffer(1, &ao);
+            e.set_buffer(2, &proj);
+            e.set_bytes(3, &po);
+            e.dispatch((dm, 1, 1), (Q4_T, 1, 1));
+
+            let one = 1.0f32;
+            e.set_pipeline(&p_accum);
+            e.set_buffer(0, &x);
+            e.set_buffer(1, &proj);
+            e.set_bytes(2, &one);
+            e.set_bytes(3, &(dm as u32));
+            e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+
+            e.set_pipeline(&p_norm);
+            e.set_buffer(0, &x);
+            e.set_buffer(1, w);
+            e.set_buffer(2, &xn);
+            e.set_bytes(3, &l.norm2);
+            e.set_bytes(4, &(dm as u32));
+            e.set_bytes(5, &eps);
+            e.dispatch((1, 1, 1), (256, 1, 1));
+
+            let pr = q4(&l.router);
+            e.set_pipeline(&p_q4);
+            e.set_buffer(0, w);
+            e.set_buffer(1, &xn);
+            e.set_buffer(2, &rlog);
+            e.set_bytes(3, &pr);
+            e.dispatch((shape.n_experts as usize, 1, 1), (Q4_T, 1, 1));
+
+            e.set_pipeline(&p_router);
+            e.set_buffer(0, &rlog);
+            e.set_buffer(1, &sel);
+            e.set_buffer(2, &selw);
+            e.set_bytes(3, &shape.n_experts);
+            e.set_bytes(4, &(na as u32));
+            e.set_bytes(5, &l.norm_topk);
+            e.dispatch((1, 1, 1), (64, 1, 1));
+
+            let om = OffMoe {
+                gw: l.gate.w,
+                gs: l.gate.s,
+                gb: l.gate.b,
+                uw: l.up.w,
+                us: l.up.s,
+                ub: l.up.b,
+                dw: l.down.w,
+                ds: l.down.s,
+                db: l.down.b,
+                d_model: dm as u32,
+                ffn_dim: ffn as u32,
+                group_size: group,
+                n_active: na as u32,
+                e_rows: l.gate.rows,
+                d_rows: l.down.rows,
+            };
+            e.set_pipeline(&p_gu);
+            e.set_buffer(0, w);
+            e.set_buffer(1, &xn);
+            e.set_buffer(2, &sel);
+            e.set_buffer(3, &acts);
+            e.set_bytes(4, &om);
+            e.dispatch((ffn, na, 1), (64, 1, 1));
+
+            e.set_pipeline(&p_dn);
+            e.set_buffer(0, w);
+            e.set_buffer(1, &acts);
+            e.set_buffer(2, &sel);
+            e.set_buffer(3, &parts);
+            e.set_bytes(4, &om);
+            e.dispatch((dm.div_ceil(2), na, 1), (32, 1, 1));
+
+            e.set_pipeline(&p_rd);
+            let mpr = MoeParams {
+                d_model: dm as u32,
+                ffn_dim: ffn as u32,
+                group_size: group,
+                n_active: na as u32,
+            };
+            e.set_buffer(0, &parts);
+            e.set_buffer(1, &selw);
+            e.set_buffer(2, &x);
+            e.set_bytes(3, &mpr);
+            e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+        }
+
+        e.set_pipeline(&p_norm);
+        e.set_buffer(0, &x);
+        e.set_buffer(1, w);
+        e.set_buffer(2, &xn);
+        e.set_bytes(3, &final_norm);
+        e.set_bytes(4, &(dm as u32));
+        e.set_bytes(5, &eps);
+        e.dispatch((1, 1, 1), (256, 1, 1));
+
+        let ph = q4(&head);
+        e.set_pipeline(&p_q4);
+        e.set_buffer(0, w);
+        e.set_buffer(1, &xn);
+        e.set_buffer(2, &logits);
+        e.set_bytes(3, &ph);
+        e.dispatch((vocab, 1, 1), (Q4_T, 1, 1));
+
+        e.set_pipeline(&p_argmax);
+        e.set_buffer(0, &logits);
+        e.set_buffer(1, &ntok);
+        e.set_bytes(2, &(vocab as u32));
+        e.dispatch((1, 1, 1), (256, 1, 1));
+        e.end();
+        cb.commit_and_wait();
+
+        // SAFETY: Shared buffer, GPU work complete.
+        let nt: &[u32] = unsafe { ntok.as_slice() };
+        if step + 1 >= tokens.len() {
+            out_tokens.push(nt[0]);
+            all.push(nt[0]);
+        }
+    }
+
+    let dt = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "\ngenerated {} tokens in {:.2}s = {:.1} tok/s",
+        out_tokens.len(),
+        dt,
+        out_tokens.len() as f64 / dt
+    );
+    println!(
+        "{}",
+        out_tokens
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+}

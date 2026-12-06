@@ -59,6 +59,43 @@ kernel void rmsnorm(device const half* x      [[buffer(0)]],
     }
 }
 
+// Offset-addressed RMSNorm: the weight lives inside the weights buffer.
+kernel void rmsnorm_off(device const half* x       [[buffer(0)]],
+                        device const uchar* weights[[buffer(1)]],
+                        device half* out           [[buffer(2)]],
+                        constant ulong& w_off      [[buffer(3)]],
+                        constant uint& d           [[buffer(4)]],
+                        constant float& eps        [[buffer(5)]],
+                        uint3 tid3 [[thread_position_in_threadgroup]],
+                        uint3 tpg  [[threads_per_threadgroup]],
+                        uint lane  [[thread_index_in_simdgroup]],
+                        uint sgid  [[simdgroup_index_in_threadgroup]])
+{
+    device const half* weight = (device const half*)(weights + w_off);
+    const uint tid = tid3.x, n = tpg.x;
+    float sum = 0.0f;
+    for (uint i = tid; i < d; i += n) {
+        const float v = float(x[i]);
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[32];
+    threadgroup float scale_sh;
+    if (lane == 0) partial[sgid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0.0f;
+        const uint nsg = (n + 31) / 32;
+        for (uint i = 0; i < nsg; ++i) total += partial[i];
+        scale_sh = rsqrt(total / float(d) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s = scale_sh;
+    for (uint i = tid; i < d; i += n) {
+        out[i] = half(float(x[i]) * s * float(weight[i]));
+    }
+}
+
 // Router: softmax over ALL experts, then top-k of the probabilities.
 //
 // Two details verified against mlx_lm/models/olmoe.py:

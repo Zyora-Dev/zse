@@ -911,3 +911,241 @@ pub fn f16_to_f32(h: u16) -> f32 {
     }
     f32::from_bits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
 }
+
+/// Offset-addressed kernels, for running a compiled artifact.
+///
+/// The checkpoint path gives every tensor its own MTLBuffer: 9,527 of them
+/// for OLMoE, costing 7.55 s of uploads at startup. An artifact binds the
+/// whole weights section as ONE buffer and addresses tensors by byte
+/// offset, so startup is an mmap.
+///
+/// These are the same kernels as above with their pointer arguments
+/// replaced by `(buffer, offset)` pairs carried in a params struct.
+pub const Q4_OFFSET_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct OffQ4 {
+    ulong w;        // byte offsets into the weights buffer
+    ulong s;
+    ulong b;
+    uint rows;
+    uint cols;
+    uint group;
+    uint _pad;
+};
+
+kernel void q4_mlx_matvec_off(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  x       [[buffer(1)]],
+    device float*       out     [[buffer(2)]],
+    constant OffQ4&     p       [[buffer(3)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = gid.x;
+    if (row >= p.rows) return;
+
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint words_per_row = p.cols >> 3;
+    const uint quads = words_per_row >> 2;
+    const uint groups_per_row = p.cols / p.group;
+
+    device const uint4* wr =
+        (device const uint4*)(weights + p.w) + (ulong)row * quads;
+    device const half* sc =
+        (device const half*)(weights + p.s) + (ulong)row * groups_per_row;
+    device const half* bi =
+        (device const half*)(weights + p.b) + (ulong)row * groups_per_row;
+
+    const uint words_per_group = p.group >> 3;
+    float acc = 0.0f;
+    for (uint q = tid; q < quads; q += tcount) {
+        const uint4 packed = wr[q];
+        const uint vbase = q << 2;
+        for (uint j = 0; j < 4; ++j) {
+            const uint v = vbase + j;
+            const uint g = v / words_per_group;
+            device const half4* x4 = (device const half4*)(x + (v << 3));
+            const float4 xa = float4(x4[0]);
+            const float4 xb = float4(x4[1]);
+            const float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+            const uint word = (j==0)?packed.x:(j==1)?packed.y:(j==2)?packed.z:packed.w;
+            float4 na, nb;
+            na.x=float((word>>0)&0xF);  na.y=float((word>>4)&0xF);
+            na.z=float((word>>8)&0xF);  na.w=float((word>>12)&0xF);
+            nb.x=float((word>>16)&0xF); nb.y=float((word>>20)&0xF);
+            nb.z=float((word>>24)&0xF); nb.w=float((word>>28)&0xF);
+            acc += float(sc[g]) * (dot(na,xa)+dot(nb,xb)) + float(bi[g]) * sx;
+        }
+    }
+
+    acc = simd_sum(acc);
+    threadgroup float partial[32];
+    if (lane == 0) partial[sgid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const uint nsg = (tcount + 31) / 32;
+        float t = 0.0f;
+        for (uint i = 0; i < nsg; ++i) t += partial[i];
+        out[row] = t;
+    }
+}
+"#;
+
+/// Offset-addressed MoE kernels.
+pub const MOE_OFFSET_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct OffMoe {
+    ulong gw, gs, gb;
+    ulong uw, us, ub;
+    ulong dw, ds, db;
+    uint d_model, ffn_dim, group_size, n_active;
+    uint e_rows;   // rows per expert in gate/up (= ffn_dim)
+    uint d_rows;   // rows per expert in down   (= d_model)
+};
+
+inline float q4_dot8_off(uint word, device const half* xp, float s, float b)
+{
+    device const half4* x4 = (device const half4*)xp;
+    const float4 xa = float4(x4[0]);
+    const float4 xb = float4(x4[1]);
+    const float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+    float4 na, nb;
+    na.x=float((word>>0)&0xF);  na.y=float((word>>4)&0xF);
+    na.z=float((word>>8)&0xF);  na.w=float((word>>12)&0xF);
+    nb.x=float((word>>16)&0xF); nb.y=float((word>>20)&0xF);
+    nb.z=float((word>>24)&0xF); nb.w=float((word>>28)&0xF);
+    return s * (dot(na,xa)+dot(nb,xb)) + b * sx;
+}
+
+kernel void moe_gate_up_off(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  x       [[buffer(1)]],
+    device const uint*  sel     [[buffer(2)]],
+    device half*        acts    [[buffer(3)]],
+    constant OffMoe&    p       [[buffer(4)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint row  = gid.x;
+    const uint slot = gid.y;
+    if (row >= p.ffn_dim || slot >= p.n_active) return;
+
+    const uint expert = sel[slot];
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint words_per_row = p.d_model >> 3;
+    const uint quads = words_per_row >> 2;
+    const uint groups_per_row = p.d_model / p.group_size;
+    const uint words_per_group = p.group_size >> 3;
+
+    // Expert e starts at row e*e_rows within the stacked tensor.
+    const ulong wrow = (ulong)expert * p.e_rows + row;
+    device const uint4* wg = (device const uint4*)(weights + p.gw) + wrow*quads;
+    device const uint4* wu = (device const uint4*)(weights + p.uw) + wrow*quads;
+    device const half* sg = (device const half*)(weights + p.gs) + wrow*groups_per_row;
+    device const half* bg = (device const half*)(weights + p.gb) + wrow*groups_per_row;
+    device const half* su = (device const half*)(weights + p.us) + wrow*groups_per_row;
+    device const half* bu = (device const half*)(weights + p.ub) + wrow*groups_per_row;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (uint q = tid; q < quads; q += tcount) {
+        const uint4 pg = wg[q];
+        const uint4 pu = wu[q];
+        const uint vbase = q << 2;
+        for (uint j = 0; j < 4; ++j) {
+            const uint v = vbase + j;
+            const uint g = v / words_per_group;
+            device const half* xp = x + (v << 3);
+            const uint gw_ = (j==0)?pg.x:(j==1)?pg.y:(j==2)?pg.z:pg.w;
+            const uint uw_ = (j==0)?pu.x:(j==1)?pu.y:(j==2)?pu.z:pu.w;
+            acc_g += q4_dot8_off(gw_, xp, float(sg[g]), float(bg[g]));
+            acc_u += q4_dot8_off(uw_, xp, float(su[g]), float(bu[g]));
+        }
+    }
+
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);
+    threadgroup float gs_sh[32], us_sh[32];
+    if (lane == 0) { gs_sh[sgid] = acc_g; us_sh[sgid] = acc_u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const uint nsg = (tcount + 31) / 32;
+        float tg = 0.0f, tu = 0.0f;
+        for (uint i = 0; i < nsg; ++i) { tg += gs_sh[i]; tu += us_sh[i]; }
+        acts[slot * p.ffn_dim + row] = half((tg / (1.0f + exp(-tg))) * tu);
+    }
+}
+
+kernel void moe_down_off(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  acts    [[buffer(1)]],
+    device const uint*  sel     [[buffer(2)]],
+    device float*       parts   [[buffer(3)]],
+    constant OffMoe&    p       [[buffer(4)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint row0 = gid.x << 1;
+    const uint slot = gid.y;
+    if (row0 >= p.d_model || slot >= p.n_active) return;
+    const bool have1 = (row0 + 1) < p.d_model;
+
+    const uint expert = sel[slot];
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint words_per_row = p.ffn_dim >> 3;
+    const uint quads = words_per_row >> 2;
+    const uint groups_per_row = p.ffn_dim / p.group_size;
+    const uint words_per_group = p.group_size >> 3;
+
+    const ulong wrow = (ulong)expert * p.d_rows + row0;
+    device const uint4* wd = (device const uint4*)(weights + p.dw) + wrow*quads;
+    device const uint4* wd1 = wd + quads;
+    device const half* sd = (device const half*)(weights + p.ds) + wrow*groups_per_row;
+    device const half* bd = (device const half*)(weights + p.db) + wrow*groups_per_row;
+    device const half* sd1 = sd + groups_per_row;
+    device const half* bd1 = bd + groups_per_row;
+    device const half* a = acts + slot * p.ffn_dim;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint q = tid; q < quads; q += tcount) {
+        const uint4 k0 = wd[q];
+        const uint4 k1 = have1 ? wd1[q] : uint4(0);
+        const uint vbase = q << 2;
+        for (uint j = 0; j < 4; ++j) {
+            const uint v = vbase + j;
+            const uint g = v / words_per_group;
+            device const half* ap = a + (v << 3);
+            const uint w0 = (j==0)?k0.x:(j==1)?k0.y:(j==2)?k0.z:k0.w;
+            acc0 += q4_dot8_off(w0, ap, float(sd[g]), float(bd[g]));
+            if (have1) {
+                const uint w1 = (j==0)?k1.x:(j==1)?k1.y:(j==2)?k1.z:k1.w;
+                acc1 += q4_dot8_off(w1, ap, float(sd1[g]), float(bd1[g]));
+            }
+        }
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    threadgroup float s0[32], s1[32];
+    if (lane == 0) { s0[sgid] = acc0; s1[sgid] = acc1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const uint nsg = (tcount + 31) / 32;
+        float t0 = 0.0f, t1 = 0.0f;
+        for (uint i = 0; i < nsg; ++i) { t0 += s0[i]; t1 += s1[i]; }
+        parts[slot * p.d_model + row0] = t0;
+        if (have1) parts[slot * p.d_model + row0 + 1] = t1;
+    }
+}
+"#;

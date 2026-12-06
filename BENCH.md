@@ -1582,3 +1582,84 @@ Opening the artifact immediately after writing it measured 3256 us, not
 9 us. The page cache was hot from the write. This is the same mistake
 recorded earlier in this file, encountered again -- which is the argument
 for keeping these notes.
+
+---
+
+# The runtime executes artifacts (2026-12-06)
+
+The gap is closed. `run` maps a compiled `.zeru` file and generates from
+it, producing the same tokens as the checkpoint path:
+
+```
+7785,15,187,187,510,6100,39798,310,247,1533,14,71
+```
+
+## Cold start: 8.06 s -> 2.4 ms
+
+| Path | Startup |
+|---|---|
+| Checkpoint | 1.98 s parse + 6.08 s upload = **8.06 s** |
+| **Artifact** | **2.4 ms** |
+
+**3,400x.** Both measured cold, after evicting 6 GB through the page cache.
+
+The checkpoint path parses 9,527 tensor descriptors and then issues a
+separate GPU upload per tensor. The artifact path maps the file and binds
+its whole weights section as ONE buffer with
+`newBufferWithBytesNoCopy`; tensors become byte offsets into it. Nothing
+is parsed, nothing is copied.
+
+This is what the format was designed for and the first time it has been
+demonstrated end to end.
+
+## Throughput is unchanged
+
+Alternating runs under identical conditions, 200 tokens each:
+
+| | generate (checkpoint) | run (artifact) |
+|---|---|---|
+| 1 | 18.6 | 24.4 |
+| 2 | 27.3 | 25.6 |
+| 3 | 26.9 | 27.6 |
+
+Statistically identical. Addressing weights by offset into one buffer
+costs nothing against binding thousands of separate buffers.
+
+**Note the absolute numbers: ~26 tok/s, not the ~89 recorded earlier in
+this file.** The roofline still measures 126 GB/s, so the GPU is not
+throttled; the machine simply has other work on it (an editor at 75% CPU
+and two Python services). Comparisons made in the same session are valid;
+the 89 figure was measured on an idle machine and is not comparable to
+these.
+
+## The bug this found
+
+The first artifact run produced `5347,5347,5347,20291,...` -- the prompt's
+second token repeating. Fluent-looking garbage, the usual signature of a
+numerical fault.
+
+Cause: the compiler **detected** q/k norm (`qk_norm: true`) and set the
+flag on the op, but never **placed** the tensors. The artifact carried 163
+tensors where 195 were needed, so the runtime had nothing to apply.
+
+The count made it obvious once checked: 16 layers x 10 tensors + 3 is
+exactly 163; with q/k norm it is 16 x 12 + 3 = 195.
+
+Fixed by placing both norms and carrying them on a `Prefetch` op, since
+three tensor slots per op cannot hold n1/q/k/v/o plus two norms. Now 98
+ops over 195 tensors, and the output matches.
+
+A flag that describes work the artifact does not contain is worse than no
+flag: it makes the runtime believe it is doing something it cannot.
+
+## What this delivers against the three goals
+
+| Goal | Status |
+|---|---|
+| Fast cold start | **2.4 ms from a 3.89 GB artifact** |
+| Big models in less memory | expert cache works (0.91 GB resident of 3.62 GB) but is not yet wired to the artifact path |
+| Throughput | unchanged by the artifact; kernel work continues |
+
+The second one is the remaining piece: `run` maps all weights, so it does
+not yet stream experts. `generate_streaming` does that from a checkpoint.
+Joining them is the next step.

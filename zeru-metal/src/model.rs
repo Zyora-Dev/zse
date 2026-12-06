@@ -13,6 +13,11 @@ pub const MODEL_SRC: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
+struct OffQ4Embed {
+    ulong w, s, b;
+    uint rows, cols, group, _pad;
+};
+
 // Dequantise one row of an MLX-quantised embedding table into f16.
 // Used for the token embedding lookup, which is a gather, not a matmul.
 kernel void embed_lookup(device const uint* w      [[buffer(0)]],
@@ -110,6 +115,26 @@ kernel void argmax(device const float* logits [[buffer(0)]],
         }
         out[0] = bi;
     }
+}
+
+// Offset-addressed embedding: the table lives inside the weights buffer.
+kernel void embed_lookup_off(device const uchar* weights [[buffer(0)]],
+                             device half* out            [[buffer(1)]],
+                             constant OffQ4Embed& p      [[buffer(2)]],
+                             constant uint& token        [[buffer(3)]],
+                             uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x;
+    if (i >= p.cols) return;
+    const uint words_per_row = p.cols >> 3;
+    const uint groups_per_row = p.cols / p.group;
+    device const uint* w = (device const uint*)(weights + p.w);
+    device const half* sc = (device const half*)(weights + p.s);
+    device const half* bi = (device const half*)(weights + p.b);
+    const uint word = w[(ulong)token * words_per_row + (i >> 3)];
+    const uint nib = (word >> (4 * (i & 7))) & 0xF;
+    const ulong g = (ulong)token * groups_per_row + i / p.group;
+    out[i] = half(float(nib) * float(sc[g]) + float(bi[g]));
 }
 
 // Copy f32 -> f16 with optional slice offset on the source.

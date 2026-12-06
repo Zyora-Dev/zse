@@ -237,6 +237,19 @@ impl<'a> Compiler<'a> {
             let v = self.place_quant("v", &a.tensor("v", l, 0), TensorRole::QuantMatrix)?;
             let o = self.place_quant("o", &a.tensor("o", l, 0), TensorRole::QuantMatrix)?;
 
+            // q/k norm, when the family has it. An earlier version set
+            // the flag but never PLACED the tensors, so a runtime reading
+            // the artifact could not apply them -- the model still emitted
+            // tokens, just the wrong ones.
+            let (qn, kn) = if a.behaviour.qk_norm {
+                (
+                    self.place_norm(&a.tensor("q_norm", l, 0))?,
+                    self.place_norm(&a.tensor("k_norm", l, 0))?,
+                )
+            } else {
+                (INVALID_TENSOR, INVALID_TENSOR)
+            };
+
             ops.push(Op {
                 kind: OpKind::AttnQkv,
                 layer: l as u16,
@@ -245,6 +258,18 @@ impl<'a> Compiler<'a> {
                 outputs: [1, INVALID_BUFFER],
                 imm: a.behaviour.qk_norm as u32,
                 tensors: [n1, q, k],
+                grid: [0, 1, 1],
+            });
+            // Three tensor slots per op is not enough for n1/q/k/v/o plus
+            // two norms, so the q/k norms ride on a Prefetch op.
+            ops.push(Op {
+                kind: OpKind::Prefetch,
+                layer: l as u16,
+                kernel: 0,
+                inputs: [INVALID_BUFFER; 4],
+                outputs: [INVALID_BUFFER; 2],
+                imm: 0,
+                tensors: [qn, kn, INVALID_TENSOR],
                 grid: [0, 1, 1],
             });
             ops.push(Op {

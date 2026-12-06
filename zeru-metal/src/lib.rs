@@ -3,6 +3,7 @@
 //! Hand-written Objective-C bindings rather than the `metal` crate: the
 //! project owns its stack, and the needed surface is about twenty selectors.
 
+pub mod artifact;
 pub mod attention;
 pub mod decode;
 pub mod device;
@@ -25,6 +26,7 @@ pub use matmul::{
     Q4_MLX_MATMUL_SRC,
 };
 pub use matmul::{dequantize_q4, quantize_q4, Q4Params, Q4_MATMUL_SRC};
+pub use matmul::{MOE_OFFSET_SRC, Q4_OFFSET_SRC};
 pub use model::{ModelConfig, MODEL_SRC};
 
 #[cfg(test)]
