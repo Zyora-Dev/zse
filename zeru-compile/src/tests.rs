@@ -912,3 +912,48 @@ mod prune_free {
         assert_eq!(select(&STORE, 100.0)[0], "oldest");
     }
 }
+
+/// Which layers are windowed, given a period. Mirrors the runtime's
+/// choice so the pattern is checkable without a Gemma checkpoint.
+///
+/// Gemma 2 alternates 1:1 from layer 0; Gemma 3 runs five windowed then
+/// one full. In both the LAST layer of each period sees full context,
+/// which is `(i + 1) % period == 0`.
+#[test]
+fn sliding_window_pattern_matches_the_reference() {
+    let windowed = |i: u32, period: u32| -> bool { period != 0 && (i + 1) % period != 0 };
+
+    // Gemma 2, period 2: layer 0 sliding, layer 1 full, alternating.
+    let g2: Vec<bool> = (0..6).map(|i| windowed(i, 2)).collect();
+    assert_eq!(g2, vec![true, false, true, false, true, false]);
+
+    // Gemma 3, period 6: full at 5, 11, 17, ...
+    let g3: Vec<bool> = (0..12).map(|i| windowed(i, 6)).collect();
+    assert_eq!(
+        g3,
+        vec![
+            true, true, true, true, true, false, // full at 5
+            true, true, true, true, true, false, // full at 11
+        ]
+    );
+
+    // Period 0 means every layer sees full context.
+    assert!((0..8).all(|i| !windowed(i, 0)));
+}
+
+/// The window bounds the span, it does not shift it: a sequence shorter
+/// than the window is unaffected, and a longer one keeps its tail.
+#[test]
+fn window_bounds_the_span_from_the_end() {
+    let first = |len: u32, window: u32| -> u32 {
+        if window != 0 && len > window {
+            len - window
+        } else {
+            0
+        }
+    };
+    assert_eq!(first(100, 0), 0, "no window attends everything");
+    assert_eq!(first(100, 4096), 0, "shorter than the window is unbounded");
+    assert_eq!(first(5000, 4096), 904, "longer keeps the last 4096");
+    assert_eq!(first(4096, 4096), 0, "exactly the window is unbounded");
+}

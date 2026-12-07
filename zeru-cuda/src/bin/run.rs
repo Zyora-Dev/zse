@@ -95,6 +95,9 @@ struct LayerBind {
     router: OffQ4,
     moe: OffMoe,
     norm_topk: u32,
+    /// Gemma 2/3 only; 0 elsewhere.
+    pre_ffn: u64,
+    post_ffn: u64,
 }
 
 fn main() {
@@ -127,17 +130,12 @@ fn main() {
     // a true description and each backend states its own limits.
     let unsupported = |h: &zeru_format::header::Header| -> Option<String> {
         use zeru_format::header::flags as f;
-        if h.flags & f::SANDWICH_NORMS != 0 {
-            return Some("sandwich norms (Gemma 2/3)".into());
-        }
-        if h.shape.window != 0 {
-            return Some(format!(
-                "sliding-window attention ({} tokens, period {})",
-                h.shape.window, h.shape.sliding_period
-            ));
-        }
-        if h.shape.attn_softcap != 0.0 || h.shape.final_softcap != 0.0 {
-            return Some("logit softcapping (Gemma 2)".into());
+        let _ = f::SANDWICH_NORMS;
+        // Sliding window, attention softcapping and sandwich norms are
+        // implemented. The final-logit cap is not: it belongs after the
+        // lm_head, where the sampler reads logits directly.
+        if h.shape.final_softcap != 0.0 {
+            return Some("final-logit softcapping (Gemma 2)".into());
         }
         None
     };
@@ -193,6 +191,8 @@ fn main() {
     let mut pend_qk = (0u64, 0u64);
     // q/k/v bias offsets, when the model has them.
     let mut pend_bias: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
+    // Gemma 2/3's pre- and post-feedforward norms.
+    let mut pend_ffn_norms = (0u64, 0u64);
     let mut pend_per_head = false;
     // Set while binding the tape, so the decode loop never has to ask
     // what kind of model this is.
@@ -220,6 +220,13 @@ fn main() {
             // 1 = the dense FFN's `down`, 0 = the q/k norms after AttnQkv.
             // imm=2: Qwen2's q/k/v projection biases, which do not fit
             // in AttnQkv's three tensor slots.
+            // imm=3: Gemma 2/3's feedforward norms.
+            OpKind::Prefetch if op.imm == 3 => {
+                pend_ffn_norms = (
+                    t(0).map(|x| x.data_offset).unwrap_or(0),
+                    t(1).map(|x| x.data_offset).unwrap_or(0),
+                );
+            }
             OpKind::Prefetch if op.imm == 2 => {
                 pend_bias = (
                     t(0).map(|x| x.data_offset),
@@ -260,6 +267,8 @@ fn main() {
                     moe: OffMoe::default(),
                     // The flag the artifact carries, so the runtime need
                     // not know which model family this is.
+                    pre_ffn: pend_ffn_norms.0,
+                    post_ffn: pend_ffn_norms.1,
                     norm_topk: op.imm,
                 });
             }
@@ -294,6 +303,8 @@ fn main() {
                         e_rows: g.rows,
                         d_rows: 0,
                     },
+                    pre_ffn: pend_ffn_norms.0,
+                    post_ffn: pend_ffn_norms.1,
                     norm_topk: 0,
                 });
                 // GeLU vs SiLU, carried in the artifact.
@@ -388,6 +399,9 @@ fn main() {
     let f_embed = moff.function("embed_lookup_off").unwrap();
     let f_embed_f16 = moff.function("embed_lookup_f16").unwrap();
     let f_map = moff.function("map_experts_to_slots").unwrap();
+    let f_norm_accum = moff.function("norm_then_accum").unwrap();
+    // Gemma's RMSNorm multiplies by (1 + w); every other family by w.
+    let f_norm1 = moff.function("rmsnorm_off1").unwrap();
     let f_bases = moff.function("resolve_expert_bases").unwrap();
     let f_gu_zc = moff.function("moe_gate_up_zc").unwrap();
     let f_dn_zc = moff.function("moe_down_zc").unwrap();
@@ -468,10 +482,15 @@ fn main() {
     struct AttnFastParams {
         n_heads: u32, n_kv_heads: u32, head_dim: u32,
         page_size: u32, max_pages: u32, scale: f32,
+        /// Attend only the last `window` tokens. 0 = full attention.
+        window: u32,
+        /// tanh cap on attention logits, 0 = none.
+        softcap: f32,
     }
     let mut ap = AttnFastParams {
         n_heads: shape.n_heads, n_kv_heads: shape.n_kv_heads,
         head_dim: hd as u32, page_size: page, max_pages: pages,
+        window: 0, softcap: h.shape.attn_softcap,
         // From the artifact, not head_dim: gemma-2-27b scales by 144
         // and gemma-3-27b by 168.
         scale: 1.0 / h.shape.attn_scalar.max(1.0).sqrt(),
@@ -491,6 +510,9 @@ fn main() {
     }
 
     // Reused per layer so the fetch path allocates nothing.
+    let sandwich = h.flags & zeru_format::header::flags::SANDWICH_NORMS != 0;
+    let norm_offset_one =
+        h.flags & zeru_format::header::flags::NORM_OFFSET_ONE != 0;
     let mut slotbuf: Vec<u16> = Vec::with_capacity(na);
     let mut patch: Vec<(u32, u32)> = Vec::with_capacity(na);
     let verify_table = std::env::var("ZERU_VERIFY_TABLE").is_ok();
@@ -564,6 +586,17 @@ fn main() {
             }
 
             for (li, l) in layers.iter().enumerate() {
+                // Gemma 2 alternates windowed and full 1:1; Gemma 3 runs
+                // five windowed then one full. The last layer of each
+                // period is the full one, so a layer is windowed unless
+                // (li + 1) is a multiple of the period.
+                ap.window = if shape.sliding_period == 0 {
+                    0
+                } else if (li as u32 + 1) % shape.sliding_period == 0 {
+                    0
+                } else {
+                    shape.window
+                };
                 let mut n1 = l.norm1;
                 f_norm.launch((1,1,1),(256,1,1),0, &mut [
                     x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
@@ -637,10 +670,26 @@ fn main() {
                 // norm the result in one pass. The updated residual is
                 // still written out, because later layers read it.
                 let mut n2 = l.norm2;
+                if sandwich {
+                    // Gemma 2/3: norm2 normalises the attention OUTPUT,
+                    // which is then added to the residual. The MLP input
+                    // comes from a separate pre-feedforward norm, so the
+                    // two steps cannot be fused the way they are below.
+                    let mut off1 = norm_offset_one as i32;
+                    f_norm_accum.launch((1,1,1),(256,1,1),0, &mut [
+                        x.as_arg(), proj.as_arg(), art.weights().ptr_arg(),
+                        arg(&mut n2), arg(&mut dmu), arg(&mut eps),
+                        arg(&mut off1)]).unwrap();
+                    let mut pre = l.pre_ffn;
+                    f_norm1.launch((1,1,1),(256,1,1),0, &mut [
+                        x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
+                        arg(&mut pre), arg(&mut dmu), arg(&mut eps)]).unwrap();
+                } else {
                 f_accum_norm.launch((1,1,1),(256,1,1),0, &mut [
                     x.as_arg(), proj.as_arg(), art.weights().ptr_arg(),
                     xn.as_arg(), arg(&mut n2), arg(&mut one),
                     arg(&mut dmu), arg(&mut eps)]).unwrap();
+                }
 
                 // Dense has no router: every token uses the one FFN.
                 // `sel` and `selw` were filled once before the loop with

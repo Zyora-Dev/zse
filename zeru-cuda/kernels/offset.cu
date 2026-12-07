@@ -17,6 +17,13 @@ struct AttnFastParams {
     unsigned int page_size;
     unsigned int max_pages;
     float scale;
+    /// Attend only the last `window` tokens. 0 means full attention,
+    /// which is every layer of every model but Gemma 2 and 3.
+    unsigned int window;
+    /// tanh cap on the attention logits: x/c -> tanh -> x*c, applied
+    /// after the scale and before the softmax. 0 means no cap. Gemma 2
+    /// uses 50.0; it is why HF disables SDPA for that family.
+    float softcap;
 };
 
 struct OffQ4 {
@@ -609,8 +616,11 @@ extern "C" __global__ void paged_attention_fast(
     if (d >= hd) return;
 
     const unsigned int len = seq_len_ptr[0];
-    const unsigned int per_chunk = (len + n_chunks - 1) / n_chunks;
-    const unsigned int start = chunk * per_chunk;
+    const unsigned int first =
+        (p.window != 0 && len > p.window) ? (len - p.window) : 0u;
+    const unsigned int span = len - first;
+    const unsigned int per_chunk = (span + n_chunks - 1) / n_chunks;
+    const unsigned int start = first + chunk * per_chunk;
     const unsigned int end = min(start + per_chunk, len);
     const size_t out_base = ((size_t)head * n_chunks + chunk) * hd;
 
@@ -652,7 +662,11 @@ extern "C" __global__ void paged_attention_fast(
         if (d == 0) {
             float t = 0.0f;
             for (unsigned int i = 0; i < nwarps; ++i) t += warp_dot[i];
-            sh_dot = t * p.scale;
+            float sc = t * p.scale;
+            // Gemma 2's tanh cap, after the scale and before the
+            // softmax. Absent elsewhere, so a zero cap skips it.
+            if (p.softcap != 0.0f) sc = p.softcap * tanhf(sc / p.softcap);
+            sh_dot = sc;
         }
         __syncthreads();
 
@@ -971,8 +985,15 @@ extern "C" __global__ void paged_attention_warp(
     const unsigned int dpt = hd >> 5;           // dims per thread
 
     const unsigned int len = seq_len_ptr[0];
-    const unsigned int per_chunk = (len + n_chunks - 1) / n_chunks;
-    const unsigned int start = chunk * per_chunk;
+    // A windowed layer attends only the last `window` tokens. Gemma 2
+    // alternates windowed and full layers 1:1; Gemma 3 runs five
+    // windowed then one full. `window == 0` means full attention, which
+    // is every layer of every other model.
+    const unsigned int first =
+        (p.window != 0 && len > p.window) ? (len - p.window) : 0u;
+    const unsigned int span = len - first;
+    const unsigned int per_chunk = (span + n_chunks - 1) / n_chunks;
+    const unsigned int start = first + chunk * per_chunk;
     const unsigned int end = min(start + per_chunk, len);
     const size_t out_base = ((size_t)head * n_chunks + chunk) * hd;
 
@@ -1017,7 +1038,8 @@ extern "C" __global__ void paged_attention_warp(
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
             prod += __shfl_xor_sync(0xffffffff, prod, off);
-        const float dot = prod * p.scale;
+        float dot = prod * p.scale;
+        if (p.softcap != 0.0f) dot = p.softcap * tanhf(dot / p.softcap);
 
         const float m_new = fmaxf(m_i, dot);
         const float corr = __expf(m_i - m_new);
@@ -1128,6 +1150,59 @@ extern "C" __global__ void accum_rmsnorm(
 }
 
 // Same, for the MoE reduce whose per-slot weights come from the router.
+// Gemma 2/3 sandwich norms: normalise a sublayer's OUTPUT, then add it
+// to the residual -- the reverse of everywhere else.
+//
+// Llama and Gemma 1 do `residual += out; next = norm(residual)`, which
+// `accum_rmsnorm` fuses. Gemma 2/3 do `residual += norm(out)`, so the
+// norm runs over the sublayer output rather than the sum, and the
+// residual is left unnormalised for the next sublayer to read.
+//
+// The same `post_attention_layernorm` tensor drives both, which is why
+// the artifact carries a flag: the names cannot tell them apart, and
+// reading one as the other produces fluent nonsense.
+extern "C" __global__ void norm_then_accum(
+    __half* __restrict__ residual,
+    const float* __restrict__ src,
+    const unsigned char* __restrict__ weights,
+    unsigned long long w_off,
+    unsigned int d,
+    float eps,
+    int offset_one)
+{
+    const __half* weight = reinterpret_cast<const __half*>(weights + w_off);
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = src[i];
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, off);
+    __shared__ float partial[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    __shared__ float scale_sh;
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+    const float sc = scale_sh;
+
+    for (unsigned int i = tid; i < d; i += n) {
+        const float w = offset_one ? (1.0f + __half2float(weight[i]))
+                                   : __half2float(weight[i]);
+        residual[i] = __float2half(
+            __half2float(residual[i]) + src[i] * sc * w);
+    }
+}
+
 extern "C" __global__ void moe_reduce_rmsnorm(
     __half* __restrict__ residual,
     const float* __restrict__ partials,

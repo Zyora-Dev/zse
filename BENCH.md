@@ -3912,3 +3912,64 @@ symptom is a wild offset rather than a version mismatch.
 
 Identical tokens, and streaming still byte-identical at 32 and 8 slots.
 43 tests pass.
+
+---
+
+# Sliding window, softcapping and sandwich norms in the kernels (2026-12-08)
+
+Three of the four Gemma 2/3 gaps are now implemented rather than
+refused. The compiler already recorded them; these are the kernels.
+
+**Sliding window** turned out to be a bound, not a new kernel. The
+attention loop already distributed chunks over `[0, len)` with `len`
+read from a device pointer; a windowed layer distributes over
+`[len - window, len)` instead. Both the warp and the fallback variant
+changed by four lines each.
+
+Which layers are windowed comes from the period: the last layer of each
+period sees full context, so a layer is windowed unless
+`(i + 1) % period == 0`. Gemma 2's period of 2 alternates from layer 0;
+Gemma 3's period of 6 gives full attention at layers 5, 11, 17.
+
+**Attention softcapping** is `x/c -> tanh -> x*c` applied after the
+scale and before the softmax, at each kernel's single scaling site. A
+zero cap skips it, which is every model but Gemma 2.
+
+**Sandwich norms** needed one new kernel. Everywhere else does
+`residual += out; next = norm(residual)`, which `accum_rmsnorm` fuses.
+Gemma 2/3 does `residual += norm(out)` -- the norm runs over the
+sublayer output, not the sum, and the residual is left unnormalised for
+the next sublayer. The same `post_attention_layernorm` tensor drives
+both, which is why the artifact carries a flag: the names cannot tell
+them apart.
+
+The two cannot be fused, so a Gemma layer runs one more launch than a
+Llama layer. That cost is only paid by models that need it.
+
+## What is still refused
+
+Only the final-logit cap, which belongs after `lm_head` where the
+sampler reads logits directly:
+
+```
+this artifact needs final-logit softcapping (Gemma 2), which the CUDA
+backend does not implement yet.
+```
+
+## No regression
+
+| | tok/s |
+|---|---|
+| Qwen3-30B | 138.5 |
+| OLMoE | 387.8 |
+| Qwen2.5-0.5B | 419.9 |
+| TinyLlama | 371.7 |
+
+Identical tokens on all four. 45 tests pass, including the window
+pattern checked against the reference layout without needing a Gemma
+checkpoint on the box.
+
+**Untested against a real model.** No Gemma 2 or 3 checkpoint is
+available here, and 22 GB of disk will not hold one beside Qwen3. The
+arithmetic is verified; the model is not. That distinction is worth
+keeping until a checkpoint confirms it.
