@@ -533,6 +533,30 @@ impl DeviceBuffer {
     /// a shared borrow is sound. This exists because the artifact's weights
     /// buffer is bound by nearly every launch and taking it mutably each
     /// time would conflict with reading the tensor table alongside it.
+    /// A kernel argument pointing `offset` bytes into this buffer.
+    ///
+    /// The returned pointer borrows a slot inside the buffer's own
+    /// cell, so the value stays alive for the launch. Used where a
+    /// kernel takes one sequence's slice of a batched allocation.
+    pub fn sub_arg(&self, offset: usize) -> *mut c_void {
+        // A thread-local scratch cell: cuLaunchKernel copies the value
+        // during the call, so one slot per argument position is enough
+        // as long as the launch happens before the next sub_arg call
+        // for the same position. Callers pass at most a few per launch.
+        thread_local! {
+            static SLOTS: core::cell::RefCell<Vec<CUdeviceptr>> =
+                const { core::cell::RefCell::new(Vec::new()) };
+        }
+        SLOTS.with(|s| {
+            let mut v = s.borrow_mut();
+            v.push(self.ptr + offset as u64);
+            if v.len() > 64 {
+                v.drain(..32);
+            }
+            v.last().unwrap() as *const CUdeviceptr as *mut c_void
+        })
+    }
+
     pub fn ptr_arg(&self) -> *mut c_void {
         &self.ptr as *const CUdeviceptr as *mut c_void
     }

@@ -4155,3 +4155,64 @@ free count moved for two reasons at once. The code was right and the
 test's arithmetic was not; it now asserts the property.
 
 The kernels still take one sequence. That is part two.
+
+## Part two: measuring the premise first, and finding it wrong
+
+Before writing nine more batched kernels, one measurement: does batching
+the matvec amortise anything? Qwen3's shape, 4096 rows x 2048 columns,
+B separate launches against one batched launch.
+
+| batch | B x single | batched | speedup | us/seq |
+|---|---|---|---|---|
+| 1 | 11.86 us | 12.26 us | 0.97x | 12.26 |
+| 2 | 23.73 | 21.02 | 1.13x | 10.51 |
+| 4 | 47.42 | 38.51 | 1.23x | 9.63 |
+| 8 | 94.83 | 73.43 | 1.29x | 9.18 |
+| 16 | 190.48 | 143.31 | 1.33x | 8.96 |
+| 32 | 381.01 | 282.77 | **1.35x** | 8.84 |
+
+**1.35x at batch 32, not the 3-5x projected.** Per-sequence cost falls
+from 12.26 us to 8.84 and then flattens.
+
+## Why the projection was wrong
+
+It assumed 812 launches x ~2.5 us of overhead serialised with the work.
+They do not: the GPU overlaps launch with execution, so the launch count
+costs far less than the arithmetic suggested.
+
+Checking each hot kernel against the 1607 GB/s roofline:
+
+| kernel | us/call | MB/call | GB/s | % roofline |
+|---|---|---|---|---|
+| `q4_matvec_off` | 13.84 | 4.72 | 341 | 21% |
+| `q4_matvec_off_h` | 8.91 | 4.72 | 530 | 33% |
+| `moe_gate_up_off` | 23.94 | 14.15 | 591 | 37% |
+| `moe_down_off` | 20.42 | 7.08 | 347 | 22% |
+
+These are bandwidth numbers, not launch-overhead numbers. **Decode is
+bandwidth-bound.** The 14%-of-roofline figure for the whole token was
+measuring the token's *weight footprint* against wall time, which mixes
+the serial dependency chain into a bandwidth ratio and overstates the
+headroom.
+
+The 1.35x that is available comes from better occupancy -- one launch
+filling the SMs that B small launches leave partly idle -- not from
+amortising launches.
+
+## What this changes
+
+Continuous batching is still worth building for a server: it is how one
+GPU serves many users at bounded latency, and 1.35x of aggregate
+throughput on top of that is real. But it is **not** the 3-5x lever
+that would have justified rewriting ten kernels first, and it is **not**
+the answer to the PCIe streaming limit either -- a streamed miss is
+bandwidth, and batching does not create bandwidth.
+
+The scheduler from part one stands: it is correct, tested, and what a
+server needs regardless. `q4_matvec_batch_h` stands as the one batched
+kernel, with the benchmark that justifies or refutes the rest.
+
+Stopping here is the honest call. Writing nine more kernels for a
+measured 1.35x, before anyone has asked this engine to serve concurrent
+traffic, would be building on a projection that the first measurement
+contradicted.

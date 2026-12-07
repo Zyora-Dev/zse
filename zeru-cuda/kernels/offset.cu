@@ -727,6 +727,70 @@ extern "C" __global__ void attention_merge_fast(
 // launches per Qwen3 token at ~8 us each, 1.18 ms, to move 4 KB. The cast
 // is a single instruction at the end of a reduction that has already
 // happened, so it belongs inside the kernel.
+// Batched matvec: one weight row read, B activation vectors dotted
+// against it.
+//
+// This is where batching pays. Decode at B=1 runs at 14% of the A100's
+// roofline because 812 launches per token at 4-24 us each dominate the
+// 1.65 GB a token actually reads. The same launch now serves B
+// sequences, and the weight row -- the expensive operand -- is read
+// once for all of them.
+//
+// `blockIdx.y` is the sequence. Activations and outputs are strided by
+// `p.batch_stride` elements, so a caller with one sequence passes
+// batch=1 and gets the original kernel's behaviour.
+extern "C" __global__ void q4_matvec_batch_h(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    OffQ4 p,
+    unsigned int batch,
+    unsigned int x_stride,
+    unsigned int out_stride)
+{
+    const unsigned int row = blockIdx.x;
+    const unsigned int seq = blockIdx.y;
+    if (row >= p.rows || seq >= batch) return;
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+
+    const unsigned int* wr =
+        reinterpret_cast<const unsigned int*>(weights + p.w)
+        + (size_t)row * words_per_row;
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s)
+        + (size_t)row * groups_per_row;
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b)
+        + (size_t)row * groups_per_row;
+    const __half* xs = x + (size_t)seq * x_stride;
+
+    float acc = 0.0f;
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        acc += q4_dot8_off(wr[v], xs + (v << 3),
+                           __half2float(sc[g]), __half2float(bi[g]));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+    __shared__ float ws[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) ws[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int nw = (tcount + 31) >> 5;
+        float t = 0.0f;
+        for (unsigned int i = 0; i < nw; ++i) t += ws[i];
+        if (p.has_bias) {
+            t += __half2float(
+                reinterpret_cast<const __half*>(weights + p.bias)[row]);
+        }
+        out[(size_t)seq * out_stride + row] = __float2half(t);
+    }
+}
+
 extern "C" __global__ void q4_matvec_off_h(
     const unsigned char* __restrict__ weights,
     const __half* __restrict__ x,
