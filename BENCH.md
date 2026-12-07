@@ -2976,3 +2976,70 @@ tok/s, but that was the older hand-written generator, not the
 artifact-driven path. So dynamic prefetch has no graph capture to work
 around -- and the per-launch overhead graphs would remove is still being
 paid.
+
+---
+
+# Real routing from Qwen3, and LFU beats LRU by a lot (2026-12-07)
+
+The cache simulator had only ever run on a *modelled* routing
+distribution. Its own header says to treat every number it produces as a
+prediction to be checked. This is that check: 505 tokens of real routing
+captured from Qwen3-30B-A3B on the A100, in the `ZTRC` format the
+simulator already read.
+
+## The model was wrong about skew, and it mattered
+
+| | synthetic assumption | **measured** |
+|---|---|---|
+| top-25% of experts take | 60% | **93.2% / 86.4%** |
+| activations reusing the previous token's expert | 30% | **36.9% / 47.4%** |
+
+Two different prompts. Routing is **far more skewed** than assumed --
+a quarter of the experts take nearly all the traffic.
+
+## Which changes the policy answer
+
+At 32 slots of 128 (3.62 GB resident, **21% of the model**):
+
+| policy | prompt A | prompt B |
+|---|---|---|
+| LRU | 88.6% | 82.6% |
+| **LFU** | **93.9%** | **87.6%** |
+| pinned(16)+LRU | 80.1% | 78.6% |
+| Belady (bound) | 95.5% | 91.8% |
+
+**LFU beats LRU by 5.3 and 5.0 points, and lands within 1.6 of optimal.**
+That is the direct consequence of the skew being real: when a quarter of
+the experts take 93% of activations, frequency predicts the future better
+than recency does. Pinning the top-N is *worse* than plain LRU at this
+size -- it spends slots on a static guess that LFU discovers dynamically.
+
+The gap is widest where it matters most. At 8 slots LFU scores 46.4%
+against LRU's 25.5% -- **1.8x** -- and at 16 slots 71.6% against 53.1%.
+Small budgets are exactly the case the streaming path exists for.
+
+## What it predicts for throughput
+
+Using the measured 26.70 GB/s and 1.02 GB of experts per token:
+
+```
+token ms = 7.1 + (1 - H) * 38
+```
+
+| | hit rate | predicted |
+|---|---|---|
+| 32 slots, LRU | 88.6% | 87.5 tok/s |
+| **32 slots, LFU** | **93.9%** | **106.2 tok/s** |
+| 32 slots, LFU (prompt B) | 87.6% | 84.7 tok/s |
+
+So roughly **85-106 tok/s while holding 21% of the model**, against
+140.6 fully resident. A prediction, not a measurement: it assumes every
+miss costs a full transfer with no overlap credit, which the prefetch
+window should improve, and it ignores per-transfer latency, which will
+hurt. Both effects are real and they push in opposite directions.
+
+## Capture is opt-in
+
+`ZERU_TRACE_ROUTING=<path>` records the routing decisions. The download
+forces a sync, so it costs throughput (119 tok/s while tracing against
+140.6 without) and is off by default.

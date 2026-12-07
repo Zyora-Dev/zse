@@ -344,6 +344,12 @@ fn main() {
     }
 
     let trace_layers = std::env::var("ZERU_TRACE_LAYERS").is_ok();
+    // ZERU_TRACE_ROUTING=<path> records the routing decisions in the
+    // `ZTRC` format zeru-cachesim reads, so the hit-rate curve is
+    // measured on this model rather than on a synthetic distribution.
+    let trace_path = std::env::var("ZERU_TRACE_ROUTING").ok();
+    let mut trace: Option<Vec<u8>> = trace_path.as_ref().map(|_| Vec::new());
+    let mut trace_tokens: u32 = 0;
     // Swept on Qwen3-30B: 128 threads for the matvec and 64 for the MoE
     // kernels gave 112.5 tok/s against 98.9 at the previous 32/32, with
     // the surface flat within ~1% from 128 to 256 on the matvec. The
@@ -497,6 +503,22 @@ fn main() {
                 f_router.launch((1,1,1),(rt,1,1),0, &mut [
                     rlog.as_arg(), sel.as_arg(), selw.as_arg(),
                     arg(&mut nex), arg(&mut ktop), arg(&mut ntk)]).unwrap();
+
+                // Capture which experts this token actually chose.
+                //
+                // The cache simulator has only ever run on a MODELLED
+                // routing distribution, and its own header says to treat
+                // every number from it as a prediction to be checked.
+                // This is the check: real routing from a real model.
+                //
+                // Opt-in, because the download forces a sync and would
+                // otherwise cost throughput on every run.
+                if let Some(t) = trace.as_mut() {
+                    let ids: Vec<u32> = sel.download(na).unwrap();
+                    for e in ids {
+                        t.extend_from_slice(&(e as u16).to_le_bytes());
+                    }
+                }
                 }
 
                 // Slots to run: k for MoE, exactly 1 for dense.
@@ -585,6 +607,9 @@ fn main() {
             eprintln!("logits[0..2000]: min {mn:.3} max {mx:.3} non-finite {nanl}");
         }
 
+        if trace.is_some() {
+            trace_tokens += 1;
+        }
         let nt: Vec<u32> = ntok.download(1).unwrap();
         // The download above synchronizes, so the step is complete here.
         let el = t_step.elapsed().as_secs_f64();
@@ -594,6 +619,25 @@ fn main() {
             step_us.push(el * 1e6);
         } else {
             prefill_s += el;
+        }
+    }
+
+    // Write the routing trace in the `ZTRC` format zeru-cachesim reads:
+    // magic, then n_layers / n_experts / n_active / n_tokens as u32, then
+    // one u16 expert id per (token, layer, slot).
+    if let (Some(body), Some(path)) = (trace.as_ref(), trace_path.as_ref()) {
+        let mut out = Vec::with_capacity(20 + body.len());
+        out.extend_from_slice(b"ZTRC");
+        for v in [n_layers as u32, shape.n_experts, na as u32, trace_tokens] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(body);
+        match std::fs::write(path, &out) {
+            Ok(()) => eprintln!(
+                "routing trace: {} tokens x {} layers x {} experts -> {path}",
+                trace_tokens, n_layers, na
+            ),
+            Err(e) => eprintln!("routing trace: {path}: {e}"),
         }
     }
 
