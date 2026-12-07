@@ -1836,3 +1836,49 @@ BF16 against OLMoE's F16.
 This is the same method that found the router bug on Metal: **compare
 intermediate state, not final output.** Three times now it has gone
 straight to the layer rather than circling.
+
+## Qwen3-30B-A3B runs
+
+```
+prompt: "The capital of France is"
+output: " Paris. Which of the following is a correct statement about
+          the capital of France?"
+
+prompt: "What is 2 + 2?"
+output: " Also, can you explain how to add numbers step by step?"
+```
+
+Correct fact, coherent grammar, deterministic across runs. OLMoE
+unaffected.
+
+| | OLMoE | Qwen3-30B |
+|---|---|---|
+| Artifact | 3.89 GB | **17.17 GB** |
+| Load and upload | 254 ms | **875 ms** |
+| Tape | 98 ops, 195 tensors | **290 ops, 579 tensors** |
+| Throughput | 155 tok/s | **52 tok/s** |
+
+52 tok/s for a 30B model is consistent with the weight volume: Qwen3
+reads 1019 MB of expert weights per token against OLMoE's 479, and has
+three times the layers.
+
+## What the compiler had to absorb
+
+Six differences between the two models, every one read from the
+checkpoint rather than assumed:
+
+| | OLMoE | Qwen3-30B |
+|---|---|---|
+| Layers | 16 | 48 |
+| Attention | MHA 16/16 | GQA 32/4 |
+| Experts | 64 | 128 |
+| `norm_topk_prob` | false | true |
+| Expert storage | one tensor per expert | pre-stacked `switch_mlp`, 3D |
+| q/k norm | `[2048]`, whole projection | `[128]`, per head |
+| Scale dtype | F16 | **BF16** |
+| Checkpoint | one file | four shards + index |
+
+The runtime is unchanged between them. It reads a tape, binds tensors by
+offset, and applies flags the artifact carries. That is the division of
+labour the format exists for, and this is the first evidence it holds for
+a model it was not designed around.
