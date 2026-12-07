@@ -2588,3 +2588,73 @@ shared-memory staging (126.5 -> 110.4), and this.
 spent. The remaining idea from the ablation -- two rows per block to
 reuse the activation reads -- is untested, but the shared-memory result
 suggests the activations are already cheap from L2.
+
+---
+
+# Residual-norm fusion, and the timing mismatch resolved (2026-12-07)
+
+**Qwen3-30B: 128.5 -> 131.4 tok/s.**
+
+## The two numbers could not both be right
+
+2.831 ms of matvec at 29.6% of elapsed implies 9.564 ms/token, i.e.
+104.6 tok/s -- but the measured rate was 129.5. Measuring both directly:
+
+| | ms/token | tok/s |
+|---|---|---|
+| unprofiled, 50 tokens | 7.78 | 128.5 |
+| **profiled, same window** | **9.53** | **104.9** |
+| kernel-active, traced | 8.343 | — |
+
+nsys costs **1.75 ms/token**, and 9.564 was the profiled figure.
+
+Worse, **kernel-active (8.343 ms) exceeds unprofiled elapsed (7.78 ms)**,
+which is impossible: tracing inflates the kernel durations themselves by
+at least 7%, not just the gaps between them. Two traces at different
+times agree at 8.343 ms precisely because both are traced.
+
+So the honest statement is: matvec is 33.9% of kernel-active time, which
+is **about 2.64 ms of real time**, and 140 tok/s needs a **1.32x** matvec
+speedup. Shares from a trace are usable; absolute milliseconds from one
+are not.
+
+## 95 fusable pairs
+
+A residual add immediately followed by the RMSNorm of its result:
+
+| pair | count/token |
+|---|---|
+| accum_scaled -> rmsnorm(norm2) | 48 |
+| moe_reduce -> rmsnorm(norm1) of the next layer | 47 |
+
+The 145 serially dependent norms cannot be BATCHED for exactly the reason
+they can be FUSED: each needs what its predecessor produced.
+
+## One fused, one not
+
+| | separate | fused | |
+|---|---|---|---|
+| accum + norm | 3.23 + 8.45 = 11.68 us | **9.17 us** | **1.27x** |
+| reduce + norm | 3.90 + 8.45 = 12.35 us | **13.94 us** | **0.89x** |
+
+Fusing both gave 128.5 -> 129.0 tok/s, which is nothing: the first saved
+2.51 us x 48 and the second lost 1.59 us x 47.
+
+The reason is in the launch geometry. `moe_reduce` runs on **8 blocks** of
+independent work; the norm must be **1 block** because it reduces across
+all of d_model. Fusing forced the reduce down to one block and it lost
+more than the launch saved.
+
+Keeping only the attention-residual fusion: **131.4 tok/s**.
+
+Fusion is not free when the producer is wider than the consumer.
+
+## Standing
+
+| | start of today | now |
+|---|---|---|
+| Qwen3-30B | 52 | **131.4** |
+| OLMoE | 155 | **357** |
+
+2.5x on Qwen3. The 140 target needs 0.58 ms more against a matvec that
+has now resisted three separate attempts.

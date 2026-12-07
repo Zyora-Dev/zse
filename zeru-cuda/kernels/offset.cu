@@ -841,3 +841,109 @@ extern "C" __global__ void paged_attention_warp(
 // inner-loop FADDs run in parallel across 128 threads; the per-group
 // epilogue does not. Instruction count is not cost when the instructions
 // removed were parallel and the ones added are serial.
+
+
+// Residual add fused with the RMSNorm that consumes it.
+//
+// A Qwen3 token runs 95 of these pairs: 48 where the attention output is
+// added to the residual and then normed for the router, and 47 where the
+// MoE output is added and normed for the next layer's projections. Each
+// pair is two launches over the same 4 KB vector, and the second has to
+// re-read what the first just wrote.
+//
+// The 145 serially dependent norms cannot be BATCHED for exactly the
+// reason they can be FUSED: each depends on the value its predecessor
+// produced, so producer and consumer belong in one kernel.
+//
+// The updated residual is written out as well as normed, because later
+// layers read it. Dropping that would be a correctness bug, not an
+// optimisation.
+extern "C" __global__ void accum_rmsnorm(
+    __half* __restrict__ residual,          // in: x, out: x + w*src
+    const float* __restrict__ src,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,               // normed result
+    unsigned long long norm_w_off,
+    float w,
+    unsigned int d,
+    float eps)
+{
+    const __half* nw = reinterpret_cast<const __half*>(weights + norm_w_off);
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+
+    // Add and accumulate the sum of squares in one pass, keeping the
+    // updated value in a register so the norm does not re-read it.
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = fmaf(w, src[i], __half2float(residual[i]));
+        residual[i] = __float2half(v);
+        sum = fmaf(v, v, sum);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+    __shared__ float partial[32];
+    __shared__ float scale_sh;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw_ = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw_; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+
+    const float sc = scale_sh;
+    for (unsigned int i = tid; i < d; i += n) {
+        out[i] = __float2half(__half2float(residual[i]) * sc * __half2float(nw[i]));
+    }
+}
+
+// Same, for the MoE reduce whose per-slot weights come from the router.
+extern "C" __global__ void moe_reduce_rmsnorm(
+    __half* __restrict__ residual,
+    const float* __restrict__ partials,
+    const float* __restrict__ wts,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    unsigned long long norm_w_off,
+    unsigned int d,
+    unsigned int n_active,
+    float eps)
+{
+    const __half* nw = reinterpret_cast<const __half*>(weights + norm_w_off);
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        float total = 0.0f;
+        for (unsigned int s = 0; s < n_active; ++s) {
+            total = fmaf(wts[s], partials[(size_t)s * d + i], total);
+        }
+        const float v = __half2float(residual[i]) + total;
+        residual[i] = __float2half(v);
+        sum = fmaf(v, v, sum);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+    __shared__ float partial[32];
+    __shared__ float scale_sh;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw_ = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw_; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+
+    const float sc = scale_sh;
+    for (unsigned int i = tid; i < d; i += n) {
+        out[i] = __float2half(__half2float(residual[i]) * sc * __half2float(nw[i]));
+    }
+}

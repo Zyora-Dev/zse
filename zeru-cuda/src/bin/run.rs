@@ -185,6 +185,13 @@ fn main() {
     // same norm1(x) and neither feeds the other. norm1 and norm2 sit on
     // opposite sides of the attention block and its residual add.
     let f_norm_qk = moff.function("rmsnorm_qk_off").unwrap();
+    // Residual add fused with the norm that consumes it: 95 such pairs per
+    // Qwen3 token, each otherwise two launches over the same 4 KB with the
+    // second re-reading what the first wrote.
+    let f_accum_norm = moff.function("accum_rmsnorm").unwrap();
+    // moe_reduce_rmsnorm exists but is not used: see the note at its
+    // call site. Kept so the measurement is reproducible.
+    let _f_reduce_norm = moff.function("moe_reduce_rmsnorm").unwrap();
     let f_norm_qk_whole = moff.function("rmsnorm_qk_whole_off").unwrap();
     let f_gu = moff.function("moe_gate_up_off").unwrap();
     let f_dn = moff.function("moe_down_off").unwrap();
@@ -367,13 +374,14 @@ fn main() {
                 f_q4.launch((l.o.rows,1,1),(q4t,1,1),0, &mut [
                     art.weights().ptr_arg(), ao.as_arg(), proj.as_arg(),
                     arg(&mut po)]).unwrap();
-                f_accum.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
-                    x.as_arg(), proj.as_arg(), arg(&mut one), arg(&mut dmu)]).unwrap();
-
+                // Fused: add the attention output into the residual and
+                // norm the result in one pass. The updated residual is
+                // still written out, because later layers read it.
                 let mut n2 = l.norm2;
-                f_norm.launch((1,1,1),(256,1,1),0, &mut [
-                    x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
-                    arg(&mut n2), arg(&mut dmu), arg(&mut eps)]).unwrap();
+                f_accum_norm.launch((1,1,1),(256,1,1),0, &mut [
+                    x.as_arg(), proj.as_arg(), art.weights().ptr_arg(),
+                    xn.as_arg(), arg(&mut n2), arg(&mut one),
+                    arg(&mut dmu), arg(&mut eps)]).unwrap();
 
                 let mut pr = l.router;
                 f_q4.launch((l.router.rows,1,1),(q4t,1,1),0, &mut [
@@ -395,8 +403,15 @@ fn main() {
                 f_dn.launch(((dm as u32).div_ceil(2), na as u32, 1),(moet,1,1),0, &mut [
                     art.weights().ptr_arg(), acts.as_arg(), sel.as_arg(),
                     parts.as_arg(), arg(&mut om)]).unwrap();
+                // NOT fused with the following norm, unlike the attention
+                // residual above. The reduce runs on 8 blocks of
+                // independent work; the norm must be one block because it
+                // reduces across all of d_model. Fusing forced the reduce
+                // down to one block and measured 13.94 us against the
+                // 12.35 us the two kernels cost separately.
                 f_rd.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
-                    parts.as_arg(), selw.as_arg(), x.as_arg(), arg(&mut mpr)]).unwrap();
+                    parts.as_arg(), selw.as_arg(), x.as_arg(),
+                    arg(&mut mpr)]).unwrap();
 
                 if trace_layers && step + 1 == tokens.len() && li < 3 {
                     d.sync().unwrap();
