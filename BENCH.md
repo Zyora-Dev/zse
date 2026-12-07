@@ -1965,3 +1965,71 @@ Registers per block fall from 32 KB to about 1 KB, shared from 16 KB to
 Still 16x off the bandwidth limit on Qwen3. The next targets are visible
 in the profile above: qkvo projections at 27% and the 870 kernel launches
 per token.
+
+---
+
+# Batching: tested, and it does not help (2026-12-07)
+
+A throughput analysis suggested testing whether the kernels get the weight
+reuse that batching is supposed to provide. Two implementations of the
+same packed-weight linear layer, on a 75 MB matrix (past the A100's 40 MB
+L2, so every pass reaches HBM):
+
+- **naive**: B independent passes, each rereading the matrix
+- **tiled**: one pass loading each weight block once, applied to all B
+
+| Batch | naive ms | tiled ms | speedup |
+|---|---|---|---|
+| 1 | 0.473 | 0.476 | 0.99x |
+| 8 | 3.701 | 3.595 | **1.03x** |
+| 16 | 7.388 | 7.216 | **1.02x** |
+
+**No reuse at any batch size**, and the same result at 64, 128 and 256
+threads per block. Time scales linearly with batch in both, exactly as if
+the tiled version were also rereading the matrix.
+
+## Why, and the bigger finding
+
+Both kernels run at **~160 GB/s against a 1607 GB/s roofline** -- 10x off
+before batching is considered. Reuse cannot show up when the kernel is
+nowhere near bandwidth-bound in the first place: holding a weight block in
+registers saves nothing if the arithmetic around it is the limit.
+
+This matches the control measurement from earlier: a kernel reading the
+same bytes and only XORing them reached 1092 GB/s where the real matvec
+managed 428.
+
+## MoE changes the batching arithmetic anyway
+
+The analysis assumed a dense model, where B sequences share one set of
+weights and reuse scales with B. Qwen3-30B activates 8 of 128 experts per
+token, and different sequences pick different experts:
+
+| Batch | Distinct experts touched | Weight reuse |
+|---|---|---|
+| 1 | 8.0 | 1.00x |
+| 4 | 29.1 | 1.10x |
+| 8 | 51.6 | **1.24x** |
+| 32 | 111.8 | 2.29x |
+
+At batch 8, eight sequences touch ~52 distinct experts rather than 8, so
+batching mostly loads MORE weights rather than reusing them. The ideal
+8x reuse of a dense model becomes 1.24x. This is the structural reason
+production MoE servers invest in expert-parallel routing rather than
+plain batching.
+
+## A benchmark mistake worth recording
+
+The first version used an 18.9 MB matrix, which fits in the A100's 40 MB
+L2. Both kernels read from cache and the comparison measured nothing
+about memory reuse. Fixed by growing the matrix to 75 MB.
+
+Same class of error as the earlier repeated-value buffers: a benchmark
+that does not reach the memory it claims to measure.
+
+## What this redirects toward
+
+Batching is not the next lever. The kernels are 10x off bandwidth at
+batch 1, and that gap has to close first. The measured decomposition of a
+Qwen3 token after the attention rewrite points at the Q/K/V/O projections,
+which use the same matvec measured here.
