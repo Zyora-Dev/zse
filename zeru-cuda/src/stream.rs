@@ -36,7 +36,9 @@
 //! back to back from already-gathered memory, and the alternative costs
 //! the kernel.
 
-use crate::device::{copy_async_to, Device, DeviceBuffer, Event, PinnedBuffer, Stream};
+use crate::device::{
+    copy_async_to, copy_dtoh_async, Device, DeviceBuffer, Event, PinnedBuffer, Stream,
+};
 use crate::gather::GatherPool;
 
 /// Below this many experts in a layer's batch, copy inline rather than
@@ -100,6 +102,10 @@ pub struct ExpertStream {
     /// so the copy stream cannot outrun the kernels still reading them.
     compute_drained: Event,
     copy: Stream,
+    /// Pinned landing buffer for the router's selection.
+    sel_host: PinnedBuffer,
+    /// Signals the selection readback has completed.
+    sel_ready: Event,
     /// Parallel gather. Separate from `zeru-cache`'s read pool: that one
     /// issues pread against a file, which is right for NVMe; here the
     /// artifact is already mapped, so the work is memcpy.
@@ -200,6 +206,10 @@ impl ExpertStream {
             .map(|_| Event::new())
             .collect::<Result<Vec<_>, _>>()?;
         let compute_drained = Event::new()?;
+        // Selections are tiny; one page is ample and keeps it pinned
+        // once rather than per layer.
+        let sel_host = d.alloc_pinned(4096)?;
+        let sel_ready = Event::new()?;
 
         Ok(ExpertStream {
             sets: (0..n_layers)
@@ -211,6 +221,8 @@ impl ExpertStream {
             stage_owner: [None; 2],
             done,
             compute_drained,
+            sel_host,
+            sel_ready,
             copy: d.stream_nonblocking()?,
             gather,
             index,
@@ -222,6 +234,39 @@ impl ExpertStream {
             last_fetch: None,
             stats: StreamStats::default(),
         })
+    }
+
+    /// Read the router's selection back without a full-context sync.
+    ///
+    /// `sel.download()` is a `cuMemcpyDtoH` on the null stream, so it
+    /// waits for every kernel queued before it -- measured at 13.07
+    /// ms/token across 48 layers at 32 slots, more than the gather it
+    /// feeds. Issued on the copy stream and awaited with an event, the
+    /// host waits for the router alone.
+    pub fn read_selection(
+        &mut self,
+        sel: &DeviceBuffer,
+        n: usize,
+    ) -> Result<&[u32], String> {
+        let bytes = n * 4;
+        // The router writes `sel` on the null stream. Reading it from the
+        // copy stream without ordering returns whatever was there before
+        // -- which looked like a 99.9% hit rate at 8 slots, because every
+        // layer saw the previous layer's selection.
+        self.compute_drained.record_null()?;
+        self.compute_drained.wait(&self.copy)?;
+        // SAFETY: sel_host is pinned and not read until the event below
+        // is observed; sel holds at least `bytes`.
+        unsafe {
+            copy_dtoh_async(&self.sel_host, sel.sub_ptr(0, bytes)?, bytes, &self.copy)?;
+        }
+        self.sel_ready.record(&self.copy)?;
+        self.sel_ready.sync()?;
+        let raw = self.sel_host.as_slice();
+        // SAFETY: the copy has completed and wrote `n` u32 values, which
+        // are plain data with no alignment requirement beyond 4; the
+        // pinned allocation is 4-aligned by construction.
+        Ok(unsafe { core::slice::from_raw_parts(raw.as_ptr() as *const u32, n) })
     }
 
     pub fn gather_threads(&self) -> usize {

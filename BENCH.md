@@ -3334,3 +3334,78 @@ cache sizes there is very little per layer -- which is itself the point:
 a good cache leaves nothing to copy. The streaming path is now limited
 by *latency*, not bandwidth, and latency is attacked by prefetching
 during the router's window rather than by more threads.
+
+---
+
+# The streaming cost is a host round trip, not bandwidth (2026-12-07)
+
+I recommended prefetch as the next step. **Measuring first showed it
+cannot work**, and found the real cost.
+
+## Where a streamed token actually goes
+
+At 32 slots, per token:
+
+| | ms |
+|---|---|
+| `sel` download (host sync) | **13.07** |
+| gather | 8.00 |
+| host wait for DMA | 0.05 |
+| **total token** | **21.4** |
+
+13.07 + 8.00 = 21.1, which is the whole token. The GPU's 7.6 ms of work
+is entirely hidden inside the sync. **The host is the critical path.**
+
+13.07 ms over 48 layers is **272 us per layer** -- far too long for a
+32-byte copy. It is not the transfer, it is the sync: reading `sel`
+waits for every kernel queued before it.
+
+## Why prefetch cannot help
+
+```
+attention(L) -> norm -> router(L) -> SELECTION -> experts(L)
+```
+
+The host must see SELECTION to know which bytes to copy, and the GPU
+cannot produce it until attention(L) finishes. Layer L+1's routing
+depends on layer L's output, so there is nothing to prefetch. The
+dependency is real and no amount of stream engineering removes it.
+
+## Confirmed by making misses impossible
+
+With all 128 experts resident -- a cache that can never miss:
+
+| | |
+|---|---|
+| hit rate | 93.6% |
+| `sel` download | **8.80 ms/token** |
+| throughput | **81.4 tok/s** against 132.3 resident |
+
+**The round trip costs 38% with zero streaming benefit.** That is the
+whole gap, and it is independent of the cache.
+
+## An attempted fix, and why it failed
+
+Moving the readback to its own stream with `cuMemcpyDtoHAsync` looked
+like a 3x win -- 134.4 tok/s at 32 slots -- until the hit rate read
+**99.9% at 8 slots**, which is impossible. The copy stream was reading
+`sel` before the router wrote it, so every layer saw the previous
+layer's selection.
+
+Ordering it correctly restored both the right answer and the original
+13 ms. The async readback is kept because it is the right mechanism, but
+it does not avoid the dependency.
+
+A number too good to be true was the only signal; the tokens were still
+plausible. Hit rate turned out to be the cheapest correctness check
+available on this path.
+
+## What would actually fix it
+
+Keep the cache decision **on the device**. A kernel can map expert to
+slot if the slot table lives in VRAM, so a hit -- 83% of accesses at 32
+slots, 100% once warm -- never crosses to the host. Only misses would,
+and they are the minority the streaming design is built around.
+
+That is a different piece of work from prefetching, and it is the one
+the measurement points at.

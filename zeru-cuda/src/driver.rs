@@ -64,6 +64,8 @@ extern "C" {
     // syscall that also constrains the OS's paging.
     pub fn cuMemHostAlloc(pp: *mut *mut c_void, bytes: usize, flags: c_uint) -> CUresult;
     pub fn cuMemFreeHost(p: *mut c_void) -> CUresult;
+    pub fn cuMemcpyDtoHAsync_v2(
+        dst: *mut c_void, src: CUdeviceptr, n: usize, stream: CUstream) -> CUresult;
     pub fn cuMemcpyHtoDAsync_v2(
         dst: CUdeviceptr, src: *const c_void, n: usize, stream: CUstream) -> CUresult;
     /// Make `stream` wait on `ev` without blocking the calling thread.

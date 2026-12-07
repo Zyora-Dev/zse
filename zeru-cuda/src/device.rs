@@ -533,6 +533,32 @@ impl Drop for PinnedBuffer {
 // threads. It is not Sync: concurrent writes would race like any buffer.
 unsafe impl Send for PinnedBuffer {}
 
+/// Device-to-host copy on `stream`, without blocking the caller.
+///
+/// The streaming path must read the router's selection back to decide
+/// what to fetch. A plain `download` is a full-context sync and cost
+/// 13.07 ms/token at 32 slots -- more than the gather it was feeding.
+/// Issued on its own stream and awaited with an event, the host waits
+/// only for the router rather than for everything queued behind it.
+///
+/// # Safety
+/// `dst` must be page-locked and stay untouched until the copy
+/// completes, and `src` must name `bytes` of readable device memory.
+pub unsafe fn copy_dtoh_async(
+    dst: &PinnedBuffer,
+    src: CUdeviceptr,
+    bytes: usize,
+    stream: &Stream,
+) -> Result<(), String> {
+    if bytes > dst.len() {
+        return Err(format!("read of {bytes} exceeds dst {}", dst.len()));
+    }
+    check(
+        cuMemcpyDtoHAsync_v2(dst.as_ptr() as *mut c_void, src, bytes, stream.raw()),
+        "cuMemcpyDtoHAsync",
+    )
+}
+
 /// As [`copy_async`] but to a raw device address, for a copy into part
 /// of a larger allocation.
 ///

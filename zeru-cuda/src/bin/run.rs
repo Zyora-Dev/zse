@@ -423,6 +423,8 @@ fn main() {
 
     // Reused per layer so the fetch path allocates nothing.
     let mut slotbuf: Vec<u16> = Vec::with_capacity(na);
+    // Host time spent waiting for the router's selection to come back.
+    let mut dl_us = 0.0f64;
 
     let trace_layers = std::env::var("ZERU_TRACE_LAYERS").is_ok();
     // ZERU_TRACE_ROUTING=<path> records the routing decisions in the
@@ -609,7 +611,21 @@ fn main() {
                 // measured curve is of.
                 let mut om = l.moe;
                 if let Some(es) = estream.as_mut() {
-                    let ids: Vec<u32> = sel.download(na).unwrap();
+                    // The router's output must come back to the host to
+                    // know which experts to fetch, and a download is a
+                    // full sync. Timed separately because threading the
+                    // gather cut copy time at every budget without moving
+                    // throughput, which pointed here rather than at
+                    // bandwidth.
+                    let t_dl = std::time::Instant::now();
+                    let ids: Vec<u32> = es
+                        .read_selection(&sel, na)
+                        .unwrap_or_else(|e| {
+                            eprintln!("read selection, layer {li}: {e}");
+                            std::process::exit(1)
+                        })
+                        .to_vec();
+                    dl_us += t_dl.elapsed().as_secs_f64() * 1e6;
                     es.fetch(li, &ids, art.weights_host(), &mut slotbuf)
                         .unwrap_or_else(|e| {
                             eprintln!("expert fetch, layer {li}: {e}");
@@ -773,12 +789,13 @@ fn main() {
         let toks = step_us.len().max(1) as f64;
         eprintln!(
             "stream: {:.1}% hit, {:.2} GB moved, {:.0} copies/token, \
-gather {:.2} ms/token, host wait {:.2} ms/token",
+gather {:.2} ms/token, host wait {:.2} ms/token, sel download {:.2} ms/token",
             st.hit_rate() * 100.0,
             st.bytes as f64 / 1e9,
             st.copies as f64 / toks,
             st.gather_us / toks / 1e3,
-            st.wait_us / toks / 1e3
+            st.wait_us / toks / 1e3,
+            dl_us / toks / 1e3
         );
     }
 

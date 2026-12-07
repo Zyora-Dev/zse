@@ -12,7 +12,7 @@ pub mod driver;
 
 pub use artifact::Artifact;
 pub use device::{
-    copy_async, copy_async_to, Device, DeviceBuffer, Event, Function, Graph, Module, PinnedBuffer, Stream,
+    copy_async, copy_async_to, copy_dtoh_async, Device, DeviceBuffer, Event, Function, Graph, Module, PinnedBuffer, Stream,
     Timer,
 };
 pub use model::{AttnParams, ModelConfig, MoeParams, Q4Params};
