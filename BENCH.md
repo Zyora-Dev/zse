@@ -3409,3 +3409,64 @@ and they are the minority the streaming design is built around.
 
 That is a different piece of work from prefetching, and it is the one
 the measurement points at.
+
+---
+
+# Device-side slot mapping: correct, but the sync was never the payload (2026-12-07)
+
+The measurement said a hit should not cross to the host, so the cache's
+expert-to-slot table now lives in VRAM and a kernel resolves it. The
+host reads back a 4-byte miss counter instead of 32 bytes of selection.
+
+| slots | before | after |
+|---|---|---|
+| 128 (never misses) | 81.4 | **86.5** |
+| 64 | 90.5 | 83.0 |
+| 32 | 47.8 | 42.0 |
+| 8 | 15.9 | **16.4** |
+
+**Marginal at best, worse in the middle.** The `sel` download still costs
+8.19 ms/token at 128 slots against 8.80 before.
+
+## Why: the cost is the sync, not the bytes
+
+`miss_count` does the same thing the old `download` did -- order against
+every queued kernel, then block the host:
+
+```
+compute_drained.record_null()   <- orders against ALL queued work
+compute_drained.wait(copy)
+copy_dtoh_async(4 bytes)
+sel_ready.sync()                <- blocks the host
+```
+
+Moving 4 bytes instead of 32 changes nothing, because the payload was
+never the cost. The device table removes the need to know *which*
+experts missed; the host still has to learn *whether* any did, and that
+question costs a full sync per layer, 48 times per token.
+
+So the next thing to try is not a smaller payload but **fewer syncs**:
+ask once per token rather than per layer, which means speculating that a
+layer hits and correcting when it does not.
+
+## Three bugs, each found by a different instrument
+
+**Hits were not pinned.** `fetch_misses` passes only the missed experts
+to `fetch`, so the ones the kernel had already resolved were evictable
+-- a miss could take the slot the device table had just recorded. The
+same hazard as before, in a new place.
+
+**Pinning every resident expert.** The first fix pinned all 32 residents
+and the set correctly reported `cache full with 32 slots and 8 active
+experts`. Only the experts this layer selected are live.
+
+**Pinning expert ids as if they were slots.** `sel` as the kernel leaves
+it holds slot ids at resolved positions and **expert ids at missed
+ones**. Pinning the latter pins an arbitrary slot. Visible only at 8
+slots, where the table verifier passed and the output still differed --
+the table was right, the pins were not.
+
+`ZERU_VERIFY_TABLE=1` checks the device table against the host cache
+every layer and names the first expert they disagree about. It is what
+separated "the table is wrong" from "the pins are wrong", which reading
+the code had not.

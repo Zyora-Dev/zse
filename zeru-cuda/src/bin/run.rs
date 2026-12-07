@@ -325,6 +325,7 @@ fn main() {
     let f_q4h = moff.function("q4_matvec_off_h").unwrap();
     let f_embed = moff.function("embed_lookup_off").unwrap();
     let f_embed_f16 = moff.function("embed_lookup_f16").unwrap();
+    let f_map = moff.function("map_experts_to_slots").unwrap();
     let f_norm = moff.function("rmsnorm_off").unwrap();
     let f_norm_heads = moff.function("rmsnorm_heads_off").unwrap();
     // q_norm and k_norm are the only genuinely independent pair among the
@@ -423,6 +424,8 @@ fn main() {
 
     // Reused per layer so the fetch path allocates nothing.
     let mut slotbuf: Vec<u16> = Vec::with_capacity(na);
+    let mut patch: Vec<(u32, u32)> = Vec::with_capacity(na);
+    let verify_table = std::env::var("ZERU_VERIFY_TABLE").is_ok();
     // Host time spent waiting for the router's selection to come back.
     let mut dl_us = 0.0f64;
 
@@ -617,26 +620,65 @@ fn main() {
                     // gather cut copy time at every budget without moving
                     // throughput, which pointed here rather than at
                     // bandwidth.
+                    // Resolve expert ids to cache slots ON THE DEVICE.
+                    // The table lives in VRAM, so a hit never crosses to
+                    // the host -- which is what cost 8.80 ms/token even
+                    // with every expert already resident.
                     let t_dl = std::time::Instant::now();
-                    let ids: Vec<u32> = es
-                        .read_selection(&sel, na)
-                        .unwrap_or_else(|e| {
-                            eprintln!("read selection, layer {li}: {e}");
-                            std::process::exit(1)
-                        })
-                        .to_vec();
+                    let mut nact = na as u32;
+                    let mut nexp = shape.n_experts;
+                    let mut lay = li as u32;
+                    // SAFETY: argument list matches
+                    // map_experts_to_slots(uint*, const uint*, uint*,
+                    // uint*, uint, uint, uint).
+                    f_map.launch((1,1,1),(na.max(32) as u32,1,1),0, &mut [
+                        sel.as_arg(), es.slot_table().ptr_arg(),
+                        es.miss_buf().ptr_arg(), es.n_miss_buf().ptr_arg(),
+                        arg(&mut nact), arg(&mut nexp), arg(&mut lay)]).unwrap();
+
+                    // Four bytes. When it is zero -- the common case once
+                    // warm -- nothing else crosses and the layer costs
+                    // what a resident layer costs.
+                    let n_miss = es.miss_count().unwrap_or_else(|e| {
+                        eprintln!("miss count, layer {li}: {e}");
+                        std::process::exit(1)
+                    }) as usize;
                     dl_us += t_dl.elapsed().as_secs_f64() * 1e6;
-                    es.fetch(li, &ids, art.weights_host(), &mut slotbuf)
-                        .unwrap_or_else(|e| {
-                            eprintln!("expert fetch, layer {li}: {e}");
+
+                    if n_miss > 0 {
+                        // Only on the miss path, which already syncs: the
+                        // slots the kernel resolved, so they can be
+                        // pinned against eviction by the fetch below.
+                        let resolved: Vec<u16> = es
+                            .read_selection(&sel, na)
+                            .unwrap_or_else(|e| {
+                                eprintln!("read selection, layer {li}: {e}");
+                                std::process::exit(1)
+                            })
+                            .iter()
+                            .map(|&v| v as u16)
+                            .collect();
+                        slotbuf.clear();
+                        slotbuf.extend(resolved);
+                        es.fetch_misses(li, n_miss, &slotbuf, art.weights_host(), &mut patch)
+                            .unwrap_or_else(|e| {
+                                eprintln!("expert fetch, layer {li}: {e}");
+                                std::process::exit(1)
+                            });
+                        // The kernel left missed positions holding expert
+                        // ids; overwrite them with the slots just filled.
+                        for &(pos, slot) in patch.iter() {
+                            d.copy_in_at(&sel, pos as usize * 4, &[slot]).unwrap();
+                        }
+                    } else {
+                        es.stats_hit(na);
+                    }
+                    if verify_table {
+                        es.verify_table(li).unwrap_or_else(|e| {
+                            eprintln!("slot table: {e}");
                             std::process::exit(1)
                         });
-                    // The gathered layout: each slot holds gate(w,s,b),
-                    // up(w,s,b), down(w,s,b) back to back, so the kernel
-                    // addresses it with e_rows = rows-per-expert and a
-                    // base of the slot itself.
-                    let sel_slots: Vec<u32> = slotbuf.iter().map(|&x| x as u32).collect();
-                    d.copy_in(&sel, &sel_slots).unwrap();
+                    }
                     // Every slot is at a fixed stride in the pool, so one
                     // base plus the kernel's `expert * e_rows` indexing
                     // lands on the right bytes only if the stride matches

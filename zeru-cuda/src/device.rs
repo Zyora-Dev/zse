@@ -162,6 +162,20 @@ impl Device {
         }
     }
 
+    /// Copy into a buffer at a byte offset.
+    pub fn copy_in_at<T: Copy>(
+        &self,
+        dst: &DeviceBuffer,
+        offset: usize,
+        data: &[T],
+    ) -> Result<(), String> {
+        let bytes = core::mem::size_of_val(data);
+        let p = dst.sub_ptr(offset, bytes)?;
+        // SAFETY: sub_ptr bounds-checked the destination; data is valid
+        // for `bytes`.
+        unsafe { copy_h2d_raw(p, data.as_ptr() as *const c_void, bytes) }
+    }
+
     /// Create a stream for transfers or compute.
     ///
     /// `NON_BLOCKING` keeps this stream from implicitly synchronising with
@@ -532,6 +546,22 @@ impl Drop for PinnedBuffer {
 // SAFETY: a pinned allocation is just memory; the handle may move between
 // threads. It is not Sync: concurrent writes would race like any buffer.
 unsafe impl Send for PinnedBuffer {}
+
+/// Synchronous host-to-device copy to a raw address.
+///
+/// For small control data -- a cache row, a counter -- where the cost is
+/// the call rather than the bytes and the next kernel must see it.
+///
+/// # Safety
+/// `dst` must name `bytes` of writable device memory and `src` must be
+/// readable for `bytes`.
+pub unsafe fn copy_h2d_raw(
+    dst: CUdeviceptr,
+    src: *const c_void,
+    bytes: usize,
+) -> Result<(), String> {
+    check(cuMemcpyHtoD_v2(dst, src, bytes), "cuMemcpyHtoD")
+}
 
 /// Device-to-host copy on `stream`, without blocking the caller.
 ///

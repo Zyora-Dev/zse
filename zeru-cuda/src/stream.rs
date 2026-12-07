@@ -41,6 +41,9 @@ use crate::device::{
 };
 use crate::gather::GatherPool;
 
+/// Marks an expert that is not in the cache. Matches the kernel.
+pub const NOT_RESIDENT: u32 = 0xffff_ffff;
+
 /// Below this many experts in a layer's batch, copy inline rather than
 /// waking the pool. Chosen from the miss rates: at 32 slots a layer
 /// misses 0.64 experts on average, and the hand-off cost exceeded the
@@ -102,6 +105,18 @@ pub struct ExpertStream {
     /// so the copy stream cannot outrun the kernels still reading them.
     compute_drained: Event,
     copy: Stream,
+    /// Expert -> slot, one row per layer, mirrored in VRAM so a kernel
+    /// can resolve hits without a host round trip. NOT_RESIDENT marks an
+    /// absent expert.
+    slot_of: Vec<u32>,
+    slot_of_dev: DeviceBuffer,
+    /// Entries changed since the last upload.
+    slot_dirty: Vec<usize>,
+    /// Device-side miss list: (expert, position) pairs, and a counter.
+    miss_dev: DeviceBuffer,
+    n_miss_dev: DeviceBuffer,
+    /// Pinned landing buffer for the miss counter and list.
+    miss_host: PinnedBuffer,
     /// Pinned landing buffer for the router's selection.
     sel_host: PinnedBuffer,
     /// Signals the selection readback has completed.
@@ -209,6 +224,14 @@ impl ExpertStream {
         // Selections are tiny; one page is ample and keeps it pinned
         // once rather than per layer.
         let sel_host = d.alloc_pinned(4096)?;
+        // The slot table: one u32 per (layer, expert). For Qwen3 that is
+        // 48 * 128 * 4 = 24 KB, negligible beside the pool.
+        let slot_of = vec![NOT_RESIDENT; n_layers * n_experts];
+        let slot_of_dev = d.upload(&slot_of)?;
+        // Misses are (expert, position) pairs, at most n_active of them.
+        let miss_dev = d.alloc(n_active * 2 * 4)?;
+        let n_miss_dev = d.alloc(4)?;
+        let miss_host = d.alloc_pinned(4096)?;
         let sel_ready = Event::new()?;
 
         Ok(ExpertStream {
@@ -221,6 +244,12 @@ impl ExpertStream {
             stage_owner: [None; 2],
             done,
             compute_drained,
+            slot_of,
+            slot_of_dev,
+            slot_dirty: Vec::new(),
+            miss_dev,
+            n_miss_dev,
+            miss_host,
             sel_host,
             sel_ready,
             copy: d.stream_nonblocking()?,
@@ -267,6 +296,158 @@ impl ExpertStream {
         // are plain data with no alignment requirement beyond 4; the
         // pinned allocation is 4-aligned by construction.
         Ok(unsafe { core::slice::from_raw_parts(raw.as_ptr() as *const u32, n) })
+    }
+
+    /// Write one layer's row of the slot table to the device.
+    fn slot_of_dev_write(&self, layer: usize, row: &[u32]) -> Result<(), String> {
+        let off = layer * self.n_experts * 4;
+        let dst = self.slot_of_dev.sub_ptr(off, row.len() * 4)?;
+        // SAFETY: the destination lies inside the table by construction,
+        // and `row` is valid for its length. Synchronous because the
+        // table must be visible to the kernels launched next, and it is
+        // 512 bytes.
+        unsafe { crate::device::copy_h2d_raw(dst, row.as_ptr() as *const _, row.len() * 4) }
+    }
+
+    pub fn slot_table(&self) -> &DeviceBuffer {
+        &self.slot_of_dev
+    }
+    pub fn miss_buf(&self) -> &DeviceBuffer {
+        &self.miss_dev
+    }
+    pub fn n_miss_buf(&self) -> &DeviceBuffer {
+        &self.n_miss_dev
+    }
+
+    /// Read back how many experts the mapping kernel could not resolve.
+    ///
+    /// Four bytes, and when it is zero -- the common case once the cache
+    /// is warm -- nothing else crosses to the host and the layer costs
+    /// what a resident layer costs.
+    pub fn miss_count(&mut self) -> Result<u32, String> {
+        self.compute_drained.record_null()?;
+        self.compute_drained.wait(&self.copy)?;
+        // SAFETY: miss_host is pinned and not read until the event below
+        // is observed; n_miss_dev holds 4 bytes.
+        unsafe {
+            copy_dtoh_async(&self.miss_host, self.n_miss_dev.sub_ptr(0, 4)?, 4, &self.copy)?;
+        }
+        self.sel_ready.record(&self.copy)?;
+        self.sel_ready.sync()?;
+        let b = self.miss_host.as_slice();
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Fetch the experts the mapping kernel reported as absent.
+    ///
+    /// Returns the (position, slot) pairs the caller must patch into
+    /// `sel`, since the kernel left those entries holding expert ids.
+    pub fn fetch_misses(
+        &mut self,
+        layer: usize,
+        n_miss: usize,
+        hit_slots: &[u16],
+        host_weights: &[u8],
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<(), String> {
+        out.clear();
+        if n_miss == 0 {
+            return Ok(());
+        }
+        // The miss list: (expert, position) pairs.
+        let bytes = n_miss * 8;
+        // SAFETY: miss_host is pinned and large enough; miss_dev holds
+        // at least n_miss pairs by construction.
+        unsafe {
+            copy_dtoh_async(
+                &self.miss_host,
+                self.miss_dev.sub_ptr(0, bytes)?,
+                bytes,
+                &self.copy,
+            )?;
+        }
+        self.sel_ready.record(&self.copy)?;
+        self.sel_ready.sync()?;
+        let raw = self.miss_host.as_slice();
+        let pairs: Vec<(u32, u32)> = (0..n_miss)
+            .map(|i| {
+                let g = |o: usize| {
+                    u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]])
+                };
+                (g(i * 8), g(i * 8 + 4))
+            })
+            .collect();
+
+        // Pin the experts this layer resolved on the device. They are
+        // live for this layer but absent from `experts`, so without the
+        // pin a miss could evict one the kernel just mapped and its
+        // recorded slot would hold someone else.
+        //
+        // Only the SELECTED hits, not every resident expert: pinning all
+        // of them left the set with nothing evictable and it correctly
+        // reported itself full.
+        // Leave room for the misses. At slots == n_active -- the
+        // boundary the runtime allows -- pinning every resolved hit
+        // leaves nothing evictable and the set reports itself full.
+        // The hits that do not fit are safe to leave unpinned: a miss
+        // evicts by policy, and the pinned ones are the ones it must
+        // not touch.
+        // `hit_slots` is `sel` as the kernel left it: resolved positions
+        // hold slot ids, missed positions still hold EXPERT ids. Pinning
+        // the latter would pin an arbitrary slot, so they are skipped --
+        // the miss list says exactly which positions those are.
+        let missed_pos: Vec<u32> = pairs.iter().map(|&(_, p)| p).collect();
+        let room = self.slots.saturating_sub(n_miss);
+        let mut pinned = 0usize;
+        for (pos, &slot) in hit_slots.iter().enumerate() {
+            if pinned >= room {
+                break;
+            }
+            if missed_pos.contains(&(pos as u32)) {
+                continue;
+            }
+            self.sets[layer].pin(slot);
+            pinned += 1;
+        }
+
+        let experts: Vec<u32> = pairs.iter().map(|&(e, _)| e).collect();
+        let mut slots = Vec::with_capacity(n_miss);
+        self.fetch(layer, &experts, host_weights, &mut slots)?;
+        for (i, &(_, pos)) in pairs.iter().enumerate() {
+            out.push((pos, slots[i] as u32));
+        }
+        Ok(())
+    }
+
+    /// Check the device slot table agrees with the host cache.
+    ///
+    /// They must say the same thing about every expert, or the mapping
+    /// kernel sends a kernel to a slot holding someone else.
+    pub fn verify_table(&mut self, layer: usize) -> Result<(), String> {
+        let row = self.slot_of_dev.download_at::<u32>(
+            layer * self.n_experts * 4,
+            self.n_experts,
+        )?;
+        for e in 0..self.n_experts {
+            let dev = row[e];
+            let host = (0..self.slots)
+                .find(|&sl| self.sets[layer].expert_at(sl as u16) == Some(e as u16))
+                .map(|sl| sl as u32)
+                .unwrap_or(NOT_RESIDENT);
+            if dev != host {
+                return Err(format!(
+                    "layer {layer} expert {e}: device table says slot {}, host cache says {}",
+                    if dev == NOT_RESIDENT { -1 } else { dev as i64 },
+                    if host == NOT_RESIDENT { -1 } else { host as i64 }
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a layer resolved entirely from the device table.
+    pub fn stats_hit(&mut self, n: usize) {
+        self.stats.hits += n as u64;
     }
 
     pub fn gather_threads(&self) -> usize {
@@ -368,10 +549,21 @@ impl ExpertStream {
                         experts.len()
                     ));
                 }
-                Lookup::Miss { slot, .. } => {
+                Lookup::Miss { slot, evicted } => {
                     self.stats.misses += 1;
                     self.sets[layer].pin(slot);
                     out.push(slot);
+                    // Mirror the change into the device table, so the
+                    // mapping kernel resolves this expert next time
+                    // without a round trip. An evicted expert must be
+                    // cleared first, or a stale entry would point a
+                    // later token at a slot that no longer holds it.
+                    if let Some(old) = evicted {
+                        self.slot_of[layer * self.n_experts + old as usize] = NOT_RESIDENT;
+                        self.slot_dirty.push(layer * self.n_experts + old as usize);
+                    }
+                    self.slot_of[layer * self.n_experts + e as usize] = slot as u32;
+                    self.slot_dirty.push(layer * self.n_experts + e as usize);
 
                     // Queue the copy rather than doing it here. One
                     // thread memcpys 2.65 MB chunks at 2.32 GB/s on this
@@ -499,6 +691,15 @@ dst +{off}, src +{src_off}, len {len}"
                 self.stats.copies += 1;
             }
         }
+        // Publish the table changes before any kernel reads it. One
+        // row per layer is small enough that re-uploading the layer's
+        // row beats tracking scattered writes.
+        if !self.slot_dirty.is_empty() {
+            let row = &self.slot_of[layer * self.n_experts..][..self.n_experts];
+            self.slot_of_dev_write(layer, row)?;
+            self.slot_dirty.clear();
+        }
+
         // The batch is complete: these slots may be evicted by a later
         // token.
         self.sets[layer].release();

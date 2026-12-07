@@ -1037,3 +1037,52 @@ extern "C" __global__ void moe_reduce_rmsnorm(
         out[i] = __float2half(__half2float(residual[i]) * sc * __half2float(nw[i]));
     }
 }
+
+// Map the router's expert ids to cache slots, on the device.
+//
+// The streaming path's dominant cost is not bandwidth but a host round
+// trip: the host must learn which experts a layer selected before it can
+// copy them, and reading `sel` back is a full sync. Measured at 8.80
+// ms/token with every expert already resident -- 38% of throughput, paid
+// even when nothing needs fetching.
+//
+// This removes the trip for hits. `slot_of` is the cache's expert->slot
+// table living in VRAM, one row per layer, NOT_RESIDENT for an absent
+// expert. The kernel rewrites `sel` in place to slot ids, and appends any
+// expert it could not resolve to `misses`. The host reads only `n_miss`
+// -- a single counter -- and when it is zero, which is the common case
+// once warm, there is nothing to transfer and no sync worth taking.
+#define NOT_RESIDENT 0xffffffffu
+
+extern "C" __global__ void map_experts_to_slots(
+    unsigned int* __restrict__ sel,
+    const unsigned int* __restrict__ slot_of,
+    unsigned int* __restrict__ misses,
+    unsigned int* __restrict__ n_miss,
+    unsigned int n_active,
+    unsigned int n_experts,
+    unsigned int layer)
+{
+    const unsigned int i = threadIdx.x;
+    if (i == 0) *n_miss = 0;
+    __syncthreads();
+    if (i >= n_active) return;
+
+    const unsigned int e = sel[i];
+    const unsigned int slot = (e < n_experts)
+        ? slot_of[(size_t)layer * n_experts + e]
+        : NOT_RESIDENT;
+
+    if (slot == NOT_RESIDENT) {
+        // Record the expert AND its position, so the host can fill the
+        // slot and patch `sel` without re-deriving the order.
+        const unsigned int at = atomicAdd(n_miss, 1u);
+        misses[at * 2]     = e;
+        misses[at * 2 + 1] = i;
+        // Left as the expert id; the host overwrites it with the slot it
+        // assigns. Reading it before that would address the wrong bytes,
+        // which is why the host waits on n_miss before launching.
+    } else {
+        sel[i] = slot;
+    }
+}
