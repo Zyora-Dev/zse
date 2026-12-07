@@ -231,6 +231,20 @@ cannot compile a model whose shape is unknown"
         // and gemma3 alike.
         let gemma_like = model_type.starts_with("gemma");
 
+        // Qwen2 adds a learned additive bias to the q/k/v projections.
+        // These are `.bias` -- a different tensor from the `.biases` that
+        // every quantised matrix carries -- and the tape has no slot for
+        // them. Dropping them yields finite but wrong activations, so
+        // refuse instead. Verified against mlx-community Qwen2.5-0.5B,
+        // whose first attention block holds both `q_proj.bias` and
+        // `q_proj.biases`.
+        if present("model.layers.0.self_attn.q_proj.bias") {
+            return Err(format!(
+                "{model_type}: additive q/k/v projection biases are not \
+supported yet"
+            ));
+        }
+
         // Llama-3 style RoPE scaling rewrites the per-dimension
         // frequencies; plain theta is only correct below the original
         // training context. Short prompts would look fine and long ones

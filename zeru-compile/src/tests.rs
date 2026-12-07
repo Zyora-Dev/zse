@@ -42,8 +42,11 @@ const QWEN3_CFG: &str = r#"{
   "quantization": {"group_size": 64, "bits": 4}
 }"#;
 
-fn all_present(_: &str) -> bool {
-    true
+fn all_present(n: &str) -> bool {
+    // Says yes to every tensor a model might have, except the additive
+    // attention biases, which only Qwen2-likes carry and which are
+    // refused. Without this exclusion every config would look like Qwen2.
+    no_attn_bias(n)
 }
 fn none_present(_: &str) -> bool {
     false
@@ -111,6 +114,12 @@ fn rejects_missing_shape_rather_than_guessing() {
     );
 }
 
+/// `all_present` says yes to every name, which would make every model
+/// look like it carries additive attention biases. Most do not.
+fn no_attn_bias(n: &str) -> bool {
+    !n.ends_with("_proj.bias")
+}
+
 const LLAMA_CFG: &str = r#"{
   "architectures": ["LlamaForCausalLM"],
   "model_type": "llama",
@@ -129,7 +138,7 @@ const LLAMA_CFG: &str = r#"{
 /// multiplies by n_experts must stay correct without a special case.
 #[test]
 fn accepts_dense_models() {
-    let a = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    let a = Arch::from_config(LLAMA_CFG, &no_attn_bias).unwrap();
     assert_eq!(a.expert_layout, ExpertLayout::Dense);
     assert_eq!(a.n_experts, 0, "dense means zero experts");
     // One FFN applied to every token is arithmetically one active expert,
@@ -142,7 +151,7 @@ fn accepts_dense_models() {
 /// Dense FFN tensors live at `mlp.gate_proj`, not under `mlp.experts.N`.
 #[test]
 fn dense_ffn_names_have_no_expert_segment() {
-    let a = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    let a = Arch::from_config(LLAMA_CFG, &no_attn_bias).unwrap();
     for k in ["gate", "up", "down"] {
         let n = a.tensor(k, 3, 0);
         assert!(!n.contains("experts"), "{k}: {n}");
@@ -159,7 +168,8 @@ fn moe_still_detected_after_dense_support() {
     let q = Arch::from_config(QWEN3_CFG, &all_present).unwrap();
     assert_eq!(q.expert_layout, ExpertLayout::Stacked);
     assert_eq!(q.n_experts, 128);
-    let o = Arch::from_config(OLMOE_CFG, &|n| !n.contains("switch_mlp")).unwrap();
+    let o =
+        Arch::from_config(OLMOE_CFG, &|n| no_attn_bias(n) && !n.contains("switch_mlp")).unwrap();
     assert_eq!(o.expert_layout, ExpertLayout::PerExpert);
     assert_eq!(o.n_experts, 64);
 }
@@ -168,16 +178,17 @@ fn moe_still_detected_after_dense_support() {
 /// what matters is whether the tensor is actually there.
 #[test]
 fn tied_embeddings_probed_from_checkpoint() {
-    let tied = Arch::from_config(LLAMA_CFG, &|n| !n.starts_with("lm_head")).unwrap();
+    let tied =
+        Arch::from_config(LLAMA_CFG, &|n| no_attn_bias(n) && !n.starts_with("lm_head")).unwrap();
     assert!(tied.behaviour.tied_embeddings);
-    let untied = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    let untied = Arch::from_config(LLAMA_CFG, &no_attn_bias).unwrap();
     assert!(!untied.behaviour.tied_embeddings);
 }
 
 /// Llama-likes must not pick up Gemma's arithmetic.
 #[test]
 fn llama_does_not_get_gemma_behaviour() {
-    let a = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    let a = Arch::from_config(LLAMA_CFG, &no_attn_bias).unwrap();
     assert!(!a.behaviour.norm_weight_offset_one);
     assert!(!a.behaviour.scale_embeddings);
     assert!(!a.behaviour.gelu_activation, "llama is silu");
@@ -187,7 +198,8 @@ fn llama_does_not_get_gemma_behaviour() {
 fn tensor_names_resolve_per_layer_and_expert() {
     // `all_present` also answers yes for switch_mlp, which selects the
     // stacked layout; probe with one that says no to it.
-    let a = Arch::from_config(OLMOE_CFG, &|n| !n.contains("switch_mlp")).unwrap();
+    let a =
+        Arch::from_config(OLMOE_CFG, &|n| no_attn_bias(n) && !n.contains("switch_mlp")).unwrap();
     assert_eq!(a.tensor("q", 7, 0), "model.layers.7.self_attn.q_proj");
     assert_eq!(
         a.tensor("gate", 3, 41),
@@ -219,7 +231,7 @@ fn expert_layout_is_probed_not_assumed() {
     // so this is probed in the checkpoint rather than inferred from the
     // model type.
     let stacked = Arch::from_config(QWEN3_CFG, &|n| {
-        n == "model.layers.0.mlp.switch_mlp.gate_proj.weight"
+        no_attn_bias(n) && { n == "model.layers.0.mlp.switch_mlp.gate_proj.weight" }
     })
     .unwrap();
     assert_eq!(stacked.expert_layout, ExpertLayout::Stacked);
@@ -228,7 +240,8 @@ fn expert_layout_is_probed_not_assumed() {
         "model.layers.3.mlp.switch_mlp.gate_proj"
     );
 
-    let per_expert = Arch::from_config(OLMOE_CFG, &|n| !n.contains("switch_mlp")).unwrap();
+    let per_expert =
+        Arch::from_config(OLMOE_CFG, &|n| no_attn_bias(n) && !n.contains("switch_mlp")).unwrap();
     assert_eq!(per_expert.expert_layout, ExpertLayout::PerExpert);
     assert_eq!(
         per_expert.tensor("gate", 3, 41),
@@ -522,7 +535,7 @@ mod store_tests {
 #[test]
 fn config_fastpath_matches_arch() {
     for cfg in [OLMOE_CFG, QWEN3_CFG] {
-        let arch = Arch::from_config(cfg, &|_| true).unwrap();
+        let arch = Arch::from_config(cfg, &all_present).unwrap();
         let (bits, group) = crate::quant_from_config_for_test(cfg);
         assert_eq!(bits, arch.bits, "bits");
         assert_eq!(group, arch.group_size, "group_size");
@@ -584,7 +597,8 @@ const GEMMA1_CFG: &str = r#"{
 /// q/k norms. `all_present` claims every tensor exists, which would make
 /// Gemma 1 look like Gemma 2.
 fn gemma1_present(n: &str) -> bool {
-    !n.contains("feedforward_layernorm")
+    no_attn_bias(n)
+        && !n.contains("feedforward_layernorm")
         && !n.starts_with("lm_head")
         && !n.contains("q_norm")
         && !n.contains("k_norm")
@@ -670,7 +684,7 @@ fn matching_query_scalar_is_not_refused() {
 /// counts stay right, and that convention must not reach the header.
 #[test]
 fn dense_artifact_reports_zero_active_experts() {
-    let a = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    let a = Arch::from_config(LLAMA_CFG, &no_attn_bias).unwrap();
     assert_eq!(a.n_active, 1, "internal convention");
     let written = if a.expert_layout == ExpertLayout::Dense {
         0
@@ -678,4 +692,17 @@ fn dense_artifact_reports_zero_active_experts() {
         a.n_active
     };
     assert_eq!(written, 0, "header must say zero for dense");
+}
+
+/// Qwen2 carries a learned additive bias on q/k/v, distinct from the
+/// `.biases` every quantised matrix has. The tape cannot express it, and
+/// dropping it produces finite but wrong activations -- the hardest kind
+/// of failure to notice -- so it must be refused.
+#[test]
+fn additive_attention_bias_is_refused() {
+    let e = Arch::from_config(LLAMA_CFG, &|_| true).unwrap_err();
+    assert!(e.contains("additive"), "got: {e}");
+
+    // The quantisation `.biases` must NOT trip it.
+    assert!(Arch::from_config(LLAMA_CFG, &no_attn_bias).is_ok());
 }

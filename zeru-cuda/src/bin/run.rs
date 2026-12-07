@@ -94,7 +94,15 @@ fn main() {
     let qdim = shape.n_heads as usize * hd;
     let kvdim = shape.n_kv_heads as usize * hd;
     let ffn = shape.ffn_dim as usize;
-    let na = shape.n_experts_active as usize;
+    // 0 in the header means dense, which still runs one FFN per layer.
+    // Every per-slot buffer below is sized from this, so a literal zero
+    // would ask the driver for zero-length allocations.
+    let is_dense_shape = shape.n_experts == 0;
+    let na = if is_dense_shape {
+        1
+    } else {
+        shape.n_experts_active as usize
+    };
     let group = shape.quant_group;
     let vocab = shape.vocab_size as usize;
 
@@ -111,15 +119,37 @@ fn main() {
     let mut pend_o = OffQ4::default();
     let mut pend_qk = (0u64, 0u64);
     let mut pend_per_head = false;
+    // Set while binding the tape, so the decode loop never has to ask
+    // what kind of model this is.
+    let mut embed_f16 = false;
+    let mut is_dense = false;
+    let mut dense_gelu = false;
 
     for op in art.ops() {
         let t = |i: usize| art.tensor(op.tensors[i]);
         match op.kind {
-            OpKind::Embed => embed = q4(t(0).expect("embed tensor"), group),
+            OpKind::Embed => {
+                let e = t(0).expect("embed tensor");
+                // Zero scales means the checkpoint left this tensor in
+                // full precision.
+                embed_f16 = e.scales_len == 0;
+                embed = q4(e, group);
+            }
             OpKind::AttnQkv => {
                 pend_n1 = t(0).expect("norm1").data_offset;
                 pend_q = q4(t(1).expect("q"), group);
                 pend_k = q4(t(2).expect("k"), group);
+            }
+            // Prefetch is a carrier for tensors that do not fit in the
+            // three slots of the op they belong to. `imm` says which:
+            // 1 = the dense FFN's `down`, 0 = the q/k norms after AttnQkv.
+            OpKind::Prefetch if op.imm == 1 => {
+                let dn = t(0).expect("dense down");
+                let l = layers.last_mut().expect("FfnDense before its Prefetch");
+                l.moe.dw = dn.data_offset;
+                l.moe.ds = dn.scales_offset;
+                l.moe.db = dn.biases_offset;
+                l.moe.d_rows = dn.rows;
             }
             // Carries the q/k norms, which do not fit in AttnQkv's slots.
             OpKind::Prefetch => {
@@ -145,6 +175,40 @@ fn main() {
                     // not know which model family this is.
                     norm_topk: op.imm,
                 });
+            }
+            // Dense: the layer is bound here instead of at MoeRoute,
+            // and gate/up are placed now. `down` arrives on the Prefetch
+            // immediately after, which is why that case writes into
+            // `layers.last_mut()`.
+            OpKind::FfnDense => {
+                let g = t(1).expect("gate");
+                let u = t(2).expect("up");
+                layers.push(LayerBind {
+                    norm1: pend_n1,
+                    norm2: t(0).expect("norm2").data_offset,
+                    q_norm: pend_qk.0, k_norm: pend_qk.1,
+                    qk_norm_per_head: pend_per_head,
+                    q: pend_q, k: pend_k, v: pend_v, o: pend_o,
+                    // No routing: a dense layer has no router tensor.
+                    router: OffQ4::default(),
+                    moe: OffMoe {
+                        gw: g.data_offset, gs: g.scales_offset, gb: g.biases_offset,
+                        uw: u.data_offset, us: u.scales_offset, ub: u.biases_offset,
+                        // Filled by the Prefetch that follows.
+                        dw: 0, ds: 0, db: 0,
+                        d_model: dm as u32, ffn_dim: ffn as u32,
+                        group_size: group,
+                        // One FFN applied to every token: the MoE kernels
+                        // run unchanged over a single slot.
+                        n_active: 1,
+                        e_rows: g.rows,
+                        d_rows: 0,
+                    },
+                    norm_topk: 0,
+                });
+                // GeLU vs SiLU, carried in the artifact.
+                dense_gelu = op.imm == 1;
+                is_dense = true;
             }
             OpKind::MoeExpert => {
                 let g = t(0).expect("gate");
@@ -182,6 +246,7 @@ fn main() {
     // Writes __half directly, removing a separate cast launch per use.
     let f_q4h = moff.function("q4_matvec_off_h").unwrap();
     let f_embed = moff.function("embed_lookup_off").unwrap();
+    let f_embed_f16 = moff.function("embed_lookup_f16").unwrap();
     let f_norm = moff.function("rmsnorm_off").unwrap();
     let f_norm_heads = moff.function("rmsnorm_heads_off").unwrap();
     // q_norm and k_norm are the only genuinely independent pair among the
@@ -234,7 +299,7 @@ fn main() {
     let mut proj = d.alloc(dm * 4).unwrap();
     let mut acts = d.alloc(na * ffn * 2).unwrap();
     let mut parts = d.alloc(na * dm * 4).unwrap();
-    let mut rlog = d.alloc(shape.n_experts as usize * 4).unwrap();
+    let mut rlog = d.alloc(shape.n_experts.max(1) as usize * 4).unwrap();
     let mut sel = d.alloc(na * 4).unwrap();
     let mut selw = d.alloc(na * 4).unwrap();
     let mut logits = d.alloc(vocab * 4).unwrap();
@@ -268,6 +333,15 @@ fn main() {
         d_model: dm as u32, ffn_dim: ffn as u32,
         group_size: group, n_active: na as u32,
     };
+
+    // A dense layer applies its single FFN unconditionally, which is the
+    // same arithmetic as selecting expert 0 with weight 1. Writing that
+    // once here lets the MoE kernels run unmodified, so there is one code
+    // path to keep correct and one to keep fast rather than two.
+    if is_dense {
+        sel = d.upload(&[0u32]).unwrap();
+        selw = d.upload(&[1.0f32]).unwrap();
+    }
 
     let trace_layers = std::env::var("ZERU_TRACE_LAYERS").is_ok();
     // Swept on Qwen3-30B: 128 threads for the matvec and 64 for the MoE
@@ -311,9 +385,20 @@ fn main() {
         // parameter list in count, order and type.
         unsafe {
             let mut eb = embed;
-            f_embed.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
-                art.weights().ptr_arg(), x.as_arg(), arg(&mut eb), d_token.as_arg()])
-                .unwrap();
+            if embed_f16 {
+                // A full-precision embedding: the row is copied, not
+                // dequantised. Signalled by the artifact recording zero
+                // scales, so the runtime does not have to be told.
+                let mut ec = eb.cols;
+                f_embed_f16.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
+                    art.weights().ptr_arg(), x.as_arg(),
+                    arg(&mut eb.w), arg(&mut ec), d_token.as_arg()])
+                    .unwrap();
+            } else {
+                f_embed.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
+                    art.weights().ptr_arg(), x.as_arg(), arg(&mut eb), d_token.as_arg()])
+                    .unwrap();
+            }
 
             for (li, l) in layers.iter().enumerate() {
                 let mut n1 = l.norm1;
@@ -394,6 +479,12 @@ fn main() {
                     xn.as_arg(), arg(&mut n2), arg(&mut one),
                     arg(&mut dmu), arg(&mut eps)]).unwrap();
 
+                // Dense has no router: every token uses the one FFN.
+                // `sel` and `selw` were filled once before the loop with
+                // expert 0 and weight 1.0, so the MoE kernels below run
+                // unchanged over a single slot -- no dense variant of the
+                // gate_up / down / reduce kernels is needed.
+                if !is_dense {
                 let mut pr = l.router;
                 f_q4.launch((l.router.rows,1,1),(q4t,1,1),0, &mut [
                     art.weights().ptr_arg(), xn.as_arg(), rlog.as_arg(),
@@ -406,12 +497,16 @@ fn main() {
                 f_router.launch((1,1,1),(rt,1,1),0, &mut [
                     rlog.as_arg(), sel.as_arg(), selw.as_arg(),
                     arg(&mut nex), arg(&mut ktop), arg(&mut ntk)]).unwrap();
+                }
 
+                // Slots to run: k for MoE, exactly 1 for dense.
+                let slots = if is_dense { 1u32 } else { na as u32 };
                 let mut om = l.moe;
-                f_gu.launch((ffn as u32, na as u32, 1),(moet,1,1),0, &mut [
+                let mut gelu = dense_gelu as i32;
+                f_gu.launch((ffn as u32, slots, 1),(moet,1,1),0, &mut [
                     art.weights().ptr_arg(), xn.as_arg(), sel.as_arg(),
-                    acts.as_arg(), arg(&mut om)]).unwrap();
-                f_dn.launch(((dm as u32).div_ceil(2), na as u32, 1),(moet,1,1),0, &mut [
+                    acts.as_arg(), arg(&mut om), arg(&mut gelu)]).unwrap();
+                f_dn.launch(((dm as u32).div_ceil(2), slots, 1),(moet,1,1),0, &mut [
                     art.weights().ptr_arg(), acts.as_arg(), sel.as_arg(),
                     parts.as_arg(), arg(&mut om)]).unwrap();
                 // NOT fused with the following norm, unlike the attention
@@ -420,9 +515,11 @@ fn main() {
                 // reduces across all of d_model. Fusing forced the reduce
                 // down to one block and measured 13.94 us against the
                 // 12.35 us the two kernels cost separately.
+                let mut nparts = mpr;
+                if is_dense { nparts.n_active = 1; }
                 f_rd.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
                     parts.as_arg(), selw.as_arg(), x.as_arg(),
-                    arg(&mut mpr)]).unwrap();
+                    arg(&mut nparts)]).unwrap();
 
                 if trace_layers && step + 1 == tokens.len() && li < 3 {
                     d.sync().unwrap();

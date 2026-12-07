@@ -118,6 +118,23 @@ impl<'a> Compiler<'a> {
             .info(&format!("{base}.weight"))
             .ok_or_else(|| format!("missing '{base}.weight'"))?;
 
+        // Some MLX checkpoints quantise most matrices but leave one in
+        // full precision -- TinyLlama-1.1B ships a BF16 `embed_tokens`
+        // beside 4-bit everything else. Every kernel here reads the
+        // quantised layout, so say what is actually wrong rather than
+        // failing later on a missing `.scales`.
+        // Some MLX checkpoints quantise most matrices but leave one in
+        // full precision. Only the embedding is supported that way: its
+        // lookup is a row copy, whereas an unquantised matmul weight
+        // would need a different kernel entirely.
+        let unquantised = self.st.info(&format!("{base}.scales")).is_none();
+        if unquantised && key != "embed" {
+            return Err(format!(
+                "'{base}' is not quantised (no '{base}.scales'); \
+only the embedding may be full precision"
+            ));
+        }
+
         // Shape is [rows, words] for a plain matrix, but [experts, rows,
         // words] for a pre-stacked expert tensor. Qwen3's
         // `switch_mlp.gate_proj` is [128, 768, 256]; reading shape[0] as
@@ -130,7 +147,11 @@ impl<'a> Compiler<'a> {
         // dimension is the expert count and is dropped; a per-expert
         // tensor already has the right value. The runtime then indexes
         // expert e at row e*rows with no knowledge of the source layout.
-        let (rows, cols) = if wi.shape.len() == 3 {
+        let (rows, cols) = if unquantised {
+            // Full precision: shape is already [rows, cols], with no
+            // nibble packing to undo.
+            (wi.shape[0] as u32, wi.shape[1] as u32)
+        } else if wi.shape.len() == 3 {
             (
                 wi.shape[1] as u32,
                 (wi.shape[2] * (32 / self.arch.bits)) as u32,
@@ -148,14 +169,25 @@ impl<'a> Compiler<'a> {
         self.copies.push((format!("{base}.weight"), w_off));
         self.cursor += w_len;
 
-        self.align();
-        let s_off = self.cursor;
-        let s_len = self.size_of(&format!("{base}.scales"))?;
-        self.copies.push((format!("{base}.scales"), s_off));
-        self.cursor += s_len;
+        // An unquantised tensor has neither scales nor biases. Zero
+        // lengths are how the runtime recognises it.
+        let (s_off, s_len) = if unquantised {
+            (0, 0)
+        } else {
+            self.align();
+            let o = self.cursor;
+            let l = self.size_of(&format!("{base}.scales"))?;
+            self.copies.push((format!("{base}.scales"), o));
+            self.cursor += l;
+            (o, l)
+        };
 
         // Biases are absent for symmetric schemes; record len 0 then.
-        let (b_off, b_len) = match self.st.info(&format!("{base}.biases")) {
+        let (b_off, b_len) = match self
+            .st
+            .info(&format!("{base}.biases"))
+            .filter(|_| !unquantised)
+        {
             Some(_) => {
                 self.align();
                 let o = self.cursor;

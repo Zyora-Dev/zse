@@ -130,6 +130,23 @@ extern "C" __global__ void q4_matvec_off(
     }
 }
 
+// Embedding lookup for a checkpoint that leaves `embed_tokens` in full
+// precision while quantising everything else -- a common MLX layout, e.g.
+// TinyLlama-1.1B. The row is already __half after the compiler's BF16
+// conversion, so this is a copy rather than a dequantise.
+extern "C" __global__ void embed_lookup_f16(
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    unsigned long long w_off, unsigned int cols,
+    const unsigned int* __restrict__ token_ptr)
+{
+    const unsigned int token = token_ptr[0];
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    const __half* w = reinterpret_cast<const __half*>(weights + w_off);
+    out[i] = w[(size_t)token * cols + i];
+}
+
 extern "C" __global__ void embed_lookup_off(
     const unsigned char* __restrict__ weights,
     __half* __restrict__ out,

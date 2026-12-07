@@ -2833,3 +2833,89 @@ GPU allocations:
 | **aggregate** | **265.5** |
 
 Bit-identical output. 23 tests pass on both hosts.
+
+---
+
+# Dense models run (2026-12-07)
+
+**TinyLlama-1.1B generates coherent English at 371.6 tok/s decode.**
+
+```
+prompt:  "Hello, my name is"
+output:  " [Your Name] and I'm a [Your Job] and I'm excited
+          to be a part of the [Your"
+```
+
+That is a small instruct model doing what it does. Before the fix the
+same artifact emitted `97818, 8503, 92404, ...` -- finite, never NaN, and
+completely wrong.
+
+## Dense is "no experts", not a second code path
+
+A dense FFN has the same shape as one stacked expert, so it reuses
+`place_expert_stack`, and the MoE kernels run unmodified over a single
+slot by pre-loading `sel = [0]`, `selw = [1.0]`. One path to keep
+correct, one to keep fast.
+
+| | 1 GPU decode |
+|---|---|
+| TinyLlama-1.1B (dense, GQA 32/4) | **371.6 tok/s** |
+| Qwen3-30B (MoE) after the change | **139.3 tok/s** |
+
+Qwen3 was 138.7 before, so dense support cost the MoE path nothing.
+
+## Six refusals, each one a model we would otherwise mis-run
+
+Everything below produces *plausible* output when ignored, which is the
+expensive kind of wrong. Verified against real checkpoints, not guessed:
+
+| refused | found in |
+|---|---|
+| additive q/k/v projection bias | Qwen2.5-0.5B |
+| sandwich norms | gemma-2-9b, gemma-3-1b |
+| enabled sliding window | gemma-2, gemma-3 |
+| logit softcapping | gemma-2 |
+| `query_pre_attn_scalar != head_dim` | gemma-2-27b (144), gemma-3-27b (168) |
+| llama3 rope scaling | Llama-3.2-1B |
+
+Qwen2.5 is the one that proves the point. It compiled, ran at 429 tok/s,
+and emitted garbage, because `q_proj.bias` -- a *different* tensor from
+the `q_proj.biases` every quantised matrix carries -- was silently
+dropped. Nothing was NaN at any layer.
+
+## Three bugs the real checkpoints exposed
+
+**A guard that refused everything.** The sandwich-norm probe ran against
+a test prober that answers yes to every tensor name, so every model
+looked like Gemma 2. Scoped to Gemma.
+
+**A guard that refused a working model.** Qwen2.5 ships
+`sliding_window: 32768` with `use_sliding_window: false` -- declared but
+switched off. Refusing on the field's presence rejected a model that is
+plain full attention.
+
+**A header the validator rightly rejected.** The compiler wrote
+`n_experts_active: 1` for dense against `n_experts: 0`. `Arch` keeps
+`n_active = 1` internally so per-token byte counts stay right; that
+convention must not reach the artifact. The format already said "0 for
+dense models" and the validator caught it.
+
+## Mixed precision
+
+TinyLlama quantises everything except `embed_tokens`, which stays BF16.
+That is a common MLX layout, so the embedding may now be full precision
+(its lookup degrades to a row copy) while any other unquantised tensor is
+refused -- an unquantised matmul weight needs a kernel we do not have.
+
+## Standing
+
+| | before today | now |
+|---|---|---|
+| Qwen3-30B, 1 GPU | 52 | **139.3** |
+| Qwen3-30B, 2 GPU | — | **261.0** |
+| OLMoE | 155 | **357** |
+| TinyLlama-1.1B dense | *refused* | **371.6** |
+
+Dense unlocks Llama, Mistral, Qwen2-without-bias and Gemma 1 in
+principle. Gemma 2 and 3 need sandwich norms, sliding-window attention
+and softcapping before they can run at all.
