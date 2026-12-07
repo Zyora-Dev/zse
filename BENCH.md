@@ -2206,3 +2206,64 @@ one that fails.
 Remaining targets from the same trace: rmsnorm at 2.17 ms over 193
 launches is now the largest single line, and `rmsnorm_batch_off` is
 written but not yet wired in.
+
+---
+
+# Batched q/k norm (2026-12-07)
+
+**Qwen3-30B: 120.4 -> 124.5 tok/s. OLMoE: 332 -> 342.**
+
+## Only 48 of 193 norms can batch
+
+Per Qwen3 layer:
+
+| | feeds | batchable |
+|---|---|---|
+| norm1(x) | q/k/v projections | no |
+| **q_norm(q)** | attention | **yes** |
+| **k_norm(k)** | attention | **yes** |
+| norm2(x) | router and experts | no |
+
+q_norm and k_norm both read projections of the same `norm1(x)` and
+neither feeds the other. norm1 and norm2 sit on opposite sides of the
+attention block and its residual add, so they cannot join anything.
+
+**48 launches removed of 193, 25%.** The remaining 145 are serially
+dependent and batching them would change the result.
+
+## The saving is the launch, not the work
+
+11.26 us per RMSNorm includes reading 4096 halves, reducing, and writing.
+Batching two launches into one removes a launch; the GPU work is
+unchanged. Measured end to end: **+4.1 tok/s**, which is 0.27 ms per
+token against the 0.54 ms that pure launch cost would have given.
+
+So roughly half the per-call time was launch and half was work -- worth
+knowing before extending this to anything else.
+
+## Acceptance test
+
+Each head given a distinct magnitude and a scaled nonzero offset, so a
+sum of squares shared across heads could not pass. Result: **bit-identical**
+to separate launches.
+
+Building that test took two corrections of its own:
+
+- A linear magnitude spread gave only 2.2x variation between head 0 and
+  head 31. Too flat to catch a cross-head sum.
+- Switching to a 100x geometric spread still gave only 4.1x, because a
+  FIXED offset dominates the small heads. Scaling the offset with the
+  magnitude gave **4,705x**.
+
+A guard that the test data is actually discriminating is worth as much as
+the comparison itself. Equal-valued inputs would have passed every
+version of this.
+
+## Running total today
+
+| | start | now |
+|---|---|---|
+| Qwen3-30B | 52 | **124.5** |
+| OLMoE | 155 | **342** |
+
+2.4x on Qwen3. The 130 tok/s threshold needs 0.36 ms more.

@@ -574,3 +574,122 @@ extern "C" __global__ void rmsnorm_batch_off(
         ov[i] = __float2half(__half2float(xv[i]) * sc * __half2float(weight[i]));
     }
 }
+
+
+// Per-head RMSNorm over two independent tensors in one launch.
+//
+// q_norm and k_norm both read projections of the same norm1(x) and
+// neither feeds the other, so they are the only genuinely independent
+// pair among the 193 RMSNorm calls in a Qwen3 token. norm1 and norm2 sit
+// on opposite sides of the attention block and its residual add, so they
+// cannot join.
+//
+// Each block still computes its OWN sum of squares over its OWN head.
+// Nothing is shared across heads or across the q/k boundary -- a
+// whole-projection normalisation applied per head was already a
+// correctness bug here once.
+//
+// Blocks [0, n_heads) handle q; blocks [n_heads, n_heads + n_kv_heads)
+// handle k.
+extern "C" __global__ void rmsnorm_qk_off(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ q_out,
+    __half* __restrict__ k_out,
+    unsigned long long q_w_off,
+    unsigned long long k_w_off,
+    unsigned int n_heads,
+    unsigned int n_kv_heads,
+    unsigned int head_dim,
+    float eps)
+{
+    const unsigned int blk = blockIdx.x;
+    const bool is_q = blk < n_heads;
+    const unsigned int head = is_q ? blk : (blk - n_heads);
+    if (!is_q && head >= n_kv_heads) return;
+
+    const __half* src = is_q ? q : k;
+    __half* dst = is_q ? q_out : k_out;
+    const __half* weight = reinterpret_cast<const __half*>(
+        weights + (is_q ? q_w_off : k_w_off));
+
+    const __half* xh = src + (size_t)head * head_dim;
+    __half* oh = dst + (size_t)head * head_dim;
+
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < head_dim; i += n) {
+        const float v = __half2float(xh[i]);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+
+    __shared__ float partial[32];
+    __shared__ float scale_sh;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)head_dim + eps);
+    }
+    __syncthreads();
+
+    const float sc = scale_sh;
+    for (unsigned int i = tid; i < head_dim; i += n) {
+        oh[i] = __float2half(__half2float(xh[i]) * sc * __half2float(weight[i]));
+    }
+}
+
+// Whole-projection variant of the same idea, for families whose q/k norm
+// weight spans the full projection rather than one head. Two blocks.
+extern "C" __global__ void rmsnorm_qk_whole_off(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ q_out,
+    __half* __restrict__ k_out,
+    unsigned long long q_w_off,
+    unsigned long long k_w_off,
+    unsigned int qdim,
+    unsigned int kvdim,
+    float eps)
+{
+    const bool is_q = blockIdx.x == 0;
+    const unsigned int d = is_q ? qdim : kvdim;
+    const __half* xh = is_q ? q : k;
+    __half* oh = is_q ? q_out : k_out;
+    const __half* weight = reinterpret_cast<const __half*>(
+        weights + (is_q ? q_w_off : k_w_off));
+
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = __half2float(xh[i]);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+
+    __shared__ float partial[32];
+    __shared__ float scale_sh;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+
+    const float sc = scale_sh;
+    for (unsigned int i = tid; i < d; i += n) {
+        oh[i] = __float2half(__half2float(xh[i]) * sc * __half2float(weight[i]));
+    }
+}

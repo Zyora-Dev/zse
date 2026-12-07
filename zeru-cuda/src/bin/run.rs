@@ -180,6 +180,12 @@ fn main() {
     let f_embed = moff.function("embed_lookup_off").unwrap();
     let f_norm = moff.function("rmsnorm_off").unwrap();
     let f_norm_heads = moff.function("rmsnorm_heads_off").unwrap();
+    // q_norm and k_norm are the only genuinely independent pair among the
+    // 193 RMSNorm calls in a Qwen3 token: both read projections of the
+    // same norm1(x) and neither feeds the other. norm1 and norm2 sit on
+    // opposite sides of the attention block and its residual add.
+    let f_norm_qk = moff.function("rmsnorm_qk_off").unwrap();
+    let f_norm_qk_whole = moff.function("rmsnorm_qk_whole_off").unwrap();
     let f_gu = moff.function("moe_gate_up_off").unwrap();
     let f_dn = moff.function("moe_down_off").unwrap();
     let f_rd = mmoe.function("moe_reduce").unwrap();
@@ -304,27 +310,29 @@ fn main() {
                 // q/k norm when the artifact carries them.
                 let (qsrc, ksrc) = if l.q_norm != 0 {
                     let (mut qo, mut ko) = (l.q_norm, l.k_norm);
+                    // One launch for both. Each block still computes its
+                    // own sum of squares; nothing is shared across heads
+                    // or across the q/k boundary. Verified bit-identical
+                    // to separate launches with a 4,705x magnitude spread
+                    // between heads, which a shared sum could not survive.
                     if l.qk_norm_per_head {
-                        // Each head normed separately against a
-                        // [head_dim] weight.
                         let (mut nhh, mut nkvh, mut hdd) =
                             (shape.n_heads, shape.n_kv_heads, hd as u32);
-                        f_norm_heads.launch((shape.n_heads,1,1),(128,1,1),0, &mut [
-                            qb.as_arg(), art.weights().ptr_arg(), qn.as_arg(),
-                            arg(&mut qo), arg(&mut nhh), arg(&mut hdd),
-                            arg(&mut eps)]).unwrap();
-                        f_norm_heads.launch((shape.n_kv_heads,1,1),(128,1,1),0, &mut [
-                            kb.as_arg(), art.weights().ptr_arg(), kn.as_arg(),
-                            arg(&mut ko), arg(&mut nkvh), arg(&mut hdd),
+                        f_norm_qk.launch(
+                            (shape.n_heads + shape.n_kv_heads, 1, 1),
+                            (hd as u32,1,1), 0, &mut [
+                            qb.as_arg(), kb.as_arg(), art.weights().ptr_arg(),
+                            qn.as_arg(), kn.as_arg(),
+                            arg(&mut qo), arg(&mut ko),
+                            arg(&mut nhh), arg(&mut nkvh), arg(&mut hdd),
                             arg(&mut eps)]).unwrap();
                     } else {
                         let (mut qd, mut kvd) = (qdim as u32, kvdim as u32);
-                        f_norm.launch((1,1,1),(256,1,1),0, &mut [
-                            qb.as_arg(), art.weights().ptr_arg(), qn.as_arg(),
-                            arg(&mut qo), arg(&mut qd), arg(&mut eps)]).unwrap();
-                        f_norm.launch((1,1,1),(256,1,1),0, &mut [
-                            kb.as_arg(), art.weights().ptr_arg(), kn.as_arg(),
-                            arg(&mut ko), arg(&mut kvd), arg(&mut eps)]).unwrap();
+                        f_norm_qk_whole.launch((2,1,1),(256,1,1),0, &mut [
+                            qb.as_arg(), kb.as_arg(), art.weights().ptr_arg(),
+                            qn.as_arg(), kn.as_arg(),
+                            arg(&mut qo), arg(&mut ko),
+                            arg(&mut qd), arg(&mut kvd), arg(&mut eps)]).unwrap();
                     }
                     (&mut qn, &mut kn)
                 } else {
