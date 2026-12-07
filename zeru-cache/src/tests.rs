@@ -478,3 +478,75 @@ mod lfu {
         let _ = NONE;
     }
 }
+
+/// The bug that broke streaming: a full set evicting an expert it
+/// admitted moments earlier in the same batch, handing the same slot to
+/// two experts. The second transfer then overwrote the first, and the
+/// model produced correct output for three tokens before drifting.
+///
+/// It needs a pin because the incoming expert and one admitted a moment
+/// ago both have count 1, so frequency alone cannot tell them apart.
+#[test]
+fn pinned_slots_are_not_evicted_within_a_batch() {
+    use crate::policy::{CacheSet, Lookup, Policy};
+
+    for p in [Policy::Lru, Policy::Lfu] {
+        // Exactly as many slots as the batch needs, which is the
+        // boundary the runtime runs at (slots >= n_active).
+        let mut c = CacheSet::new(p, 8, 128);
+        let batch = [86u16, 40, 12, 7, 99, 3, 120, 31];
+        let mut slots = Vec::new();
+        for &e in &batch {
+            match c.access(e) {
+                Lookup::Hit { slot } | Lookup::Miss { slot, .. } => {
+                    c.pin(slot);
+                    slots.push(slot);
+                }
+                Lookup::Full => panic!("{p:?}: set full with a batch its size"),
+            }
+        }
+        // Every expert in one batch must hold a distinct slot, or two
+        // transfers target the same bytes.
+        let mut sorted = slots.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            batch.len(),
+            "{p:?}: {slots:?} reuses a slot within one batch"
+        );
+        // And each slot must still hold the expert it was given.
+        for (i, &e) in batch.iter().enumerate() {
+            assert_eq!(
+                c.expert_at(slots[i]),
+                Some(e),
+                "{p:?}: slot {} no longer holds expert {e}",
+                slots[i]
+            );
+        }
+        c.release();
+    }
+}
+
+/// After a batch ends its experts become evictable again, or the cache
+/// would freeze solid after the first token.
+#[test]
+fn release_restores_eviction() {
+    use crate::policy::{CacheSet, Lookup, Policy};
+
+    let mut c = CacheSet::new(Policy::Lfu, 2, 16);
+    for &e in &[1u16, 2] {
+        if let Lookup::Miss { slot, .. } = c.access(e) {
+            c.pin(slot);
+        }
+    }
+    assert!(
+        matches!(c.access(3), Lookup::Full),
+        "pinned set must report Full"
+    );
+    c.release();
+    assert!(
+        matches!(c.access(3), Lookup::Miss { .. }),
+        "release must make slots evictable again"
+    );
+}

@@ -75,6 +75,10 @@ pub enum Lookup {
         slot: Slot,
         evicted: Option<ExpertId>,
     },
+    /// Every slot is pinned, so nothing can be admitted. Means the
+    /// caller's batch is larger than the set, which it must treat as a
+    /// configuration error rather than retry.
+    Full,
 }
 
 impl LruSet {
@@ -261,6 +265,9 @@ impl Policy {
 pub struct LfuSet {
     /// Slot -> expert currently held.
     expert_at: Vec<ExpertId>,
+    /// Slots the caller has claimed for the batch in flight and that must
+    /// not be evicted. Cleared by [`LfuSet::release`].
+    pinned: Vec<bool>,
     /// Expert -> slot, or NONE.
     by_expert: Vec<Slot>,
     /// Expert -> access count. Indexed by expert, not slot, so an expert's
@@ -276,6 +283,7 @@ impl LfuSet {
     pub fn new(cap: u16, n_experts: u16) -> Self {
         LfuSet {
             expert_at: vec![0; cap as usize],
+            pinned: vec![false; cap as usize],
             by_expert: vec![NONE; n_experts as usize],
             count: vec![0; n_experts as usize],
             len: 0,
@@ -306,17 +314,35 @@ impl LfuSet {
             self.len += 1;
             (s, None)
         } else {
-            // Evict the resident expert with the lowest count. cap is
-            // 8-64, so scanning beats maintaining a heap.
-            let mut victim: Slot = 0;
+            // Evict the resident expert with the lowest count, skipping
+            // any pinned by the caller. cap is 8-64, so scanning beats
+            // maintaining a heap.
+            //
+            // Pinning matters: a caller fetching k experts for one token
+            // admits them one after another, and an expert admitted a
+            // moment ago has count 1 just like the one arriving now. With
+            // no pin the set happily evicts an expert it filled during
+            // this same batch and hands out its slot a second time -- two
+            // different experts, one slot, and the second transfer
+            // silently overwrites the first.
+            let mut victim: Option<Slot> = None;
             let mut low = u32::MAX;
             for s in 0..self.len {
+                if self.pinned[s as usize] {
+                    continue;
+                }
                 let c = self.count[self.expert_at[s as usize] as usize];
                 if c < low {
                     low = c;
-                    victim = s;
+                    victim = Some(s);
                 }
             }
+            let Some(victim) = victim else {
+                // Every slot is pinned. Only reachable if the caller
+                // pinned more than `cap`, which means its batch does not
+                // fit and silently reusing a slot would corrupt it.
+                return Lookup::Full;
+            };
             let old = self.expert_at[victim as usize];
             self.by_expert[old as usize] = NONE;
             (victim, Some(old))
@@ -325,6 +351,18 @@ impl LfuSet {
         self.expert_at[slot as usize] = e;
         self.by_expert[e as usize] = slot;
         Lookup::Miss { slot, evicted }
+    }
+
+    /// Protect a slot from eviction until [`LfuSet::release`].
+    pub fn pin(&mut self, slot: Slot) {
+        if (slot as usize) < self.pinned.len() {
+            self.pinned[slot as usize] = true;
+        }
+    }
+
+    /// Drop every pin, ending a batch.
+    pub fn release(&mut self) {
+        self.pinned.iter_mut().for_each(|p| *p = false);
     }
 
     /// Increment, halving every count if that would saturate.
@@ -402,6 +440,24 @@ impl CacheSet {
         match self {
             CacheSet::Lru(s) => s.contains(e),
             CacheSet::Lfu(s) => s.contains(e),
+        }
+    }
+
+    /// Protect a slot from eviction for the rest of this batch.
+    ///
+    /// LRU does not need it -- an expert admitted during the batch is by
+    /// construction the most recently used, so it is the last candidate
+    /// -- but the call is accepted for both so callers need no branch.
+    pub fn pin(&mut self, slot: Slot) {
+        if let CacheSet::Lfu(s) = self {
+            s.pin(slot)
+        }
+    }
+
+    /// End the batch, dropping every pin.
+    pub fn release(&mut self) {
+        if let CacheSet::Lfu(s) = self {
+            s.release()
         }
     }
 

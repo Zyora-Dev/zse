@@ -353,6 +353,55 @@ impl DeviceBuffer {
         &mut self.ptr as *mut CUdeviceptr as *mut c_void
     }
 
+    /// Read back `n` elements starting at a byte offset.
+    ///
+    /// For verification, not the hot path: this synchronises.
+    pub fn download_at<T: Copy + Default>(
+        &self,
+        offset: usize,
+        n: usize,
+    ) -> Result<Vec<T>, String> {
+        let bytes = n * core::mem::size_of::<T>();
+        if offset + bytes > self.len {
+            return Err(format!(
+                "read [{offset}, {}) exceeds buffer {}",
+                offset + bytes,
+                self.len
+            ));
+        }
+        let mut out = vec![T::default(); n];
+        // SAFETY: the bounds check above keeps the source inside the
+        // allocation, and out holds exactly `bytes`.
+        unsafe {
+            check(
+                cuMemcpyDtoH_v2(
+                    out.as_mut_ptr() as *mut c_void,
+                    self.ptr + offset as u64,
+                    bytes,
+                ),
+                "cuMemcpyDtoH",
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Device address of a sub-range, for a copy that targets part of a
+    /// buffer.
+    ///
+    /// Deliberately not a `DeviceBuffer`: that type frees on drop, so a
+    /// sub-range handle would free the whole allocation out from under
+    /// its owner the moment it went out of scope.
+    pub fn sub_ptr(&self, offset: usize, len: usize) -> Result<CUdeviceptr, String> {
+        if offset + len > self.len {
+            return Err(format!(
+                "range [{offset}, {}) exceeds buffer {}",
+                offset + len,
+                self.len
+            ));
+        }
+        Ok(self.ptr + offset as u64)
+    }
+
     /// As `as_arg` but through a shared reference.
     ///
     /// cuLaunchKernel reads the pointed-to value and does not write it, so
@@ -462,6 +511,12 @@ impl PinnedBuffer {
         unsafe { core::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) }
     }
 
+    /// The staged bytes, for verification.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr is a valid page-locked allocation of `len` bytes.
+        unsafe { core::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+
     pub fn as_ptr(&self) -> *const c_void {
         self.ptr
     }
@@ -478,6 +533,37 @@ impl Drop for PinnedBuffer {
 // threads. It is not Sync: concurrent writes would race like any buffer.
 unsafe impl Send for PinnedBuffer {}
 
+/// As [`copy_async`] but to a raw device address, for a copy into part
+/// of a larger allocation.
+///
+/// # Safety
+/// `dst` must name `bytes` of writable device memory that outlives the
+/// copy, and `src` must be pinned and untouched until it completes.
+pub unsafe fn copy_async_to(
+    dst: CUdeviceptr,
+    src: &PinnedBuffer,
+    bytes: usize,
+    stream: &Stream,
+    src_offset: usize,
+) -> Result<(), String> {
+    if src_offset + bytes > src.len() {
+        return Err(format!(
+            "copy of {bytes} at +{src_offset} exceeds src {}",
+            src.len()
+        ));
+    }
+    check(
+        cuMemcpyHtoDAsync_v2(
+            dst,
+            // SAFETY: the bounds check above keeps this inside src.
+            (src.as_ptr() as *const u8).add(src_offset) as *const c_void,
+            bytes,
+            stream.raw(),
+        ),
+        "cuMemcpyHtoDAsync",
+    )
+}
+
 /// Issue a host-to-device copy on `stream` without blocking the caller.
 ///
 /// # Safety
@@ -489,16 +575,25 @@ pub unsafe fn copy_async(
     src: &PinnedBuffer,
     bytes: usize,
     stream: &Stream,
+    src_offset: usize,
 ) -> Result<(), String> {
-    if bytes > dst.len() || bytes > src.len() {
+    if bytes > dst.len() {
+        return Err(format!("copy of {bytes} exceeds dst {}", dst.len()));
+    }
+    if src_offset + bytes > src.len() {
         return Err(format!(
-            "copy of {bytes} exceeds dst {} or src {}",
-            dst.len(),
+            "copy of {bytes} at +{src_offset} exceeds src {}",
             src.len()
         ));
     }
     check(
-        cuMemcpyHtoDAsync_v2(dst.ptr, src.as_ptr(), bytes, stream.raw()),
+        cuMemcpyHtoDAsync_v2(
+            dst.ptr,
+            // SAFETY: the bounds check above keeps this inside src.
+            (src.as_ptr() as *const u8).add(src_offset) as *const c_void,
+            bytes,
+            stream.raw(),
+        ),
         "cuMemcpyHtoDAsync",
     )
 }
@@ -539,6 +634,30 @@ impl Event {
             check(
                 cuStreamWaitEvent(stream.raw(), self.raw, 0),
                 "cuStreamWaitEvent",
+            )
+        }
+    }
+
+    /// Record this event on the null stream, where the decode kernels
+    /// run, so another stream can wait for them.
+    pub fn record_null(&self) -> Result<(), String> {
+        // SAFETY: raw is valid; a null handle names the default stream.
+        unsafe {
+            check(
+                cuEventRecord(self.raw, core::ptr::null_mut()),
+                "cuEventRecord(null)",
+            )
+        }
+    }
+
+    /// Queue the null stream to wait for this event.
+    pub fn wait_null(&self) -> Result<(), String> {
+        // SAFETY: raw is valid; a null stream handle names the default
+        // stream, and flag 0 is the default.
+        unsafe {
+            check(
+                cuStreamWaitEvent(core::ptr::null_mut(), self.raw, 0),
+                "cuStreamWaitEvent(null)",
             )
         }
     }

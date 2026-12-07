@@ -1,0 +1,487 @@
+//! Expert streaming: hold a fraction of the experts in VRAM, fetch the
+//! rest on demand.
+//!
+//! 96% of Qwen3-30B is experts, and a token touches 8 of 128 per layer --
+//! about 6%. Holding all of them costs 17.17 GB; holding a working set
+//! costs a fraction of that, and the model still runs.
+//!
+//! Three measurements shape this, all on an A100 80GB PCIe:
+//!
+//! * **Pinned staging is mandatory.** A copy from pinned memory overlaps
+//!   compute 98.6%; from pageable memory, 3.2%. See `test_overlap`.
+//! * **Submission costs 1.87 us.** One expert is nine disjoint slices, so
+//!   issuing them separately would cost 3.52 ms per token at 8 slots
+//!   against a 7.1 ms budget. The host gathers them into one block and
+//!   issues one DMA. See `test_dma_cost`.
+//! * **LFU beats LRU where it matters.** At 8 slots, 45.2% against 25.5%;
+//!   at 48 they converge and LRU edges ahead. See `zeru-cache`.
+//!
+//! The cache is per layer: a layer's experts are only live during that
+//! layer's op, so slots are not shared across layers. That also makes the
+//! in-flight hazard trivial -- with `slots >= n_active` a layer's misses
+//! can never evict an expert that same layer still needs.
+//!
+//! **The pool is projection-major, matching the artifact.** An
+//! expert-major layout (one slot holding gate/up/down back to back) was
+//! tried first and cannot work: the kernel derives both the weight and
+//! the scale address from a single `e_rows`, but a weight row is 1024
+//! bytes and a scale row is 64, so no single stride advances both by one
+//! expert. Laying the pool out the way the artifact already is keeps the
+//! kernel's arithmetic valid and unchanged -- and the kernel is the hot
+//! path, so it is the wrong place to absorb a host-side concern.
+//!
+//! Gathering still happens: the host packs an expert's nine slices into
+//! one pinned block and sends them as nine copies into their respective
+//! regions. That is nine submissions rather than one, but they are issued
+//! back to back from already-gathered memory, and the alternative costs
+//! the kernel.
+
+use crate::device::{copy_async_to, Device, DeviceBuffer, Event, PinnedBuffer, Stream};
+use zeru_cache::policy::{CacheSet, Lookup, Policy};
+use zeru_format::tape::ExpertEntry;
+
+/// How many experts are resident, and what that cost.
+#[derive(Default, Clone, Copy)]
+pub struct StreamStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes: u64,
+    /// Wall time spent gathering slices on the host.
+    pub gather_us: f64,
+    /// Wall time the host spent blocked waiting for transfers.
+    pub wait_us: f64,
+    /// Copies issued.
+    pub copies: u64,
+}
+
+impl StreamStats {
+    pub fn hit_rate(&self) -> f64 {
+        let n = self.hits + self.misses;
+        if n == 0 {
+            0.0
+        } else {
+            self.hits as f64 / n as f64
+        }
+    }
+}
+
+/// A pool of VRAM slots holding experts, fed by DMA from pinned staging.
+pub struct ExpertStream {
+    /// One cache set per layer.
+    sets: Vec<CacheSet>,
+    /// All slots for all layers, one allocation: layer-major, so
+    /// (layer, slot) is at (layer * slots + slot) * expert_bytes.
+    pool: DeviceBuffer,
+    /// Host staging, large enough for a whole layer's worst case so a
+    /// layer's misses never overwrite bytes still in flight.
+    staging: Vec<PinnedBuffer>,
+    /// Which staging buffer the next gather uses.
+    next_stage: usize,
+    /// Which layer last gathered into each staging buffer, so a reuse
+    /// waits on that layer's transfer rather than on a buffer index.
+    stage_owner: [Option<usize>; 2],
+    /// Signals that a layer's transfers have landed: one per layer.
+    ///
+    /// NOT one per staging buffer. `cuEventRecord` on an already-recorded
+    /// event moves it, so two events shared across 48 layers meant layer
+    /// 2's recording resolved the wait layer 0 had queued -- its kernels
+    /// could then run before its copies landed. That failed at exactly
+    /// layer 2, the first reuse, and produced output correct for three
+    /// tokens before drifting.
+    done: Vec<Event>,
+    /// Recorded on the compute stream before a fetch overwrites slots,
+    /// so the copy stream cannot outrun the kernels still reading them.
+    compute_drained: Event,
+    copy: Stream,
+    index: Vec<ExpertEntry>,
+    n_experts: usize,
+    slots: usize,
+    expert_bytes: usize,
+    /// Per-region byte length for one expert, in the fixed slice order
+    /// gate(w,s,b), up(w,s,b), down(w,s,b).
+    region_len: [u64; 9],
+    /// Where each region starts within one expert's worth of bytes,
+    /// before being scaled by the slot count.
+    region_base: [u64; 9],
+    /// The layer whose transfers [`ExpertStream::gate`] should wait on.
+    last_fetch: Option<usize>,
+    pub stats: StreamStats,
+}
+
+impl ExpertStream {
+    /// `slots` is the knob: experts resident per layer, out of
+    /// `n_experts`. VRAM cost is `slots * n_layers * expert_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        d: &Device,
+        index: Vec<ExpertEntry>,
+        n_layers: usize,
+        n_experts: usize,
+        n_active: usize,
+        slots: usize,
+        policy: Policy,
+    ) -> Result<Self, String> {
+        if index.len() != n_layers * n_experts {
+            return Err(format!(
+                "expert index has {} entries, expected {}",
+                index.len(),
+                n_layers * n_experts
+            ));
+        }
+        // With fewer slots than a layer activates, a layer's own misses
+        // would evict experts it still needs. Refuse rather than corrupt.
+        if slots < n_active {
+            return Err(format!(
+                "slots {slots} is below n_active {n_active}: a layer would evict its own experts"
+            ));
+        }
+        if slots > n_experts {
+            return Err(format!("slots {slots} exceeds n_experts {n_experts}"));
+        }
+
+        let expert_bytes = index[0].total_len() as usize;
+        if expert_bytes == 0 {
+            return Err("expert index records zero-length experts".into());
+        }
+        // Every expert must be the same size, or a slot cannot hold an
+        // arbitrary one.
+        if let Some((i, e)) = index
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.total_len() as usize != expert_bytes)
+        {
+            return Err(format!(
+                "expert {i} is {} bytes, expected {expert_bytes}",
+                e.total_len()
+            ));
+        }
+
+        // Region sizes come from the index itself, so the pool matches
+        // whatever the compiler laid down.
+        let mut region_len = [0u64; 9];
+        let mut region_base = [0u64; 9];
+        let mut acc = 0u64;
+        for (i, sl) in index[0].slices.iter().enumerate() {
+            region_base[i] = acc;
+            region_len[i] = sl.len;
+            acc += sl.len;
+        }
+
+        let pool = d.alloc(slots * n_layers * expert_bytes)?;
+        // Two staging buffers, each holding one layer's worst case, so
+        // the host can gather layer L+1 while layer L is still in flight.
+        let staging = (0..2)
+            .map(|_| d.alloc_pinned(n_active * expert_bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let done = (0..n_layers)
+            .map(|_| Event::new())
+            .collect::<Result<Vec<_>, _>>()?;
+        let compute_drained = Event::new()?;
+
+        Ok(ExpertStream {
+            sets: (0..n_layers)
+                .map(|_| CacheSet::new(policy, slots as u16, n_experts as u16))
+                .collect(),
+            pool,
+            staging,
+            next_stage: 0,
+            stage_owner: [None; 2],
+            done,
+            compute_drained,
+            copy: d.stream_nonblocking()?,
+            index,
+            n_experts,
+            slots,
+            expert_bytes,
+            region_len,
+            region_base,
+            last_fetch: None,
+            stats: StreamStats::default(),
+        })
+    }
+
+    pub fn expert_bytes(&self) -> usize {
+        self.expert_bytes
+    }
+    pub fn pool_bytes(&self) -> usize {
+        self.pool.len()
+    }
+    pub fn pool(&self) -> &DeviceBuffer {
+        &self.pool
+    }
+
+    /// Byte offset of region `r` of a (layer, slot) within the pool.
+    ///
+    /// Projection-major: the pool holds, for each layer, all slots'
+    /// gate weights, then all slots' gate scales, and so on -- the same
+    /// shape as the artifact, so the kernel's `expert * e_rows` indexing
+    /// addresses it unchanged with `expert` replaced by `slot`.
+    pub fn region_offset(&self, layer: usize, region: usize, slot: u16) -> u64 {
+        let layer_base = (layer * self.slots) as u64 * self.expert_bytes as u64;
+        layer_base + self.region_base[region] * self.slots as u64
+            + self.region_len[region] * slot as u64
+    }
+
+    /// Offset of region `r`'s base for a layer, which is what the kernel
+    /// is given in place of the artifact's own offset.
+    pub fn region_ptr(&self, layer: usize, region: usize) -> u64 {
+        let layer_base = (layer * self.slots) as u64 * self.expert_bytes as u64;
+        layer_base + self.region_base[region] * self.slots as u64
+    }
+
+    /// Make one layer's selected experts resident.
+    ///
+    /// Returns the slot each expert landed in, in the order given. Misses
+    /// are gathered on the host and sent as one DMA per expert on the copy
+    /// stream; the caller must call [`ExpertStream::gate`] on its compute
+    /// stream before using the slots.
+    pub fn fetch(
+        &mut self,
+        layer: usize,
+        experts: &[u32],
+        host_weights: &[u8],
+        out: &mut Vec<u16>,
+    ) -> Result<(), String> {
+        out.clear();
+        let stage_i = self.next_stage;
+        // The staging buffer being reused must have finished its previous
+        // transfer, or the gather below would overwrite bytes still being
+        // read by the DMA. That transfer belongs to whichever layer last
+        // used this buffer.
+        if let Some(prev) = self.stage_owner[stage_i] {
+            let t = std::time::Instant::now();
+            self.done[prev].sync()?;
+            self.stats.wait_us += t.elapsed().as_secs_f64() * 1e6;
+        }
+
+        // A slot about to be overwritten may still be under a kernel from
+        // an earlier layer or token: the gate event orders copy before
+        // compute, not compute before copy. Without this the copy stream
+        // can DMA into a slot the MoE kernels are reading, which shows up
+        // as output that is right for a few tokens and then drifts.
+        //
+        // Measured: correct at 64 slots and above where nothing is
+        // evicted, wrong from 48 down where evictions begin.
+        //
+        // The copy stream waits on the device for compute to drain, so
+        // the host still does not block.
+        self.compute_drained.record_null()?;
+        self.compute_drained.wait(&self.copy)?;
+
+        let mut staged = 0usize;
+        // Split the borrow: the gather writes into staging while reading
+        // self.index, and both live in self.
+        let (stage, index) = (&mut self.staging[stage_i], &self.index);
+        // (pool slot, staging slot, expert) -- the expert is carried so a
+        // diagnostic never has to re-derive the pairing, which is exactly
+        // what the first version of this check got wrong.
+        let mut pending: Vec<(u16, usize, u32)> = Vec::new();
+
+        for &e in experts {
+            let e16 = e as u16;
+            match self.sets[layer].access(e16) {
+                Lookup::Hit { slot } => {
+                    self.stats.hits += 1;
+                    // Pinned for the rest of this layer's batch: without
+                    // it a later miss can evict an expert admitted a
+                    // moment ago and reuse its slot, so two transfers
+                    // land on the same bytes.
+                    self.sets[layer].pin(slot);
+                    out.push(slot);
+                }
+                Lookup::Full => {
+                    return Err(format!(
+                        "layer {layer}: cache full with {} slots and {} active experts",
+                        self.slots,
+                        experts.len()
+                    ));
+                }
+                Lookup::Miss { slot, .. } => {
+                    self.stats.misses += 1;
+                    self.sets[layer].pin(slot);
+                    out.push(slot);
+
+                    // Gather the nine slices into one contiguous block.
+                    // This is what turns nine 1.87 us submissions into
+                    // one, and lifts the transfer from 12.96 GB/s to
+                    // 25.20.
+                    let t0 = std::time::Instant::now();
+                    let entry = &index[layer * self.n_experts + e as usize];
+                    let base = staged * self.expert_bytes;
+                    let mut w = 0usize;
+                    let dst = stage.as_mut_slice();
+                    for sl in entry.slices.iter().filter(|s| s.len > 0) {
+                        let (o, l) = (sl.offset as usize, sl.len as usize);
+                        if o + l > host_weights.len() {
+                            return Err(format!(
+                                "expert slice [{o}, {}) runs past the weights section",
+                                o + l
+                            ));
+                        }
+                        dst[base + w..base + w + l].copy_from_slice(&host_weights[o..o + l]);
+                        w += l;
+                    }
+                    self.stats.gather_us += t0.elapsed().as_secs_f64() * 1e6;
+                    self.stats.bytes += w as u64;
+                    pending.push((slot, staged, e));
+                    staged += 1;
+                }
+            }
+        }
+
+        // Send each region into its own place in the pool. Nine copies
+        // per expert, but issued back to back from memory the host has
+        // already gathered, so they cost submission rather than seeks.
+        if std::env::var("ZERU_STREAM_VERIFY").is_ok() {
+            // Does the staging buffer hold what the artifact holds?
+            // Separates a bad gather from a bad copy.
+            for &(_, st_slot, e) in &pending {
+                let entry = &self.index[layer * self.n_experts + e as usize];
+                let src = self.staging[stage_i].as_slice();
+                let mut w = st_slot * self.expert_bytes;
+                for sl in entry.slices.iter().filter(|s| s.len > 0) {
+                    let n = (sl.len as usize).min(256);
+                    let want = &host_weights[sl.offset as usize..][..n];
+                    if &src[w..w + n] != want {
+                        return Err(format!(
+                            "GATHER wrong: layer {layer} expert {e} stage slot {st_slot}"
+                        ));
+                    }
+                    w += sl.len as usize;
+                }
+            }
+        }
+
+        let pending_count = pending.len();
+        let pending_experts: Vec<u32> = pending.iter().map(|&(_, _, e)| e).collect();
+        let mut copies_issued = 0usize;
+        for (slot, stage_slot, _) in pending {
+            let mut src_off = stage_slot * self.expert_bytes;
+            for r in 0..9 {
+                let len = self.region_len[r] as usize;
+                if len == 0 {
+                    continue;
+                }
+                let dst = self
+                    .pool
+                    .sub_ptr(self.region_offset(layer, r, slot) as usize, len)?;
+                // SAFETY: staging is pinned and not rewritten until
+                // done[stage_i] is observed; the destination lies inside
+                // the pool by construction of region_offset.
+                unsafe {
+                    copy_async_to(dst, &self.staging[stage_i], len, &self.copy, src_off)?;
+                }
+                if std::env::var("ZERU_STREAM_VERIFY").is_ok() {
+                    // Read back this exact copy before issuing the next,
+                    // so a wrong destination is attributed to one call.
+                    self.copy.sync()?;
+                    let off = self.region_offset(layer, r, slot) as usize;
+                    let n = len.min(64);
+                    let got = self.pool.download_at::<u8>(off, n)?;
+                    let want = &self.staging[stage_i].as_slice()[src_off..src_off + n];
+                    if got != want {
+                        return Err(format!(
+                            "COPY wrong: layer {layer} slot {slot} region {r}: \
+dst +{off}, src +{src_off}, len {len}"
+                        ));
+                    }
+                }
+                src_off += len;
+                copies_issued += 1;
+                self.stats.copies += 1;
+            }
+        }
+        // The batch is complete: these slots may be evicted by a later
+        // token.
+        self.sets[layer].release();
+
+        self.done[layer].record(&self.copy)?;
+        self.stage_owner[stage_i] = Some(layer);
+        self.last_fetch = Some(layer);
+
+        if std::env::var("ZERU_STREAM_VERIFY").is_ok() {
+            eprintln!(
+                "  L{layer}: {} experts, {} missed, {} copies issued, stage {}",
+                experts.len(),
+                pending_count,
+                copies_issued,
+                stage_i
+            );
+        }
+
+        // Verify the pool holds what the artifact holds, for the experts
+        // just fetched. Reads back from the device and compares against
+        // the mapping, so a wrong address or a short copy is caught here
+        // rather than inferred from drifting output.
+        if std::env::var("ZERU_STREAM_VERIFY").is_ok() {
+            self.done[layer].sync()?;
+            for (i, &e) in experts.iter().enumerate() {
+                let slot = out[i];
+                let was_miss = pending_experts.contains(&e);
+                let entry = &self.index[layer * self.n_experts + e as usize];
+                for (r, sl) in entry.slices.iter().enumerate() {
+                    if sl.len == 0 {
+                        continue;
+                    }
+                    let n = (sl.len as usize).min(4096);
+                    let off = self.region_offset(layer, r, slot) as usize;
+                    let got = self.pool.download_at::<u8>(off, n)?;
+                    let want = &host_weights[sl.offset as usize..][..n];
+                    if got != want {
+                        let d = got.iter().zip(want).position(|(a, b)| a != b).unwrap();
+                        // Where did the bytes actually land? Scanning the
+                        // other slots of this region turns "wrong" into a
+                        // specific off-by-what.
+                        let mut found = String::from("no expert of this layer");
+                        for e2 in 0..self.n_experts {
+                            let s2 = &self.index[layer * self.n_experts + e2].slices[r];
+                            if s2.len == 0 {
+                                continue;
+                            }
+                            if host_weights[s2.offset as usize..][..n] == got[..] {
+                                found = format!("expert {e2}");
+                                break;
+                            }
+                        }
+                        return Err(format!(
+                            "layer {layer} expert {e} slot {slot} region {r} \
+({}): pool differs at byte {d} (got {:#04x}, want {:#04x}); \
+the slot actually holds {found}",
+                            if was_miss { "just copied" } else { "CACHE HIT" },
+                            got[d],
+                            want[d]
+                        ));
+                    }
+                }
+            }
+        }
+
+        if std::env::var("ZERU_STREAM_SYNC").is_ok() {
+            // Diagnostic only: a full barrier after every fetch.
+            self.done[layer].sync()?;
+        }
+        self.next_stage = (stage_i + 1) % self.staging.len();
+        Ok(())
+    }
+
+    /// Make `compute` wait for the transfers issued by the last
+    /// [`ExpertStream::fetch`].
+    ///
+    /// A device-side wait: the host does not block, which is what lets
+    /// the copy overlap the kernels queued before it.
+    pub fn gate(&self, compute: &Stream) -> Result<(), String> {
+        match self.last_fetch {
+            Some(l) => self.done[l].wait(compute),
+            None => Ok(()),
+        }
+    }
+
+    /// As [`ExpertStream::gate`] but for the null stream, which is where
+    /// the decode kernels run.
+    pub fn gate_null(&self) -> Result<(), String> {
+        match self.last_fetch {
+            Some(l) => self.done[l].wait_null(),
+            None => Ok(()),
+        }
+    }
+}

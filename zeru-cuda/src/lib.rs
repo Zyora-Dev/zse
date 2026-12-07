@@ -6,11 +6,13 @@
 pub mod artifact;
 pub mod device;
 pub mod model;
+pub mod stream;
 pub mod driver;
 
 pub use artifact::Artifact;
 pub use device::{
-    copy_async, Device, DeviceBuffer, Event, Function, Graph, Module, PinnedBuffer, Stream,
+    copy_async, copy_async_to, Device, DeviceBuffer, Event, Function, Graph, Module, PinnedBuffer, Stream,
     Timer,
 };
 pub use model::{AttnParams, ModelConfig, MoeParams, Q4Params};
+pub use stream::{ExpertStream, StreamStats};

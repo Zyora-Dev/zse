@@ -6,3 +6,5 @@ description = "CUDA backend. Driver API bound by hand, no crates."
 
 [dependencies]
 zeru-format = { path = "../zeru-format" }
+# For the eviction policies; measured on real traces, see its policy module.
+zeru-cache = { path = "../zeru-cache" }

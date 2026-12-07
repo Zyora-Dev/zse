@@ -33,6 +33,34 @@ struct OffMoe {
     e_rows: u32, d_rows: u32,
 }
 
+/// Offsets for the expert pool.
+///
+/// The pool mirrors the artifact's layout -- all slots' gate weights,
+/// then all slots' gate scales, and so on -- so the kernel's
+/// `expert * e_rows + row` arithmetic works unchanged with `expert`
+/// replaced by the slot id. Only the base addresses move.
+///
+/// An expert-major pool was tried first and cannot work: the kernel
+/// derives both weight and scale addresses from one `e_rows`, but a
+/// weight row is 1024 bytes and a scale row is 64, so no single stride
+/// advances both by one expert.
+fn pool_offsets(src: &OffMoe, es: &ExpertStream, layer: usize) -> OffMoe {
+    let mut o = *src;
+    // Slice order is fixed by the compiler: gate(w,s,b), up, down.
+    o.gw = es.region_ptr(layer, 0);
+    o.gs = es.region_ptr(layer, 1);
+    o.gb = es.region_ptr(layer, 2);
+    o.uw = es.region_ptr(layer, 3);
+    o.us = es.region_ptr(layer, 4);
+    o.ub = es.region_ptr(layer, 5);
+    o.dw = es.region_ptr(layer, 6);
+    o.ds = es.region_ptr(layer, 7);
+    o.db = es.region_ptr(layer, 8);
+    // e_rows and d_rows are rows-per-expert and are unchanged: the pool
+    // packs slots at exactly the stride the artifact packs experts.
+    o
+}
+
 fn q4(t: &TensorDesc, group: u32) -> OffQ4 {
     OffQ4 {
         w: t.data_offset, s: t.scales_offset, b: t.biases_offset,
@@ -239,6 +267,47 @@ fn main() {
     eprintln!("  tape: {} ops over {} tensors, {} layers bound",
               art.ops().len(), art.tensors().len(), layers.len());
 
+    // ZERU_SLOTS=<n> streams experts instead of holding all of them.
+    // The pool costs slots * n_layers * 2.654 MB on Qwen3; at 32 slots
+    // that is 4.08 GB against the 17.17 GB a resident model needs.
+    let stream_slots: Option<usize> = std::env::var("ZERU_SLOTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n: &usize| n > 0);
+    let cache_policy = std::env::var("ZERU_CACHE_POLICY")
+        .ok()
+        .and_then(|v| zeru_cache::policy::Policy::from_name(&v))
+        .unwrap_or(zeru_cache::policy::Policy::Lfu);
+
+    // The expert stream, when streaming is on. Built before the decode
+    // loop so its allocation failure is a startup error, not a stall.
+    let mut estream = match stream_slots {
+        Some(slots) if shape.n_experts > 0 => {
+            let idx = art.expert_index();
+            if idx.is_empty() {
+                eprintln!("ZERU_SLOTS set but this artifact has no expert index;");
+                eprintln!("recompile it with a current zeruc.");
+                std::process::exit(1);
+            }
+            let es = ExpertStream::new(
+                &d, idx, n_layers, shape.n_experts as usize, na, slots, cache_policy,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("expert stream: {e}");
+                std::process::exit(1)
+            });
+            eprintln!(
+                "  streaming: {slots}/{} experts resident, {:.2} GB pool ({:.0}% of weights), {:?}",
+                shape.n_experts,
+                es.pool_bytes() as f64 / 1e9,
+                es.pool_bytes() as f64 / art.header().weights.len as f64 * 100.0,
+                cache_policy
+            );
+            Some(es)
+        }
+        _ => None,
+    };
+
     let moff = d.load_module(PTX_OFF.as_bytes()).unwrap();
     let mmoe = d.load_module(PTX_MOE.as_bytes()).unwrap();
     let mdec = d.load_module(PTX_DEC.as_bytes()).unwrap();
@@ -342,6 +411,9 @@ fn main() {
         sel = d.upload(&[0u32]).unwrap();
         selw = d.upload(&[1.0f32]).unwrap();
     }
+
+    // Reused per layer so the fetch path allocates nothing.
+    let mut slotbuf: Vec<u16> = Vec::with_capacity(na);
 
     let trace_layers = std::env::var("ZERU_TRACE_LAYERS").is_ok();
     // ZERU_TRACE_ROUTING=<path> records the routing decisions in the
@@ -521,15 +593,57 @@ fn main() {
                 }
                 }
 
+                // Streaming: make this layer's experts resident, then
+                // point the kernel at the pool instead of the full
+                // weights. The selection is downloaded, which costs a
+                // sync -- the price of demand paging, and what the
+                // measured curve is of.
+                let mut om = l.moe;
+                if let Some(es) = estream.as_mut() {
+                    let ids: Vec<u32> = sel.download(na).unwrap();
+                    es.fetch(li, &ids, art.weights_host(), &mut slotbuf)
+                        .unwrap_or_else(|e| {
+                            eprintln!("expert fetch, layer {li}: {e}");
+                            std::process::exit(1)
+                        });
+                    // The gathered layout: each slot holds gate(w,s,b),
+                    // up(w,s,b), down(w,s,b) back to back, so the kernel
+                    // addresses it with e_rows = rows-per-expert and a
+                    // base of the slot itself.
+                    let sel_slots: Vec<u32> = slotbuf.iter().map(|&x| x as u32).collect();
+                    d.copy_in(&sel, &sel_slots).unwrap();
+                    // Every slot is at a fixed stride in the pool, so one
+                    // base plus the kernel's `expert * e_rows` indexing
+                    // lands on the right bytes only if the stride matches
+                    // e_rows. It does not -- the pool is gathered per
+                    // expert, not per projection -- so the offsets are
+                    // rebuilt per layer against slot 0 and the kernel is
+                    // given a per-slot stride instead.
+                    om = pool_offsets(&om, es, li);
+                    // The compute stream must not run the MoE kernels
+                    // until the transfers land. A device-side wait: the
+                    // host does not block.
+                    // Every kernel here launches on the null stream, so
+                    // that is what must wait for the transfers.
+                    es.gate_null().unwrap();
+                }
+
                 // Slots to run: k for MoE, exactly 1 for dense.
                 let slots = if is_dense { 1u32 } else { na as u32 };
-                let mut om = l.moe;
                 let mut gelu = dense_gelu as i32;
+                // Base: the expert pool when streaming, the full
+                // weights otherwise. Everything else about the launch is
+                // identical, which is the point of gathering into the
+                // same layout the kernels already read.
+                let moe_base = match estream.as_ref() {
+                    Some(es) => es.pool().ptr_arg(),
+                    None => art.weights().ptr_arg(),
+                };
                 f_gu.launch((ffn as u32, slots, 1),(moet,1,1),0, &mut [
-                    art.weights().ptr_arg(), xn.as_arg(), sel.as_arg(),
+                    moe_base, xn.as_arg(), sel.as_arg(),
                     acts.as_arg(), arg(&mut om), arg(&mut gelu)]).unwrap();
                 f_dn.launch(((dm as u32).div_ceil(2), slots, 1),(moet,1,1),0, &mut [
-                    art.weights().ptr_arg(), acts.as_arg(), sel.as_arg(),
+                    moe_base, acts.as_arg(), sel.as_arg(),
                     parts.as_arg(), arg(&mut om)]).unwrap();
                 // NOT fused with the following norm, unlike the attention
                 // residual above. The reduce runs on 8 blocks of
@@ -644,6 +758,20 @@ fn main() {
     let dt = t0.elapsed().as_secs_f64();
     eprintln!("\ngenerated {} tokens in {:.2}s = {:.1} tok/s",
               out_tokens.len(), dt, out_tokens.len() as f64 / dt);
+
+    if let Some(es) = estream.as_ref() {
+        let st = &es.stats;
+        let toks = step_us.len().max(1) as f64;
+        eprintln!(
+            "stream: {:.1}% hit, {:.2} GB moved, {:.0} copies/token, \
+gather {:.2} ms/token, host wait {:.2} ms/token",
+            st.hit_rate() * 100.0,
+            st.bytes as f64 / 1e9,
+            st.copies as f64 / toks,
+            st.gather_us / toks / 1e3,
+            st.wait_us / toks / 1e3
+        );
+    }
 
     // Decode-only rate and the latency spread one user actually sees.
     let mut srt = step_us.clone();

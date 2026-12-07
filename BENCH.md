@@ -3182,3 +3182,82 @@ page-aligned range so a fetch is one read. It is currently written as
 streamed on CUDA. Slicing works without it, since an ExpertStack has
 uniform stride and expert *e* is addressable arithmetically, but the
 gather has to be done by the host either way.
+
+---
+
+# Expert streaming runs, and the bottleneck is the host (2026-12-07)
+
+Qwen3-30B generates **identical tokens at every memory budget**, down to
+8 of 128 experts resident -- 1.02 GB of a 17.17 GB model.
+
+```
+reference:  549,220,16,198,422,8093,25,1698,549,220,16,198,422
+ 64 slots:  549,220,16,198,422,8093,25,1698,549,220,16,198,422
+ 32 slots:  549,220,16,198,422,8093,25,1698,549,220,16,198,422
+  8 slots:  549,220,16,198,422,8093,25,1698,549,220,16,198,422
+```
+
+## The curve
+
+| slots | pool | of 17.17 GB | tok/s | predicted | ratio |
+|---|---|---|---|---|---|
+| full | 17.17 GB | 100% | **132.5** | — | — |
+| 64 | 8.15 GB | 47% | 91.4 | 130.2 | 0.70x |
+| 48 | 6.12 GB | 36% | 79.8 | 123.7 | 0.65x |
+| 32 | 4.08 GB | 24% | 50.1 | 99.1 | 0.51x |
+| 24 | 3.06 GB | 18% | 34.2 | 76.4 | 0.45x |
+| 16 | 2.04 GB | 12% | 23.1 | 57.2 | 0.40x |
+| 8 | 1.02 GB | 6% | 13.3 | 38.9 | 0.34x |
+
+**The prediction was wrong, and in an instructive way.** `7.1 + (1-H) x 34`
+assumed the transfer was the cost. It is not:
+
+| 32 slots | |
+|---|---|
+| hit rate | 81.9% |
+| host wait for DMA | **0.05 ms/token** |
+| host gather | **8.13 ms/token** |
+| copies issued | 650/token |
+
+The DMA is **fully hidden** -- 0.05 ms of waiting against 7.1 ms of
+compute, exactly as `test_overlap` promised. What costs is `gather`: a
+single-threaded `memcpy` assembling nine slices per expert out of the
+mapping. At 8 slots it is 36.17 ms/token against a 7.1 ms compute
+budget, and throughput tracks it almost exactly.
+
+So the honest statement is that **streaming works and PCIe is not the
+limit** -- the limit is one CPU thread copying 19 to 75 GB per token's
+worth of slices. That is a solvable problem (`zeru-cache` already has a
+threaded read pool for exactly this), and it is a different problem from
+the one predicted.
+
+## Three bugs found getting here
+
+**Event reuse.** Two completion events shared across 48 layers:
+`cuEventRecord` on an already-recorded event moves it, so layer 2's
+recording resolved the wait layer 0 had queued. Failed at exactly layer
+2, the first reuse. One event per layer.
+
+**Expert-major pool.** The first layout gathered gate/up/down into one
+contiguous slot. It cannot work: the kernel derives both the weight and
+the scale address from a single `e_rows`, but a weight row is 1024 bytes
+and a scale row is 64, so no stride advances both by one expert. The
+pool is projection-major, matching the artifact, and the hot kernel is
+untouched.
+
+**A slot handed to two experts.** The one that mattered. A full LFU set
+evicts the lowest-count resident expert -- but an expert admitted a
+moment ago in the same batch also has count 1, so the set evicted an
+expert it had just loaded and reused its slot. The second transfer
+overwrote the first. Output stayed correct for three tokens and then
+drifted, which is why it took a byte-level verifier to find: the pool
+held expert 40 where expert 86 was expected.
+
+Slots are now pinned for the duration of a batch and released after, and
+`Lookup::Full` makes an over-subscribed set an error rather than silent
+corruption. The same discipline is mirrored in `hitrate`, so the
+measured policy is the one that runs.
+
+`ZERU_STREAM_VERIFY=1` keeps the byte-level check available: it compares
+every fetched expert against the artifact and names which expert a slot
+actually holds.

@@ -65,14 +65,22 @@ fn main() {
                     for &e in &experts[base..base + n_active] {
                         total += 1;
                         match sets[l].access(e) {
-                            Lookup::Hit { .. } => hits += 1,
-                            Lookup::Miss { evicted, .. } => {
+                            Lookup::Hit { slot } => {
+                                hits += 1;
+                                sets[l].pin(slot);
+                            }
+                            Lookup::Miss { slot, evicted } => {
+                                sets[l].pin(slot);
                                 if evicted.is_some() {
                                     evictions += 1;
                                 }
                             }
+                            Lookup::Full => {}
                         }
                     }
+                    // One token's experts are live together; the next
+                    // token may evict any of them.
+                    sets[l].release();
                 }
             }
             (

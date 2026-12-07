@@ -195,6 +195,13 @@ impl ExpertCache {
                     self.stats.hits.fetch_add(1, Ordering::Relaxed);
                     out.push(slot);
                 }
+                Lookup::Full => {
+                    // Every slot pinned: the caller's batch exceeds the
+                    // set. Skipping is the only safe action, and saying
+                    // so beats corrupting a slot.
+                    eprintln!("expert cache: layer {layer} is full, skipping expert {e}");
+                    continue;
+                }
                 Lookup::Miss { slot, evicted } => {
                     self.stats.misses.fetch_add(1, Ordering::Relaxed);
                     if evicted.is_some() {
@@ -252,6 +259,9 @@ impl ExpertCache {
                 continue;
             }
             match self.sets[layer].access(e) {
+                // Prefetch is speculative, so a full set simply means
+                // there is no room to speculate.
+                Lookup::Full => continue,
                 Lookup::Hit { .. } => already += 1,
                 Lookup::Miss { slot, .. } => {
                     self.stats.speculative.fetch_add(1, Ordering::Relaxed);

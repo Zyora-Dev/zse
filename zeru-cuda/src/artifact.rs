@@ -14,7 +14,7 @@ use crate::driver::*;
 use core::ffi::c_void;
 use zeru_format::header::Header;
 use zeru_format::plan::MemoryPlan;
-use zeru_format::tape::{Op, TapeHeader, TensorDesc, TensorId};
+use zeru_format::tape::{ExpertEntry, Op, TapeHeader, TensorDesc, TensorId};
 
 pub struct Artifact {
     base: *const u8,
@@ -165,6 +165,45 @@ impl Artifact {
     pub fn weights(&self) -> &DeviceBuffer { &self.weights }
     pub fn weights_mut(&mut self) -> &mut DeviceBuffer { &mut self.weights }
     pub fn file_len(&self) -> usize { self.len }
+
+    /// The mapped weights section on the host.
+    ///
+    /// Streaming gathers an expert's nine slices from here into pinned
+    /// staging before a single DMA. The mapping is read-only and lives as
+    /// long as the artifact, so handing out a slice is sound.
+    pub fn weights_host(&self) -> &[u8] {
+        // SAFETY: the mapping covers [base, base+len) and the weights
+        // section was validated to lie inside it when the header was
+        // parsed.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.base.add(self.header.weights.offset as usize),
+                self.header.weights.len as usize,
+            )
+        }
+    }
+
+    /// The per-expert byte ranges, empty when the artifact predates
+    /// indexing or the model is dense.
+    pub fn expert_index(&self) -> Vec<ExpertEntry> {
+        let sec = self.header.expert_index;
+        if sec.len == 0 {
+            return Vec::new();
+        }
+        let esz = core::mem::size_of::<ExpertEntry>();
+        let n = sec.len as usize / esz;
+        (0..n)
+            .map(|i| {
+                // SAFETY: the section lies inside the mapping and holds
+                // exactly n repr(C) ExpertEntry values.
+                unsafe {
+                    core::ptr::read_unaligned(
+                        self.base.add(sec.offset as usize + i * esz) as *const ExpertEntry,
+                    )
+                }
+            })
+            .collect()
+    }
 
     pub fn tensor(&self, id: TensorId) -> Option<&TensorDesc> {
         self.tensors.get(id as usize)
