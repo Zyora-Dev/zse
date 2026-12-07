@@ -87,6 +87,128 @@ extern "C" __global__ void rmsnorm(
 //
 // Non-traditional (NeoX) layout: pairs (i, i + head_dim/2).
 
+// RoPE across a batch: each sequence rotates by its OWN position.
+//
+// That is the whole difference from the single-sequence kernel and the
+// reason positions are a device array rather than a scalar -- in a
+// continuous batch the sequences are at different lengths by
+// construction, since they were admitted at different times.
+// Router top-k across a batch: one block per sequence.
+//
+// Each thread owns one expert, as in the single-sequence version --
+// launching fewer threads than experts silently drops the rest, which
+// produced correct output on OLMoE (64 experts) and wrong output on
+// Qwen3 (128) until it was caught. The caller must still launch at
+// least n_experts threads.
+extern "C" __global__ void router_topk_batch(
+    const float* __restrict__ logits,
+    unsigned int* __restrict__ out_experts,
+    float* __restrict__ out_weights,
+    unsigned int n_experts, unsigned int k, unsigned int norm_topk,
+    unsigned int batch)
+{
+    const unsigned int seq = blockIdx.x;
+    if (seq >= batch) return;
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    if (tcount < n_experts) {
+        // Poison rather than truncate: a silently short launch is far
+        // harder to find than an obviously wrong expert id.
+        if (tid == 0) {
+            for (unsigned int i = 0; i < k; ++i)
+                out_experts[(size_t)seq * k + i] = 0xffffffffu;
+        }
+        return;
+    }
+
+    const float* ls = logits + (size_t)seq * n_experts;
+
+    // Softmax over all experts, then pick the top k by scanning once
+    // per slot: k is 8 and n_experts 64-128, so this beats a sort and
+    // needs no shared staging.
+    __shared__ unsigned int chosen_i[32];
+    if (tid == 0) {
+        float mx = -INFINITY;
+        for (unsigned int i = 0; i < n_experts; ++i) mx = fmaxf(mx, ls[i]);
+        float sum = 0.0f;
+        for (unsigned int i = 0; i < n_experts; ++i) sum += __expf(ls[i] - mx);
+
+        float taken[32];
+        for (unsigned int s = 0; s < k; ++s) {
+            float best = -INFINITY;
+            unsigned int arg = 0;
+            for (unsigned int i = 0; i < n_experts; ++i) {
+                bool used = false;
+                for (unsigned int j = 0; j < s; ++j)
+                    if (chosen_i[j] == i) { used = true; break; }
+                if (!used && ls[i] > best) { best = ls[i]; arg = i; }
+            }
+            chosen_i[s] = arg;
+            taken[s] = __expf(best - mx) / sum;
+        }
+        float wsum = 0.0f;
+        for (unsigned int s = 0; s < k; ++s) wsum += taken[s];
+        for (unsigned int s = 0; s < k; ++s) {
+            out_experts[(size_t)seq * k + s] = chosen_i[s];
+            out_weights[(size_t)seq * k + s] =
+                norm_topk ? taken[s] / wsum : taken[s];
+        }
+    }
+}
+
+extern "C" __global__ void rope_batch(
+    __half* __restrict__ x, unsigned int n_heads, unsigned int head_dim,
+    const unsigned int* __restrict__ pos, float theta,
+    unsigned int batch, unsigned int stride)
+{
+    const unsigned int seq = blockIdx.y;
+    if (seq >= batch) return;
+    const unsigned int half_dim = head_dim >> 1;
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_heads * half_dim) return;
+
+    const unsigned int h = idx / half_dim, i = idx % half_dim;
+    const float freq = __powf(theta, -(float)(2*i) / (float)head_dim);
+    const float angle = (float)pos[seq] * freq;
+    float c, sn;
+    __sincosf(angle, &sn, &c);
+
+    __half* xs = x + (size_t)seq * stride;
+    const unsigned int base = h * head_dim;
+    const float a = __half2float(xs[base + i]);
+    const float b = __half2float(xs[base + i + half_dim]);
+    xs[base + i]            = __float2half(a*c - b*sn);
+    xs[base + i + half_dim] = __float2half(a*sn + b*c);
+}
+
+// Argmax per sequence: one block each, so a batch samples in one launch.
+extern "C" __global__ void argmax_batch(
+    const float* __restrict__ logits, unsigned int n,
+    unsigned int* __restrict__ out, unsigned int batch)
+{
+    const unsigned int seq = blockIdx.x;
+    if (seq >= batch) return;
+    const float* ls = logits + (size_t)seq * n;
+    const unsigned int tid = threadIdx.x, t = blockDim.x;
+
+    float best = -INFINITY;
+    unsigned int arg = 0;
+    for (unsigned int i = tid; i < n; i += t) {
+        if (ls[i] > best) { best = ls[i]; arg = i; }
+    }
+    __shared__ float sv[1024];
+    __shared__ unsigned int si[1024];
+    sv[tid] = best; si[tid] = arg;
+    __syncthreads();
+    for (unsigned int s = t >> 1; s > 0; s >>= 1) {
+        if (tid < s && sv[tid + s] > sv[tid]) {
+            sv[tid] = sv[tid + s];
+            si[tid] = si[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) out[seq] = si[0];
+}
+
 extern "C" __global__ void rope_inplace(
     __half* __restrict__ x, unsigned int n_heads, unsigned int head_dim,
     const unsigned int* __restrict__ pos_ptr, float theta)

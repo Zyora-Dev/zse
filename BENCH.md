@@ -4216,3 +4216,54 @@ Stopping here is the honest call. Writing nine more kernels for a
 measured 1.35x, before anyone has asked this engine to serve concurrent
 traffic, would be building on a projection that the first measurement
 contradicted.
+
+## Part three: the batched kernels
+
+Twelve kernels now take a batch dimension, built for the property the
+measurement actually supports -- concurrency at bounded latency -- not
+for the 3-5x that turned out not to exist.
+
+| kernel | grid | what differs per sequence |
+|---|---|---|
+| `embed_lookup_batch` | (col, seq) | its token |
+| `scale_embed_batch` | (col, seq) | — |
+| `rmsnorm_batch` | (seq) | its activations |
+| `accum_rmsnorm_batch` | (seq) | its residual |
+| `q4_matvec_batch_h` | (row, seq) | its activations; the weight row is shared |
+| `rope_batch` | (idx, seq) | **its position** |
+| `paged_attention_batch` | (head, chunk, seq) | **its block table and length** |
+| `attention_merge_batch` | (head, seq) | its partials |
+| `moe_gate_up_batch` | (row, slot, seq) | **its experts** |
+| `moe_down_batch` | (row, slot, seq) | its experts |
+| `moe_reduce_batch` | (row, seq) | its routing weights |
+| `router_topk_batch` | (seq) | its logits |
+| `argmax_batch` | (seq) | its logits |
+
+The three in bold are where a batch is not simply "more rows". RoPE
+rotates each sequence by its own position; attention reads each
+sequence's own pages and stops at its own length; the MoE routes each
+sequence to its own experts, which is why batching helps an MoE model
+less than a dense one -- the weight read is shared only where two
+sequences happen to pick the same expert.
+
+## Checked against the kernels they replace
+
+Every batched kernel is a rewrite of one that already produces correct
+output on five models, so the cheapest way to trust it is to run both
+over the same data:
+
+```
+  q4_matvec       2560 values  IDENTICAL
+  rmsnorm        10240 values  IDENTICAL
+```
+
+Bit-identical, not approximately equal. That check has to pass before
+the decode loop changes, because a batching bug there would look like a
+model bug.
+
+Two things the writing caught: the batched attention kernels were
+placed above the macro that sizes their accumulators and did not
+compile, and the batched router allocated 8 KB of shared memory it
+never read, which would have cost occupancy for nothing.
+
+All five models still emit identical tokens with the new PTX linked in.

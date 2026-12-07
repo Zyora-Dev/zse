@@ -739,6 +739,299 @@ extern "C" __global__ void attention_merge_fast(
 // `blockIdx.y` is the sequence. Activations and outputs are strided by
 // `p.batch_stride` elements, so a caller with one sequence passes
 // batch=1 and gets the original kernel's behaviour.
+
+// ---------------------------------------------------------------------
+// Batched variants.
+//
+// Built for concurrency rather than throughput: a measured 1.35x at
+// batch 32 on the matvec, which is occupancy rather than amortised
+// launches. What batching buys a server is that one GPU serves many
+// users at bounded latency, and that a finished sequence frees its slot
+// immediately instead of the batch waiting for its slowest member.
+//
+// Convention throughout: `blockIdx.y` (or the high bits of a flat index)
+// is the sequence, and every per-token buffer is strided by its own
+// element count. A caller with one sequence passes batch = 1 and gets
+// the single-sequence behaviour exactly.
+// ---------------------------------------------------------------------
+
+// MoE gate/up across a batch. Grid is (ffn_row, slot, seq).
+//
+// Each sequence routes to its own experts, so `sel` is strided: the
+// selections for sequence s live at sel[s * n_active ..]. The weight
+// read is NOT shared across sequences unless they happen to pick the
+// same expert, which is why batching helps MoE less than it helps a
+// dense model.
+extern "C" __global__ void moe_gate_up_batch(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    const unsigned int* __restrict__ sel,
+    __half* __restrict__ acts,
+    OffMoe p,
+    int gelu,
+    unsigned int batch)
+{
+    const unsigned int row  = blockIdx.x;
+    const unsigned int slot = blockIdx.y;
+    const unsigned int seq  = blockIdx.z;
+    if (row >= p.ffn_dim || slot >= p.n_active || seq >= batch) return;
+
+    const unsigned int expert = sel[(size_t)seq * p.n_active + slot];
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.d_model >> 3;
+    const unsigned int groups_per_row = p.d_model / p.group_size;
+    const unsigned int words_per_group = p.group_size >> 3;
+
+    const size_t wrow = (size_t)expert * p.e_rows + row;
+    const unsigned int* wg =
+        reinterpret_cast<const unsigned int*>(weights + p.gw) + wrow*words_per_row;
+    const unsigned int* wu =
+        reinterpret_cast<const unsigned int*>(weights + p.uw) + wrow*words_per_row;
+    const __half* sg = reinterpret_cast<const __half*>(weights + p.gs) + wrow*groups_per_row;
+    const __half* bg = reinterpret_cast<const __half*>(weights + p.gb) + wrow*groups_per_row;
+    const __half* su = reinterpret_cast<const __half*>(weights + p.us) + wrow*groups_per_row;
+    const __half* bu = reinterpret_cast<const __half*>(weights + p.ub) + wrow*groups_per_row;
+    const __half* xs = x + (size_t)seq * p.d_model;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        const __half* xp = xs + (v << 3);
+        acc_g += q4_dot8_off(wg[v], xp, __half2float(sg[g]), __half2float(bg[g]));
+        acc_u += q4_dot8_off(wu[v], xp, __half2float(su[g]), __half2float(bu[g]));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc_g += __shfl_down_sync(0xffffffff, acc_g, off);
+        acc_u += __shfl_down_sync(0xffffffff, acc_u, off);
+    }
+    __shared__ float gs_sh[32], us_sh[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) { gs_sh[warp] = acc_g; us_sh[warp] = acc_u; }
+    __syncthreads();
+    if (tid == 0) {
+        float tg = 0.0f, tu = 0.0f;
+        const unsigned int nw = (tcount + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) { tg += gs_sh[i]; tu += us_sh[i]; }
+        acts[((size_t)seq * p.n_active + slot) * p.ffn_dim + row] =
+            __float2half(ffn_act(tg, gelu) * tu);
+    }
+}
+
+// MoE down projection across a batch, two rows per block as the
+// single-sequence version does.
+extern "C" __global__ void moe_down_batch(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ acts,
+    const unsigned int* __restrict__ sel,
+    float* __restrict__ partials,
+    OffMoe p,
+    unsigned int batch)
+{
+    const unsigned int row0 = blockIdx.x * 2;
+    const unsigned int slot = blockIdx.y;
+    const unsigned int seq  = blockIdx.z;
+    if (row0 >= p.d_model || slot >= p.n_active || seq >= batch) return;
+
+    const unsigned int expert = sel[(size_t)seq * p.n_active + slot];
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.ffn_dim >> 3;
+    const unsigned int groups_per_row = p.ffn_dim / p.group_size;
+    const unsigned int words_per_group = p.group_size >> 3;
+
+    const unsigned int* wbase = reinterpret_cast<const unsigned int*>(weights + p.dw);
+    const __half* sbase = reinterpret_cast<const __half*>(weights + p.ds);
+    const __half* bbase = reinterpret_cast<const __half*>(weights + p.db);
+    const __half* a = acts + ((size_t)seq * p.n_active + slot) * p.ffn_dim;
+
+    __shared__ float sh[2][32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    const unsigned int nw = (tcount + 31) >> 5;
+
+    #pragma unroll
+    for (unsigned int k = 0; k < 2; ++k) {
+        const unsigned int row = row0 + k;
+        if (row >= p.d_model) break;
+        const size_t wrow = (size_t)expert * p.d_rows + row;
+        const unsigned int* wd = wbase + wrow * words_per_row;
+        const __half* sd = sbase + wrow * groups_per_row;
+        const __half* bd = bbase + wrow * groups_per_row;
+
+        float acc = 0.0f;
+        for (unsigned int v = tid; v < words_per_row; v += tcount) {
+            const unsigned int g = v / words_per_group;
+            acc += q4_dot8_off(wd[v], a + (v << 3),
+                               __half2float(sd[g]), __half2float(bd[g]));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc += __shfl_down_sync(0xffffffff, acc, off);
+        if (lane == 0) sh[k][warp] = acc;
+    }
+    __syncthreads();
+    if (tid < 2) {
+        const unsigned int row = row0 + tid;
+        if (row < p.d_model) {
+            float t = 0.0f;
+            for (unsigned int i = 0; i < nw; ++i) t += sh[tid][i];
+            partials[((size_t)seq * p.n_active + slot) * p.d_model + row] = t;
+        }
+    }
+}
+
+// Weighted sum of a sequence's expert outputs into its residual.
+extern "C" __global__ void moe_reduce_batch(
+    const float* __restrict__ partials,
+    const float* __restrict__ wts,
+    __half* __restrict__ residual,
+    unsigned int d_model,
+    unsigned int n_active,
+    unsigned int batch)
+{
+    const unsigned int seq = blockIdx.y;
+    if (seq >= batch) return;
+    const unsigned int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= d_model) return;
+
+    float total = 0.0f;
+    for (unsigned int s = 0; s < n_active; ++s) {
+        total += wts[(size_t)seq * n_active + s]
+               * partials[((size_t)seq * n_active + s) * d_model + row];
+    }
+    const size_t o = (size_t)seq * d_model + row;
+    residual[o] = __float2half(__half2float(residual[o]) + total);
+}
+
+extern "C" __global__ void embed_lookup_batch(
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    OffQ4 p,
+    const unsigned int* __restrict__ tokens,
+    unsigned int batch)
+{
+    const unsigned int seq = blockIdx.y;
+    if (seq >= batch) return;
+    const unsigned int token = tokens[seq];
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.cols) return;
+
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int* w = reinterpret_cast<const unsigned int*>(weights + p.w);
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s);
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b);
+
+    const unsigned int word = w[(size_t)token * words_per_row + (i >> 3)];
+    const unsigned int nib = (word >> ((i & 7) * 4)) & 0xf;
+    const unsigned int g = i / p.group;
+    const float sv = __half2float(sc[(size_t)token * groups_per_row + g]);
+    const float bv = __half2float(bi[(size_t)token * groups_per_row + g]);
+    out[(size_t)seq * p.cols + i] = __float2half(nib * sv + bv);
+}
+
+// Scale the embedding by sqrt(d_model), across a batch (Gemma).
+extern "C" __global__ void scale_embed_batch(
+    __half* __restrict__ x, unsigned int d, float mul, unsigned int batch)
+{
+    const unsigned int seq = blockIdx.y;
+    if (seq >= batch) return;
+    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+         i < d; i += gridDim.x * blockDim.x) {
+        const size_t o = (size_t)seq * d + i;
+        x[o] = __float2half(__half2float(x[o]) * mul);
+    }
+}
+
+// RMSNorm, one block per sequence.
+extern "C" __global__ void rmsnorm_batch(
+    const __half* __restrict__ x,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    unsigned long long w_off, unsigned int d, float eps,
+    unsigned int batch, int offset_one)
+{
+    const unsigned int seq = blockIdx.x;
+    if (seq >= batch) return;
+    const __half* weight = reinterpret_cast<const __half*>(weights + w_off);
+    const __half* xs = x + (size_t)seq * d;
+    __half* os = out + (size_t)seq * d;
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = __half2float(xs[i]);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, off);
+    __shared__ float partial[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    __shared__ float scale_sh;
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+    const float sc = scale_sh;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float w = offset_one ? (1.0f + __half2float(weight[i]))
+                                   : __half2float(weight[i]);
+        os[i] = __float2half(__half2float(xs[i]) * sc * w);
+    }
+}
+
+// Residual add fused with the norm of the result, per sequence.
+extern "C" __global__ void accum_rmsnorm_batch(
+    __half* __restrict__ residual,
+    const float* __restrict__ src,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    unsigned long long norm_w_off,
+    float w, unsigned int d, float eps,
+    unsigned int batch, int offset_one)
+{
+    const unsigned int seq = blockIdx.x;
+    if (seq >= batch) return;
+    const __half* nw = reinterpret_cast<const __half*>(weights + norm_w_off);
+    __half* rs = residual + (size_t)seq * d;
+    const float* ss = src + (size_t)seq * d;
+    __half* os = out + (size_t)seq * d;
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = fmaf(w, ss[i], __half2float(rs[i]));
+        rs[i] = __float2half(v);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, off);
+    __shared__ float partial[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    __shared__ float scale_sh;
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nwarp = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nwarp; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+    const float sc = scale_sh;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float ww = offset_one ? (1.0f + __half2float(nw[i]))
+                                    : __half2float(nw[i]);
+        os[i] = __float2half(__half2float(rs[i]) * sc * ww);
+    }
+}
+
 extern "C" __global__ void q4_matvec_batch_h(
     const unsigned char* __restrict__ weights,
     const __half* __restrict__ x,
@@ -1027,6 +1320,153 @@ extern "C" __global__ void rmsnorm_qk_whole_off(
 // More blocks compensate for the narrower ones: the launcher raises the
 // chunk count so the grid still fills 108 SMs.
 #define ATTN_DIMS_PER_THREAD 4
+
+// Paged attention across a batch.
+//
+// Each sequence indexes its own row of the block table and its own
+// length, which is what the whole page scheduler exists to make
+// possible: sequences admitted at different times are at different
+// positions, and their KV need not be contiguous.
+//
+// Grid is (head, chunk, seq). The KV pages are shared storage, so a
+// sequence reads only the pages its own table names.
+extern "C" __global__ void paged_attention_batch(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k_pages,
+    const __half* __restrict__ v_pages,
+    const unsigned int* __restrict__ block_tables,
+    float* __restrict__ part_acc,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    AttnFastParams p,
+    unsigned int n_chunks,
+    const unsigned int* __restrict__ lengths,
+    unsigned int batch,
+    unsigned int table_stride)
+{
+    const unsigned int head  = blockIdx.x;
+    const unsigned int chunk = blockIdx.y;
+    const unsigned int seq   = blockIdx.z;
+    if (head >= p.n_heads || chunk >= n_chunks || seq >= batch) return;
+
+    const unsigned int lane = threadIdx.x;
+    const unsigned int hd = p.head_dim;
+    const unsigned int dpt = hd >> 5;
+
+    const unsigned int len = lengths[seq];
+    const unsigned int first =
+        (p.window != 0 && len > p.window) ? (len - p.window) : 0u;
+    const unsigned int span = len - first;
+    const unsigned int per_chunk = (span + n_chunks - 1) / n_chunks;
+    const unsigned int start = first + chunk * per_chunk;
+    const unsigned int end = min(start + per_chunk, len);
+
+    const size_t pbase =
+        (((size_t)seq * p.n_heads + head) * n_chunks + chunk);
+    const size_t out_base = pbase * hd;
+
+    if (start >= end) {
+        for (unsigned int i = 0; i < dpt; ++i)
+            part_acc[out_base + lane * dpt + i] = 0.0f;
+        if (lane == 0) {
+            part_m[pbase] = -INFINITY;
+            part_l[pbase] = 0.0f;
+        }
+        return;
+    }
+
+    const unsigned int group = p.n_heads / p.n_kv_heads;
+    const unsigned int kv_head = head / group;
+    const unsigned int* table = block_tables + (size_t)seq * table_stride;
+    const __half* qs = q + (size_t)seq * p.n_heads * hd;
+
+    float qd[ATTN_DIMS_PER_THREAD];
+    float acc[ATTN_DIMS_PER_THREAD];
+    #pragma unroll
+    for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+        const unsigned int dd = lane * dpt + i;
+        qd[i] = (dd < hd) ? __half2float(qs[(size_t)head * hd + dd]) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m_i = -INFINITY, l_i = 0.0f;
+    for (unsigned int pos = start; pos < end; ++pos) {
+        const unsigned int page = table[pos / p.page_size];
+        const unsigned int slot = pos % p.page_size;
+        const size_t base =
+            (((size_t)page * p.page_size + slot) * p.n_kv_heads + kv_head) * hd;
+
+        float prod = 0.0f;
+        #pragma unroll
+        for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+            const unsigned int dd = lane * dpt + i;
+            if (dd < hd) prod = fmaf(qd[i], __half2float(k_pages[base + dd]), prod);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            prod += __shfl_xor_sync(0xffffffff, prod, off);
+
+        float dot = prod * p.scale;
+        if (p.softcap != 0.0f) dot = p.softcap * tanhf(dot / p.softcap);
+
+        const float m_new = fmaxf(m_i, dot);
+        const float corr = __expf(m_i - m_new);
+        const float w = __expf(dot - m_new);
+        #pragma unroll
+        for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+            const unsigned int dd = lane * dpt + i;
+            const float vv = (dd < hd) ? __half2float(v_pages[base + dd]) : 0.0f;
+            acc[i] = fmaf(acc[i], corr, w * vv);
+        }
+        l_i = fmaf(l_i, corr, w);
+        m_i = m_new;
+    }
+
+    #pragma unroll
+    for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+        const unsigned int dd = lane * dpt + i;
+        if (dd < hd) part_acc[out_base + dd] = acc[i];
+    }
+    if (lane == 0) {
+        part_m[pbase] = m_i;
+        part_l[pbase] = l_i;
+    }
+}
+
+// Merge the per-chunk partials, per sequence.
+extern "C" __global__ void attention_merge_batch(
+    const float* __restrict__ part_acc,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    __half* __restrict__ out,
+    AttnFastParams p,
+    unsigned int n_chunks,
+    unsigned int batch)
+{
+    const unsigned int head = blockIdx.x;
+    const unsigned int seq  = blockIdx.y;
+    const unsigned int d = threadIdx.x;
+    if (head >= p.n_heads || seq >= batch || d >= p.head_dim) return;
+    const unsigned int hd = p.head_dim;
+
+    float m_f = -INFINITY, l_f = 0.0f, acc = 0.0f;
+    for (unsigned int c = 0; c < n_chunks; ++c) {
+        const size_t pb = ((size_t)seq * p.n_heads + head) * n_chunks + c;
+        const float m_c = part_m[pb];
+        if (m_c == -INFINITY) continue;
+        const float l_c = part_l[pb];
+        const float v = part_acc[pb * hd + d];
+        const float m_new = fmaxf(m_f, m_c);
+        const float c_f = (m_f == -INFINITY) ? 0.0f : __expf(m_f - m_new);
+        const float c_c = __expf(m_c - m_new);
+        acc = fmaf(acc, c_f, v * c_c);
+        l_f = fmaf(l_f, c_f, l_c * c_c);
+        m_f = m_new;
+    }
+    const float inv = (l_f > 0.0f) ? (1.0f / l_f) : 0.0f;
+    out[((size_t)seq * p.n_heads + head) * hd + d] = __float2half(acc * inv);
+}
+
 
 extern "C" __global__ void paged_attention_warp(
     const __half* __restrict__ q,
