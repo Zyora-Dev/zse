@@ -612,11 +612,29 @@ fn main() {
             // the reference does and the difference is visible:
             // sqrt(2304) is 48.0 exactly here, but sqrt(3072) becomes
             // 55.5 rather than 55.4256.
+            if trace_layers && step + 1 == tokens.len() {
+                d.sync().unwrap();
+                let h: Vec<u16> = x.download(dm.min(256)).unwrap();
+                let r: f32 = (h.iter().map(|&v| {
+                    let f = half_to_f32(v);
+                    f * f
+                }).sum::<f32>() / h.len() as f32).sqrt();
+                eprintln!("    embed rms before scale: {r:.6}  (scale {embed_scale})");
+            }
             if scale_embeddings {
                 let mut dv = dm as u32;
                 let mut mul = embed_scale;
                 f_scale_embed.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0,
                     &mut [x.as_arg(), arg(&mut dv), arg(&mut mul)]).unwrap();
+                if trace_layers && step + 1 == tokens.len() {
+                    d.sync().unwrap();
+                    let h: Vec<u16> = x.download(dm.min(256)).unwrap();
+                    let r: f32 = (h.iter().map(|&v| {
+                        let f = half_to_f32(v);
+                        f * f
+                    }).sum::<f32>() / h.len() as f32).sqrt();
+                    eprintln!("    embed rms after scale:  {r:.6}");
+                }
             }
 
             for (li, l) in layers.iter().enumerate() {

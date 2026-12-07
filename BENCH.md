@@ -4029,3 +4029,66 @@ measurement rather than from the symptom.
 
 All four working models emit identical tokens: Qwen3, Qwen2.5, OLMoE
 and TinyLlama. 45 tests pass. 19 GB free.
+
+---
+
+# Gemma 2 generates English (2026-12-08)
+
+```
+prompt:  "In a"
+output:  " global context, it is a common, it is"
+```
+
+**200.7 tok/s** on gemma-2-2b-it-4bit. Five model families now run:
+Gemma 2, Qwen3-30B MoE, Qwen2.5, OLMoE and TinyLlama.
+
+## The bug was a flag that was never written
+
+The compiler detected sandwich norms correctly -- a debug print
+confirmed `model_type="gemma2" gemma_like=true pre_ffn_present=true
+sandwich=true` -- but `emit.rs` never wrote `SANDWICH_NORMS` or
+`ATTN_BIAS` into the header. `cargo fmt` had reflowed the flag
+expression across several lines, so an earlier edit that appended the
+two flags silently matched nothing.
+
+The artifact read `flags = 0x0f`: the four original flags set, the two
+new ones absent. The runtime therefore took the Llama path through a
+Gemma model, and every layer normed the wrong quantity.
+
+## What found it
+
+Not reading the code -- that had been consistent with working for an
+hour. Comparing measured magnitudes against arithmetic:
+
+| | measured | if `(1+w)` | if plain `w` |
+|---|---|---|---|
+| `xn` RMS after norm1 | **0.5065** | 1.2893 | **0.4923** |
+
+0.5065 against 0.4923 says the norm applied plain `w`, so
+`norm_offset_one` was false at run time, so the flags were wrong. From
+there the header read directly, and `SANDWICH=False` with
+`pre_ffn_present=true` localised it to the write rather than the probe.
+
+The RMS tracer earned its place: the old one counted non-finite values,
+which is silent when everything is finite and wrong.
+
+## Four dead paths fixed on the way
+
+Each was recorded by the compiler and never applied by the runtime:
+`SCALE_EMBEDDINGS` (sqrt(d_model), bf16-rounded), `NORM_OFFSET_ONE`
+outside the sandwich path, `post_feedforward_layernorm` bound but never
+launched, and final-logit softcapping.
+
+## Five models, no regressions
+
+| | tok/s |
+|---|---|
+| Qwen2.5-0.5B | 426.3 |
+| OLMoE-1B-7B | 388.3 |
+| TinyLlama-1.1B | 371.9 |
+| **Gemma-2-2b** | **200.7** |
+| Qwen3-30B-A3B | 140.1 |
+
+Identical tokens on the four that already worked. Gemma costs one extra
+launch per layer, since its norms cannot fuse with the residual add.
+45 tests pass, 19 GB free -- Qwen3 never had to be deleted.

@@ -715,7 +715,12 @@ only the embedding may be full precision"
                     f::GELU_ACTIVATION
                 } else {
                     0
-                })
+                }) | (if b.attn_bias { f::ATTN_BIAS } else { 0 })
+                    | (if b.sandwich_norms {
+                        f::SANDWICH_NORMS
+                    } else {
+                        0
+                    })
             },
             _reserved: [0u8; 20],
         };
