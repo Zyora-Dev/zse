@@ -3114,3 +3114,71 @@ Still a prediction: it assumes a miss costs a full serial transfer and
 gives no credit for the prefetch window, and it ignores per-transfer
 latency. The point of wiring the cache is to replace these with measured
 numbers.
+
+---
+
+# Per-transfer cost, and why experts must be gathered (2026-12-07)
+
+Before wiring the copy path, two facts about the artifact that decide
+its shape.
+
+## One expert is nine disjoint regions, not one
+
+An `ExpertStack` tensor holds all 128 experts of one projection for one
+layer, but weights, scales and biases are each their own contiguous
+region. Arithmetic reproduces `inspect` exactly:
+
+| per expert, one projection | |
+|---|---|
+| weights | 0.786 MB |
+| scales | 0.049 MB |
+| biases | 0.049 MB |
+| **total** | **0.885 MB** |
+
+x128 experts gives 100.7 / 6.3 / 6.3 MB, which is what `inspect`
+reports. So fetching one expert means **3 projections x 3 parts = 9
+slices**, at three different strides.
+
+## Submission costs 1.87 us per copy
+
+Measured on the A100, issuing copies of decreasing size until only the
+fixed cost remains:
+
+| transfer | bytes | us | GB/s |
+|---|---|---|---|
+| scales/biases slice | 49 KB | 3.79 | 12.96 |
+| one projection's weights | 786 KB | 31.35 | 25.08 |
+| one expert, gathered | 885 KB | 35.12 | **25.20** |
+| nine experts, gathered | 8 MB | 302.61 | **26.44** |
+| **fixed cost** | 16 B | **1.87** | — |
+
+Small transfers do not reach PCIe speed: a 49 KB slice runs at 12.96
+GB/s against 26.44 for an 8 MB one. Half the time on a scales slice is
+submission.
+
+## Which decides the design
+
+At the measured miss rates, issuing nine copies per expert against
+gathering them into one:
+
+| slots | miss/token | 9 copies each | gathered |
+|---|---|---|---|
+| 8 | 209.7 | **3.52 ms** | 0.39 ms |
+| 16 | 115.8 | 1.94 ms | 0.22 ms |
+| 24 | 65.1 | 1.09 ms | 0.12 ms |
+| 32 | 30.8 | 0.52 ms | 0.06 ms |
+
+A token takes 7.1 ms resident. At 8 slots the naive form spends **3.52
+ms of pure submission** -- half the budget, before a byte moves. Gathered
+it is 0.39 ms.
+
+So the host stages an expert's nine slices into one pinned block and
+issues a single DMA. That also buys the bandwidth difference: 25.20 GB/s
+for a gathered expert against 12.96 for its scales alone.
+
+**This is why `expert_index` exists in the format** -- a per-expert
+page-aligned range so a fetch is one read. It is currently written as
+`{offset: 0, len: 0}`: the compiler never populated it, because nothing
+streamed on CUDA. Slicing works without it, since an ExpertStack has
+uniform stride and expert *e* is addressable arithmetically, but the
+gather has to be done by the host either way.
