@@ -1161,6 +1161,23 @@ extern "C" __global__ void accum_rmsnorm(
 // The same `post_attention_layernorm` tensor drives both, which is why
 // the artifact carries a flag: the names cannot tell them apart, and
 // reading one as the other produces fluent nonsense.
+// Gemma 2 caps the final logits: x/c -> tanh -> x*c.
+//
+// The cap is strictly monotone, so it cannot reorder logits and greedy
+// decoding is unaffected -- verified across the real cap of 30.0. It
+// changes the distribution a sampler sees, though, so it is applied
+// rather than skipped: a temperature or top-p sampler added later would
+// otherwise read uncapped logits and draw from the wrong distribution.
+extern "C" __global__ void softcap_logits(
+    float* __restrict__ logits, unsigned int n, float cap)
+{
+    if (cap == 0.0f) return;
+    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += gridDim.x * blockDim.x) {
+        logits[i] = cap * tanhf(logits[i] / cap);
+    }
+}
+
 extern "C" __global__ void norm_then_accum(
     __half* __restrict__ residual,
     const float* __restrict__ src,

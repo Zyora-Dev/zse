@@ -66,6 +66,20 @@ fn pool_offsets(src: &OffMoe, es: &ExpertStream, layer: usize) -> OffMoe {
 }
 
 /// Attach a bias offset to a projection, if the model has one.
+/// f16 bits to f32, for diagnostics.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    if exp == 0 {
+        return f32::from_bits(sign) + (man as f32) * 5.960_464_5e-8;
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (man << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
+}
+
 fn with_bias(mut p: OffQ4, bias: Option<u64>) -> OffQ4 {
     if let Some(b) = bias {
         p.bias = b;
@@ -130,13 +144,7 @@ fn main() {
     // a true description and each backend states its own limits.
     let unsupported = |h: &zeru_format::header::Header| -> Option<String> {
         use zeru_format::header::flags as f;
-        let _ = f::SANDWICH_NORMS;
-        // Sliding window, attention softcapping and sandwich norms are
-        // implemented. The final-logit cap is not: it belongs after the
-        // lm_head, where the sampler reads logits directly.
-        if h.shape.final_softcap != 0.0 {
-            return Some("final-logit softcapping (Gemma 2)".into());
-        }
+        let _ = (f::SANDWICH_NORMS, h);
         None
     };
     eprintln!("device: {}", d.name());
@@ -400,6 +408,8 @@ fn main() {
     let f_embed_f16 = moff.function("embed_lookup_f16").unwrap();
     let f_map = moff.function("map_experts_to_slots").unwrap();
     let f_norm_accum = moff.function("norm_then_accum").unwrap();
+    let f_softcap = moff.function("softcap_logits").unwrap();
+    let f_scale_embed = moff.function("scale_embed").unwrap();
     // Gemma's RMSNorm multiplies by (1 + w); every other family by w.
     let f_norm1 = moff.function("rmsnorm_off1").unwrap();
     let f_bases = moff.function("resolve_expert_bases").unwrap();
@@ -511,6 +521,18 @@ fn main() {
 
     // Reused per layer so the fetch path allocates nothing.
     let sandwich = h.flags & zeru_format::header::flags::SANDWICH_NORMS != 0;
+    let scale_embeddings =
+        h.flags & zeru_format::header::flags::SCALE_EMBEDDINGS != 0;
+    // bf16 has 8 exponent and 7 mantissa bits: round-to-nearest-even on
+    // the top 16 bits of the f32. The reference computes the scalar in
+    // f32 then casts it to the weight dtype, so matching it means
+    // rounding here too.
+    let embed_scale = {
+        let v = (dm as f32).sqrt();
+        let b = v.to_bits();
+        let lsb = (b >> 16) & 1;
+        f32::from_bits((b + 0x7fff + lsb) & 0xffff_0000)
+    };
     let norm_offset_one =
         h.flags & zeru_format::header::flags::NORM_OFFSET_ONE != 0;
     let mut slotbuf: Vec<u16> = Vec::with_capacity(na);
@@ -585,6 +607,18 @@ fn main() {
                     .unwrap();
             }
 
+            // Gemma multiplies the embedding by sqrt(d_model). The
+            // constant is rounded to bf16 first, because that is what
+            // the reference does and the difference is visible:
+            // sqrt(2304) is 48.0 exactly here, but sqrt(3072) becomes
+            // 55.5 rather than 55.4256.
+            if scale_embeddings {
+                let mut dv = dm as u32;
+                let mut mul = embed_scale;
+                f_scale_embed.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0,
+                    &mut [x.as_arg(), arg(&mut dv), arg(&mut mul)]).unwrap();
+            }
+
             for (li, l) in layers.iter().enumerate() {
                 // Gemma 2 alternates windowed and full 1:1; Gemma 3 runs
                 // five windowed then one full. The last layer of each
@@ -598,7 +632,8 @@ fn main() {
                     shape.window
                 };
                 let mut n1 = l.norm1;
-                f_norm.launch((1,1,1),(256,1,1),0, &mut [
+                let fnm = if norm_offset_one { &f_norm1 } else { &f_norm };
+                fnm.launch((1,1,1),(256,1,1),0, &mut [
                     x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
                     arg(&mut n1), arg(&mut dmu), arg(&mut eps)]).unwrap();
 
@@ -865,9 +900,23 @@ fn main() {
                 // 12.35 us the two kernels cost separately.
                 let mut nparts = mpr;
                 if is_dense { nparts.n_active = 1; }
+                if sandwich {
+                    // Gemma 2/3 norm the FFN OUTPUT before adding it to
+                    // the residual, the same shape as the attention
+                    // side. `moe_reduce` sums the partials straight into
+                    // the residual, so the norm has to replace it here
+                    // rather than follow it.
+                    let mut post = l.post_ffn;
+                    let mut off1 = norm_offset_one as i32;
+                    f_norm_accum.launch((1,1,1),(256,1,1),0, &mut [
+                        x.as_arg(), parts.as_arg(), art.weights().ptr_arg(),
+                        arg(&mut post), arg(&mut dmu), arg(&mut eps),
+                        arg(&mut off1)]).unwrap();
+                } else {
                 f_rd.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
                     parts.as_arg(), selw.as_arg(), x.as_arg(),
                     arg(&mut nparts)]).unwrap();
+                }
 
                 if record_sel {
                     // Once per token, not per layer: this is the sync
@@ -876,6 +925,26 @@ fn main() {
                     prev_sel[li] = sel.download(na).unwrap();
                 }
 
+                if trace_layers && step + 1 == tokens.len() && li < 3 {
+                    d.sync().unwrap();
+                    let rms = |b: &DeviceBuffer, n: usize| -> f32 {
+                        let h: Vec<u16> = b.download(n).unwrap();
+                        let s: f32 = h
+                            .iter()
+                            .map(|&x| {
+                                let v = half_to_f32(x);
+                                v * v
+                            })
+                            .sum();
+                        (s / n as f32).sqrt()
+                    };
+                    eprintln!(
+                        "    L{li} rms: x {:.4} xn {:.4} ao {:.4}",
+                        rms(&x, dm.min(256)),
+                        rms(&xn, dm.min(256)),
+                        rms(&ao, qdim.min(256))
+                    );
+                }
                 if trace_layers && step + 1 == tokens.len() && li < 3 {
                     d.sync().unwrap();
                     let probe = |b: &DeviceBuffer, n: usize, name: &str| {
@@ -895,13 +964,23 @@ fn main() {
             }
 
             let mut fno = final_norm;
-            f_norm.launch((1,1,1),(256,1,1),0, &mut [
+            let fnm = if norm_offset_one { &f_norm1 } else { &f_norm };
+            fnm.launch((1,1,1),(256,1,1),0, &mut [
                 x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
                 arg(&mut fno), arg(&mut dmu), arg(&mut eps)]).unwrap();
             let mut ph = head;
             f_q4.launch((head.rows,1,1),(q4t,1,1),0, &mut [
                 art.weights().ptr_arg(), xn.as_arg(), logits.as_arg(),
                 arg(&mut ph)]).unwrap();
+            // Gemma 2's final-logit cap. Monotone, so argmax is
+            // unaffected, but applied anyway so a sampler added later
+            // reads the distribution the model was trained to produce.
+            if h.shape.final_softcap != 0.0 {
+                let mut nv = vocab as u32;
+                let mut cap = h.shape.final_softcap;
+                f_softcap.launch(((vocab as u32).div_ceil(256),1,1),(256,1,1),0,
+                    &mut [logits.as_arg(), arg(&mut nv), arg(&mut cap)]).unwrap();
+            }
             f_argmax.launch((1,1,1),(1024,1,1),0, &mut [
                 logits.as_arg(), ntok.as_arg(), arg(&mut vs)]).unwrap();
         }

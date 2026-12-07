@@ -3973,3 +3973,59 @@ checkpoint on the box.
 available here, and 22 GB of disk will not hold one beside Qwen3. The
 arithmetic is verified; the model is not. That distinction is worth
 keeping until a checkpoint confirms it.
+
+---
+
+# Gemma 2 on the box: compiles and runs, output still wrong (2026-12-08)
+
+Qwen3 did not have to be deleted. **gemma-2-2b-it-4bit is 1.4 GB**, so
+it fits beside everything else with 19 GB to spare, and it exercises
+every Gemma feature: sliding window 4096, attention cap 50.0, final cap
+30.0, sandwich norms, tied embeddings, GeLU.
+
+It compiles cleanly -- 26 layers, 184 ops, 78 Prefetch carriers (three
+per layer) -- and runs at 218 tok/s. The output is one token repeated,
+which is the last prompt token, so the model is echoing its input.
+
+## Four things fixed along the way
+
+Each was recorded by the compiler and never applied by the runtime:
+
+* **`SCALE_EMBEDDINGS` was dead.** Gemma multiplies the embedding by
+  `sqrt(d_model)`, rounded to bf16 first because the reference computes
+  the scalar in f32 and casts it to the weight dtype. For d_model 2304
+  that is exactly 48.0; for 3072 it is 55.5 rather than 55.4256.
+* **`NORM_OFFSET_ONE` reached only the sandwich path.** Gemma's RMSNorm
+  multiplies by `(1 + w)` everywhere -- norm1, the final norm, the
+  feedforward norms. Its weights are centred on zero, so reading them
+  the Llama way scales activations by roughly nothing.
+* **`post_feedforward_layernorm` was bound and never launched.** The
+  FFN output went into the residual unnormed, which is half a sandwich.
+* **Final-logit softcapping** is implemented. It is strictly monotone,
+  so greedy decoding is unaffected -- verified across the real cap of
+  30.0 -- but a sampler added later would otherwise read the wrong
+  distribution.
+
+## What the magnitudes say
+
+The tracer counted non-finite values, which says nothing when everything
+is finite and wrong. Printing RMS instead:
+
+| | L0 | L1 | L2 |
+|---|---|---|---|
+| Gemma 2, `x` | 1.7995 | 1.7891 | 1.7528 |
+| TinyLlama, `x` | 0.0097 | 0.0115 | 0.0155 |
+
+A working residual **grows** as layers add to it. Gemma's is flat and
+roughly 185x larger, so the sublayers are contributing almost nothing
+relative to it. That points at the residual being too large rather than
+the sublayers being broken, and `sqrt(2304) = 48` is suspiciously close
+to a factor applied where it should not be.
+
+Not resolved. Recorded here so the next session starts from the
+measurement rather than from the symptom.
+
+## No regression
+
+All four working models emit identical tokens: Qwen3, Qwen2.5, OLMoE
+and TinyLlama. 45 tests pass. 19 GB free.
