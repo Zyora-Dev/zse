@@ -106,6 +106,25 @@ fn canon(p: &str) -> String {
         .unwrap_or_else(|_| p.to_string())
 }
 
+/// Is a holder serving this artifact right now?
+///
+/// Planning needs this: when the weights are already in VRAM the cold
+/// start is 174 ms instead of 968, and that is a fact about the machine
+/// rather than a preference to be guessed at.
+pub fn holder_available(artifact: &str, device: i32) -> bool {
+    let Ok(mut s) = UnixStream::connect(socket_path(device)) else {
+        return false;
+    };
+    // The probe is the same GET the client sends; a holder with a
+    // different model answers ERR, which is the answer we want.
+    if writeln!(s, "GET {artifact}").is_err() {
+        return false;
+    }
+    let mut head = String::new();
+    BufReader::new(s).read_line(&mut head).ok();
+    head.starts_with("OK ")
+}
+
 /// Ask a holder for an artifact's weights.
 ///
 /// Returns `None` when no holder is running or it holds something else,

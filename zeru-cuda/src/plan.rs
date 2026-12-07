@@ -30,6 +30,8 @@ pub struct Machine {
     pub cores: usize,
     /// Free bytes on the volume holding the artifact.
     pub disk_free: u64,
+    /// A holder process is already serving this artifact on this device.
+    pub holder_running: bool,
 }
 
 impl Machine {
@@ -45,6 +47,7 @@ impl Machine {
                 .map(|n| n.get())
                 .unwrap_or(1),
             disk_free: disk_free(artifact),
+            holder_running: crate::ipc::holder_available(artifact, d.ordinal()),
         }
     }
 }
@@ -278,15 +281,33 @@ at most {k}"
         ));
     }
 
-    // 794 ms saved once against 8% of every token after.
-    let use_holder = restarts;
-    why.push(if use_holder {
-        "weight holder ON: restarts often, so 794 ms saved beats 8% per token"
-            .to_string()
+    // 794 ms saved once against 8% of every token after. But a holder
+    // that is ALREADY running changes the arithmetic: the weights are
+    // in VRAM whether this process uses them or not, so the only
+    // question left is whether to pay 8% for a 794 ms saving, and for a
+    // short run the answer is yes.
+    let use_holder = if m.holder_running {
+        why.push(
+            "weight holder ON: one is already serving this artifact, so the \
+weights are resident either way and the start costs 174 ms instead of 968"
+                .to_string(),
+        );
+        true
+    } else if restarts {
+        why.push(
+            "weight holder ON: restarts often, so 794 ms saved beats 8% per \
+token -- start `weightd` alongside"
+                .to_string(),
+        );
+        true
     } else {
-        "weight holder off: one long run, so 8% per token exceeds 794 ms once"
-            .to_string()
-    });
+        why.push(
+            "weight holder off: one long run, so 8% per token exceeds 794 ms \
+once"
+                .to_string(),
+        );
+        false
+    };
 
     if m.gpus > 1 {
         why.push(format!(
@@ -346,6 +367,7 @@ mod tests {
             host_ram: 400 << 30,
             cores,
             disk_free: 100 << 30,
+            holder_running: false,
         }
     }
 
@@ -398,7 +420,10 @@ mod tests {
         let p = plan(&qwen3(), &machine(1.0, 8, 1), false);
         assert!(p.refusal.is_some(), "1 GB cannot hold Qwen3");
         let r = p.refusal.unwrap();
-        assert!(r.contains("free"), "the reason must name the shortfall: {r}");
+        assert!(
+            r.contains("GB") && r.contains("per layer"),
+            "the reason must quantify the shortfall: {r}"
+        );
     }
 
     /// LFU wins where evictions are frequent, LRU where they are rare.
@@ -424,6 +449,23 @@ mod tests {
         // A small machine must not be over-subscribed either.
         let small = plan(&qwen3(), &machine(8.0, 2, 1), false);
         assert!(small.gather_threads <= 2);
+    }
+
+    /// A holder that is already serving changes the arithmetic: the
+    /// weights are resident either way, so the only question left is
+    /// whether to pay 8% for a 794 ms saving -- and for a short run that
+    /// is worth it.
+    #[test]
+    fn running_holder_is_used_even_for_a_single_run() {
+        let mut m = machine(80.0, 48, 1);
+        m.holder_running = true;
+        let p = plan(&qwen3(), &m, false);
+        assert!(p.use_holder, "a live holder must be used");
+        assert!(
+            p.why.iter().any(|w| w.contains("already serving")),
+            "the reason must say why: {:?}",
+            p.why
+        );
     }
 
     /// 794 ms saved once against 8% of every token after.

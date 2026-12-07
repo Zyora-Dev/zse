@@ -3733,3 +3733,28 @@ tool whose whole purpose is explanation is the same as being wrong.
 9 tests cover the thresholds, including that a dense model is refused
 rather than streamed, that slots never fall below `n_active`, and that
 the refusal names the shortfall.
+
+## The planner reads live headroom, including a running holder
+
+Two facts it now reads from the machine rather than from flags:
+
+**Free VRAM, not total.** With a holder occupying 17.17 GB the plan
+reports 48.8 GB free of 85.1 and sizes against the smaller number. A
+second engine on a busy card gets a different plan than the first on an
+idle one, which is the whole point of planning at run time.
+
+**A holder that is already serving.** Before this, a holder could be
+live and answering -- 182 ms cold start available -- while the plan
+still said "weight holder off", because it reasoned from a `--restarts`
+flag instead of from what was running. It now probes the socket:
+
+| state | decision |
+|---|---|
+| holder serving this artifact | **ON** -- resident either way, 174 ms instead of 968 |
+| no holder, `--restarts` | ON -- start `weightd` alongside |
+| no holder, single run | off -- 8% per token exceeds 794 ms once |
+
+The middle case is advice; the first is an observation. Distinguishing
+them matters because the arithmetic differs: when the weights are
+already in VRAM there is no 794 ms to save or spend, only the 8% to
+decide about, and for a short run that trade is worth taking.
