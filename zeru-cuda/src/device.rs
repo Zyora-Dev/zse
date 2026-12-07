@@ -121,6 +121,59 @@ impl Device {
         Ok(buf)
     }
 
+    /// Allocate page-locked host memory.
+    ///
+    /// Only a pinned buffer can be the source of a DMA that overlaps
+    /// compute. From pageable memory the driver stages through its own
+    /// internal pinned buffer and the copy serialises against the null
+    /// stream -- which is the difference between streaming experts in the
+    /// prefetch window and stalling the decode on every miss.
+    ///
+    /// Pinning is slow and constrains the OS's paging, so these are
+    /// allocated once and reused rather than per transfer.
+    pub fn alloc_pinned(&self, bytes: usize) -> Result<PinnedBuffer, String> {
+        if bytes == 0 {
+            return Err("zero-length pinned allocation".into());
+        }
+        let mut p: *mut c_void = core::ptr::null_mut();
+        // SAFETY: p is a valid out-param, bytes > 0. Flag 0 is a plain
+        // page-locked allocation with no mapping or write-combining.
+        unsafe { check(cuMemHostAlloc(&mut p, bytes, 0), "cuMemHostAlloc")? };
+        Ok(PinnedBuffer { ptr: p, len: bytes })
+    }
+
+    /// Copy into an existing buffer from ordinary pageable memory.
+    ///
+    /// Synchronous by nature: the driver must stage pageable memory
+    /// through its own pinned buffer, so this cannot overlap compute.
+    /// Used as the control that shows why [`Device::alloc_pinned`] is
+    /// required.
+    pub fn copy_in<T: Copy>(&self, dst: &DeviceBuffer, data: &[T]) -> Result<(), String> {
+        let bytes = core::mem::size_of_val(data);
+        if bytes > dst.len() {
+            return Err(format!("copy of {bytes} exceeds buffer {}", dst.len()));
+        }
+        // SAFETY: dst holds at least `bytes`; data is valid for that many.
+        unsafe {
+            check(
+                cuMemcpyHtoD_v2(dst.ptr, data.as_ptr() as *const c_void, bytes),
+                "cuMemcpyHtoD",
+            )
+        }
+    }
+
+    /// Create a stream for transfers or compute.
+    ///
+    /// `NON_BLOCKING` keeps this stream from implicitly synchronising with
+    /// the null stream, which is what lets a copy here overlap kernels
+    /// there.
+    pub fn stream_nonblocking(&self) -> Result<Stream, String> {
+        let mut st: CUstream = core::ptr::null_mut();
+        // SAFETY: st is a valid out-param. Flag 1 is CU_STREAM_NON_BLOCKING.
+        unsafe { check(cuStreamCreate(&mut st, 1), "cuStreamCreate")? };
+        Ok(Stream { raw: st })
+    }
+
     /// Create a stream for graph capture.
     pub fn stream(&self) -> Result<Stream, String> {
         let mut s: CUstream = core::ptr::null_mut();
@@ -378,3 +431,132 @@ impl Drop for Timer {
         }
     }
 }
+
+
+/// Page-locked host memory, freed on drop.
+///
+/// The source of every overlapping host-to-device copy. See
+/// [`Device::alloc_pinned`] for why pageable memory will not do.
+pub struct PinnedBuffer {
+    ptr: *mut c_void,
+    len: usize,
+}
+
+impl PinnedBuffer {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bytes, for a reader to fill before the copy is issued.
+    ///
+    /// # Safety
+    /// The caller must not hold this slice across a copy issued from this
+    /// buffer: the DMA reads the same memory, so overwriting it before the
+    /// copy completes sends whichever bytes won the race.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr is a valid page-locked allocation of exactly `len`
+        // bytes, owned by self, and `u8` has no alignment requirement.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) }
+    }
+
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr
+    }
+}
+
+impl Drop for PinnedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: ptr came from cuMemHostAlloc and is freed exactly once.
+        unsafe { cuMemFreeHost(self.ptr) };
+    }
+}
+
+// SAFETY: a pinned allocation is just memory; the handle may move between
+// threads. It is not Sync: concurrent writes would race like any buffer.
+unsafe impl Send for PinnedBuffer {}
+
+/// Issue a host-to-device copy on `stream` without blocking the caller.
+///
+/// # Safety
+/// `src` must be page-locked and remain untouched until the copy
+/// completes, and `dst` must have room for `bytes`. Completion is observed
+/// with an event, not by assuming the call returning means it is done.
+pub unsafe fn copy_async(
+    dst: &DeviceBuffer,
+    src: &PinnedBuffer,
+    bytes: usize,
+    stream: &Stream,
+) -> Result<(), String> {
+    if bytes > dst.len() || bytes > src.len() {
+        return Err(format!(
+            "copy of {bytes} exceeds dst {} or src {}",
+            dst.len(),
+            src.len()
+        ));
+    }
+    check(
+        cuMemcpyHtoDAsync_v2(dst.ptr, src.as_ptr(), bytes, stream.raw()),
+        "cuMemcpyHtoDAsync",
+    )
+}
+
+
+/// A marker recorded in one stream that another can wait on.
+///
+/// The point of the whole streaming path: a kernel on the compute stream
+/// waits for an expert's copy to land without the host blocking. Using
+/// `cuCtxSynchronize` instead would stall every stream and remove the
+/// overlap being bought.
+pub struct Event {
+    raw: *mut c_void,
+}
+
+impl Event {
+    /// `DISABLE_TIMING` -- this event gates work, it does not measure it,
+    /// and timing-capable events are more expensive to record.
+    pub fn new() -> Result<Event, String> {
+        let mut e: *mut c_void = core::ptr::null_mut();
+        // SAFETY: e is a valid out-param. Flag 2 is
+        // CU_EVENT_DISABLE_TIMING.
+        unsafe { check(cuEventCreate(&mut e, 2), "cuEventCreate")? };
+        Ok(Event { raw: e })
+    }
+
+    /// Record this event after everything so far queued on `stream`.
+    pub fn record(&self, stream: &Stream) -> Result<(), String> {
+        // SAFETY: both handles are valid and owned by the caller.
+        unsafe { check(cuEventRecord(self.raw, stream.raw()), "cuEventRecord") }
+    }
+
+    /// Queue `stream` to wait for this event. Returns immediately: the
+    /// wait happens on the device, not on this thread.
+    pub fn wait(&self, stream: &Stream) -> Result<(), String> {
+        // SAFETY: both handles are valid; flag 0 is the default.
+        unsafe {
+            check(
+                cuStreamWaitEvent(stream.raw(), self.raw, 0),
+                "cuStreamWaitEvent",
+            )
+        }
+    }
+
+    /// Block the calling thread until the event has been reached.
+    pub fn sync(&self) -> Result<(), String> {
+        // SAFETY: raw is a valid event handle.
+        unsafe { check(cuEventSynchronize(self.raw), "cuEventSynchronize") }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: raw came from cuEventCreate and is destroyed once.
+        unsafe { cuEventDestroy_v2(self.raw) };
+    }
+}
+
+// SAFETY: an event handle is an opaque driver object safe to move between
+// threads; the driver serialises access to it internally.
+unsafe impl Send for Event {}

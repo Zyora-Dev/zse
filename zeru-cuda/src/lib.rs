@@ -9,5 +9,8 @@ pub mod model;
 pub mod driver;
 
 pub use artifact::Artifact;
-pub use device::{Device, DeviceBuffer, Function, Graph, Module, Stream, Timer};
+pub use device::{
+    copy_async, Device, DeviceBuffer, Event, Function, Graph, Module, PinnedBuffer, Stream,
+    Timer,
+};
 pub use model::{AttnParams, ModelConfig, MoeParams, Q4Params};

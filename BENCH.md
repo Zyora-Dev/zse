@@ -2919,3 +2919,60 @@ refused -- an unquantised matmul weight needs a kernel we do not have.
 Dense unlocks Llama, Mistral, Qwen2-without-bias and Gemma 1 in
 principle. Gemma 2 and 3 need sandwich norms, sliding-window attention
 and softcapping before they can run at all.
+
+---
+
+# Pinned transfer overlaps compute; pageable does not (2026-12-07)
+
+Step one of expert streaming: prove a host-to-device copy can hide behind
+the prefetch window. If it cannot, every later point on the
+throughput-vs-memory curve would be blamed on PCIe when the real cause
+was the staging buffer.
+
+256 MB against 220 kernel launches on an A100 80GB PCIe:
+
+| source | bandwidth | hidden behind compute |
+|---|---|---|
+| **pinned** (`cuMemHostAlloc`) | **26.70 GB/s** | **98.6 / 99.0 / 100 %** |
+| pageable (`Vec<u8>`) | 18.10 GB/s | 3.2 / 4.0 / 1.9 % |
+
+Three runs each. Together with the kernel, the pinned copy costs
+**289.58 ms against 289.43 ms for the kernel alone** -- 10 ms of transfer
+for 0.15 ms of wall clock.
+
+**Pageable memory serialises.** The driver cannot DMA from pageable
+pages, so it stages through its own pinned buffer and the copy orders
+against the null stream. It is also 32% slower outright. 26.70 GB/s is
+close to the ~25 GB/s a PCIe Gen4 x16 link delivers in practice, so the
+pinned path is at the hardware limit, not a software one.
+
+Two details that decide the result, both easy to get wrong silently:
+
+* streams are created `NON_BLOCKING`, or they implicitly synchronise
+  with the null stream and serialise anyway
+* the staging buffer is allocated once and reused -- pinning is a slow
+  syscall and constrains the OS's paging
+
+## What it means for the curve
+
+A Qwen3 token reads 1.02 GB of expert weights. At 26.70 GB/s that is
+**38 ms**, against the 7.1 ms a token currently takes. So streaming every
+expert from host RAM on every token is roughly **5x slower** than holding
+them resident -- transfer, not compute, would set the pace.
+
+The prefetch window alone does not close that gap. What makes streaming
+viable is reuse: experts are selected per token, and a cache that keeps
+the hot ones resident turns most tokens into hits. The curve is therefore
+a measurement of the *cache*, not of PCIe, and this test exists so the
+difference is attributable.
+
+Four driver entry points were added: `cuMemHostAlloc`, `cuMemFreeHost`,
+`cuMemcpyHtoDAsync_v2`, `cuStreamWaitEvent`.
+
+**Correction to an earlier assumption:** the 140.6 tok/s decode path does
+*not* use CUDA graphs. `run.rs` issues 21 explicit launches per layer.
+Graphs exist in `device.rs` and commit `6eecf28` measured 144 -> 155
+tok/s, but that was the older hand-written generator, not the
+artifact-driven path. So dynamic prefetch has no graph capture to work
+around -- and the per-launch overhead graphs would remove is still being
+paid.

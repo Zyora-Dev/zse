@@ -50,6 +50,26 @@ extern "C" {
     pub fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult;
     pub fn cuMemcpyHtoD_v2(dst: CUdeviceptr, src: *const c_void, n: usize) -> CUresult;
     pub fn cuMemcpyDtoH_v2(dst: *mut c_void, src: CUdeviceptr, n: usize) -> CUresult;
+
+    // --- async host-to-device, for streaming weights ---
+    //
+    // `cuMemcpyHtoDAsync` only overlaps with compute when the host buffer
+    // is page-locked. From an ordinary `Vec<u8>` the driver cannot DMA
+    // directly: it stages through an internal pinned buffer and the copy
+    // serialises against the null stream, which silently halves the
+    // bandwidth and removes the overlap this whole path exists for.
+    //
+    // So the staging buffers are allocated with `cuMemHostAlloc` once at
+    // startup and reused, rather than per transfer -- pinning is a slow
+    // syscall that also constrains the OS's paging.
+    pub fn cuMemHostAlloc(pp: *mut *mut c_void, bytes: usize, flags: c_uint) -> CUresult;
+    pub fn cuMemFreeHost(p: *mut c_void) -> CUresult;
+    pub fn cuMemcpyHtoDAsync_v2(
+        dst: CUdeviceptr, src: *const c_void, n: usize, stream: CUstream) -> CUresult;
+    /// Make `stream` wait on `ev` without blocking the calling thread.
+    /// This is how a copy on the transfer stream gates a kernel on the
+    /// compute stream; `cuCtxSynchronize` would stall everything.
+    pub fn cuStreamWaitEvent(stream: CUstream, ev: *mut c_void, flags: c_uint) -> CUresult;
     pub fn cuMemsetD8_v2(dst: CUdeviceptr, value: u8, n: usize) -> CUresult;
     pub fn cuLaunchKernel(
         f: CUfunction,
