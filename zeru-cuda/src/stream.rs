@@ -37,6 +37,13 @@
 //! the kernel.
 
 use crate::device::{copy_async_to, Device, DeviceBuffer, Event, PinnedBuffer, Stream};
+use crate::gather::GatherPool;
+
+/// Below this many experts in a layer's batch, copy inline rather than
+/// waking the pool. Chosen from the miss rates: at 32 slots a layer
+/// misses 0.64 experts on average, and the hand-off cost exceeded the
+/// copy it saved.
+const GATHER_MIN_JOBS: usize = 3;
 use zeru_cache::policy::{CacheSet, Lookup, Policy};
 use zeru_format::tape::ExpertEntry;
 
@@ -93,6 +100,10 @@ pub struct ExpertStream {
     /// so the copy stream cannot outrun the kernels still reading them.
     compute_drained: Event,
     copy: Stream,
+    /// Parallel gather. Separate from `zeru-cache`'s read pool: that one
+    /// issues pread against a file, which is right for NVMe; here the
+    /// artifact is already mapped, so the work is memcpy.
+    gather: GatherPool,
     index: Vec<ExpertEntry>,
     n_experts: usize,
     slots: usize,
@@ -120,6 +131,7 @@ impl ExpertStream {
         n_active: usize,
         slots: usize,
         policy: Policy,
+        host_weights: &[u8],
     ) -> Result<Self, String> {
         if index.len() != n_layers * n_experts {
             return Err(format!(
@@ -173,6 +185,17 @@ impl ExpertStream {
         let staging = (0..2)
             .map(|_| d.alloc_pinned(n_active * expert_bytes))
             .collect::<Result<Vec<_>, _>>()?;
+        // One worker per core, capped: more threads than experts in a
+        // batch only adds wake-up cost. n_active is the batch size.
+        // A batch is one layer's misses, so it never exceeds n_active.
+        // More threads than that only adds wake-ups.
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(n_active.max(1));
+        // SAFETY: the mapping outlives the artifact, which outlives this.
+        let gather = unsafe { GatherPool::new(host_weights, threads) };
+
         let done = (0..n_layers)
             .map(|_| Event::new())
             .collect::<Result<Vec<_>, _>>()?;
@@ -189,6 +212,7 @@ impl ExpertStream {
             done,
             compute_drained,
             copy: d.stream_nonblocking()?,
+            gather,
             index,
             n_experts,
             slots,
@@ -198,6 +222,10 @@ impl ExpertStream {
             last_fetch: None,
             stats: StreamStats::default(),
         })
+    }
+
+    pub fn gather_threads(&self) -> usize {
+        self.gather.threads()
     }
 
     pub fn expert_bytes(&self) -> usize {
@@ -269,13 +297,12 @@ impl ExpertStream {
         self.compute_drained.wait(&self.copy)?;
 
         let mut staged = 0usize;
-        // Split the borrow: the gather writes into staging while reading
-        // self.index, and both live in self.
-        let (stage, index) = (&mut self.staging[stage_i], &self.index);
+        let index = &self.index;
         // (pool slot, staging slot, expert) -- the expert is carried so a
         // diagnostic never has to re-derive the pairing, which is exactly
         // what the first version of this check got wrong.
         let mut pending: Vec<(u16, usize, u32)> = Vec::new();
+        let mut jobs = Vec::with_capacity(experts.len());
 
         for &e in experts {
             let e16 = e as u16;
@@ -301,28 +328,30 @@ impl ExpertStream {
                     self.sets[layer].pin(slot);
                     out.push(slot);
 
-                    // Gather the nine slices into one contiguous block.
-                    // This is what turns nine 1.87 us submissions into
-                    // one, and lifts the transfer from 12.96 GB/s to
-                    // 25.20.
-                    let t0 = std::time::Instant::now();
+                    // Queue the copy rather than doing it here. One
+                    // thread memcpys 2.65 MB chunks at 2.32 GB/s on this
+                    // host, which made the gather the bottleneck of the
+                    // whole streaming path -- 8.13 ms/token at 32 slots
+                    // against 0.05 ms of waiting for the DMA. The slices
+                    // of different experts are independent and land in
+                    // disjoint staging ranges, so they parallelise
+                    // exactly.
                     let entry = &index[layer * self.n_experts + e as usize];
-                    let base = staged * self.expert_bytes;
-                    let mut w = 0usize;
-                    let dst = stage.as_mut_slice();
-                    for sl in entry.slices.iter().filter(|s| s.len > 0) {
-                        let (o, l) = (sl.offset as usize, sl.len as usize);
-                        if o + l > host_weights.len() {
+                    let mut slices = [(0u64, 0u64); 9];
+                    let mut total = 0u64;
+                    for (i, sl) in entry.slices.iter().enumerate() {
+                        if sl.offset + sl.len > host_weights.len() as u64 {
                             return Err(format!(
-                                "expert slice [{o}, {}) runs past the weights section",
-                                o + l
+                                "expert slice [{}, {}) runs past the weights section",
+                                sl.offset,
+                                sl.offset + sl.len
                             ));
                         }
-                        dst[base + w..base + w + l].copy_from_slice(&host_weights[o..o + l]);
-                        w += l;
+                        slices[i] = (sl.offset, sl.len);
+                        total += sl.len;
                     }
-                    self.stats.gather_us += t0.elapsed().as_secs_f64() * 1e6;
-                    self.stats.bytes += w as u64;
+                    jobs.push(GatherPool::job(slices, staged * self.expert_bytes));
+                    self.stats.bytes += total;
                     pending.push((slot, staged, e));
                     staged += 1;
                 }
@@ -332,6 +361,40 @@ impl ExpertStream {
         // Send each region into its own place in the pool. Nine copies
         // per expert, but issued back to back from memory the host has
         // already gathered, so they cost submission rather than seeks.
+        // All the copying for this layer.
+        //
+        // A layer misses at most `n_active` experts, and at useful cache
+        // sizes far fewer: 0.64 per layer at 32 slots. Waking a thread
+        // pool for a single 2.65 MB copy costs more than the copy --
+        // measured 8.13 -> 8.92 ms/token when every layer went through
+        // the pool. So small batches are copied inline and only larger
+        // ones pay for the hand-off.
+        if !jobs.is_empty() {
+            let t0 = std::time::Instant::now();
+            if jobs.len() < GATHER_MIN_JOBS {
+                let dst = self.staging[stage_i].as_mut_slice();
+                for j in &jobs {
+                    let mut w = j.dst_off();
+                    for &(o, l) in j.slices().iter().filter(|s| s.1 > 0) {
+                        let (o, l) = (o as usize, l as usize);
+                        dst[w..w + l].copy_from_slice(&host_weights[o..o + l]);
+                        w += l;
+                    }
+                }
+            } else {
+                let st = &mut self.staging[stage_i];
+                let (p, n) = (st.as_mut_slice().as_mut_ptr(), st.len());
+                // SAFETY: the staging buffer outlives this call, the pool
+                // is joined before `run` returns, and jobs write disjoint
+                // ranges -- one staging slot per expert.
+                unsafe {
+                    self.gather.set_dst(p, n);
+                    self.gather.run(jobs);
+                }
+            }
+            self.stats.gather_us += t0.elapsed().as_secs_f64() * 1e6;
+        }
+
         if std::env::var("ZERU_STREAM_VERIFY").is_ok() {
             // Does the staging buffer hold what the artifact holds?
             // Separates a bad gather from a bad copy.

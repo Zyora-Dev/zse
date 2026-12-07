@@ -290,18 +290,27 @@ fn main() {
                 std::process::exit(1);
             }
             let es = ExpertStream::new(
-                &d, idx, n_layers, shape.n_experts as usize, na, slots, cache_policy,
+                &d,
+                idx,
+                n_layers,
+                shape.n_experts as usize,
+                na,
+                slots,
+                cache_policy,
+                art.weights_host(),
             )
             .unwrap_or_else(|e| {
                 eprintln!("expert stream: {e}");
                 std::process::exit(1)
             });
             eprintln!(
-                "  streaming: {slots}/{} experts resident, {:.2} GB pool ({:.0}% of weights), {:?}",
+                "  streaming: {slots}/{} experts resident, {:.2} GB pool \
+({:.0}% of weights), {:?}, {} gather threads",
                 shape.n_experts,
                 es.pool_bytes() as f64 / 1e9,
                 es.pool_bytes() as f64 / art.header().weights.len as f64 * 100.0,
-                cache_policy
+                cache_policy,
+                es.gather_threads()
             );
             Some(es)
         }

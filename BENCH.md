@@ -3261,3 +3261,76 @@ measured policy is the one that runs.
 `ZERU_STREAM_VERIFY=1` keeps the byte-level check available: it compares
 every fetched expert against the artifact and names which expert a slot
 actually holds.
+
+---
+
+# Threading the gather, and where it does and does not help (2026-12-07)
+
+The gather was the measured bottleneck: 8.13 ms/token at 32 slots
+against 0.05 ms of waiting for DMA. One thread memcpys 2.65 MB chunks at
+**2.32 GB/s** on this host, and the box has 48 cores.
+
+## The first attempt made it worse
+
+A pool of 16 threads, one expert per job:
+
+| | serial | 16 threads |
+|---|---|---|
+| 32 slots | 8.13 ms | **8.92 ms** |
+| 8 slots | 36.17 ms | 23.90 ms |
+
+Better where there is work, **worse where there is not**. The reason is
+in the miss rates:
+
+| slots | miss/token | jobs per layer |
+|---|---|---|
+| 8 | 209.7 | 4.37 |
+| 16 | 115.8 | 2.41 |
+| 32 | 30.8 | **0.64** |
+| 64 | 1.1 | 0.02 |
+
+A batch is one layer's misses. At 32 slots that is **0.64 experts**, so
+the pool was being woken, notified and joined to copy less than one
+block. The hand-off cost more than the copy saved.
+
+## Copy inline below three jobs
+
+| slots | serial | pool always | **final** |
+|---|---|---|---|
+| 64 | 2.6 ms | 1.72 | **1.72** |
+| 32 | 8.13 ms | 8.92 | **6.58** |
+| 16 | 20.1 ms | 17.94 | **15.75** |
+| 8 | 36.17 ms | 23.90 | **22.20** |
+
+Threads are also capped at `n_active`, since a batch can never exceed
+one layer's active experts.
+
+## The curve
+
+| slots | pool | of 17.17 GB | before | **after** |
+|---|---|---|---|---|
+| full | 17.17 GB | 100% | 132.5 | **132.3** |
+| 64 | 8.15 GB | 47% | 91.4 | 90.5 |
+| 48 | 6.12 GB | 36% | 79.8 | 78.3 |
+| 32 | 4.08 GB | 24% | 50.1 | **47.8** |
+| 24 | 3.06 GB | 18% | 34.2 | 32.8 |
+| 16 | 2.04 GB | 12% | 23.1 | 23.7 |
+| 8 | 1.02 GB | 6% | 13.3 | **15.9** |
+
+Honest reading: **a 19% gain at 8 slots, roughly flat elsewhere, and
+slightly down in the middle.** Gather time fell at every size, but
+throughput did not follow, which means something else now shares the
+critical path at moderate budgets -- most likely the per-layer
+`sel.download` sync that demand paging requires. That is the next thing
+to measure, not to guess at.
+
+Output stays byte-identical to the resident model at every budget, and
+the byte-level verifier is clean at 8 slots.
+
+## What this says about the design
+
+Parallelism helps in proportion to the work available, and at useful
+cache sizes there is very little per layer -- which is itself the point:
+a good cache leaves nothing to copy. The streaming path is now limited
+by *latency*, not bandwidth, and latency is attacked by prefetching
+during the router's window rather than by more threads.

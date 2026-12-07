@@ -6,6 +6,7 @@
 pub mod artifact;
 pub mod device;
 pub mod model;
+pub mod gather;
 pub mod stream;
 pub mod driver;
 
