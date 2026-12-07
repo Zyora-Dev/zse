@@ -32,15 +32,21 @@ fn main() {
     let f_old = mdec.function("paged_attention_split").unwrap();
     let f_merge = mdec.function("attention_merge").unwrap();
     let f_new = moff.function("paged_attention_fast").unwrap();
+    let f_warp = moff.function("paged_attention_warp").unwrap();
     let f_new_merge = moff.function("attention_merge_fast").unwrap();
 
     println!("Qwen3 attention: {nh} heads / {nkv} kv, head_dim {hd}");
     println!("roofline 1607 GB/s\n");
-    println!("{:>6} {:>9} {:>12} {:>12} {:>9}",
-             "ctx", "KV MB", "old us", "new us", "speedup");
-    println!("{:->6} {:->9} {:->12} {:->12} {:->9}", "", "", "", "", "");
+    // If duration stays flat as KV grows, the kernel is latency-bound and
+    // the lever is parallelism. If it tracks KV bytes at high sustained
+    // bandwidth, the lever is memory access. This is the distinction the
+    // ncu counters would have given; the timing shows it directly.
+    println!("{:>6} {:>9} {:>10} {:>10} {:>10} {:>8} {:>8}",
+             "ctx", "KV MB", "old us", "128t us", "warp us", "128 GB/s", "w GB/s");
+    println!("{:->6} {:->9} {:->10} {:->10} {:->10} {:->8} {:->8}",
+             "", "", "", "", "", "", "");
 
-    for &ctx in &[128u32, 256, 512, 1024, 2048] {
+    for &ctx in &[64u32, 128, 256, 512, 1024, 2048, 4096] {
         let pages = ctx.div_ceil(page);
         let kvel = pages as usize * page as usize * nkv as usize * hd as usize;
         // Distinct values: a constant buffer is cached and reports
@@ -111,8 +117,33 @@ fn main() {
             new = new.min(t.toc());
         }
 
+        // Warp version: 32 threads, more chunks to keep the grid full.
+        let wchunks = (ctx / 32).clamp(8, 64);
+        let mut wp = fp;
+        let mut wnc = wchunks;
+        let mut wpacc = d.alloc((nh*wchunks*hd) as usize * 4).unwrap();
+        let mut wpm = d.alloc((nh*wchunks) as usize * 4).unwrap();
+        let mut wpl = d.alloc((nh*wchunks) as usize * 4).unwrap();
+        let mut warp = f64::MAX;
+        for _ in 0..100 {
+            t.tic();
+            // SAFETY: matches paged_attention_warp then merge.
+            unsafe {
+                f_warp.launch((nh, wchunks, 1),(32,1,1),0, &mut [
+                    bq.as_arg(), bk.as_arg(), bv.as_arg(), bt.as_arg(),
+                    wpacc.as_arg(), wpm.as_arg(), wpl.as_arg(),
+                    arg(&mut wp), arg(&mut wnc), dseq.as_arg()]).unwrap();
+                f_new_merge.launch((nh,1,1),(hd,1,1),0, &mut [
+                    wpacc.as_arg(), wpm.as_arg(), wpl.as_arg(), bo.as_arg(),
+                    arg(&mut wp), arg(&mut wnc)]).unwrap();
+            }
+            d.sync().unwrap();
+            warp = warp.min(t.toc());
+        }
+
         let kv_mb = 2.0 * ctx as f64 * nkv as f64 * hd as f64 * 2.0 / 1e6;
-        println!("{:>6} {:>9.2} {:>12.2} {:>12.2} {:>8.2}x",
-                 ctx, kv_mb, old*1e6, new*1e6, old/new);
+        println!("{:>6} {:>9.2} {:>10.2} {:>10.2} {:>10.2} {:>8.1} {:>8.1}",
+                 ctx, kv_mb, old*1e6, new*1e6, warp*1e6,
+                 kv_mb/1e3/new, kv_mb/1e3/warp);
     }
 }

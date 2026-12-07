@@ -705,3 +705,114 @@ extern "C" __global__ void rmsnorm_qk_whole_off(
         oh[i] = __float2half(__half2float(xh[i]) * sc * __half2float(weight[i]));
     }
 }
+
+
+// Barrier-free attention: one WARP per (head, chunk).
+//
+// The 128-thread version needs two __syncthreads() per sequence position:
+// four warps cannot combine a dot product without one, and a second is
+// needed before the next iteration overwrites the shared slot. At context
+// 4096 that is 1024 serialised barriers per block, and bandwidth
+// saturates at 19 GB/s -- 1.2% of roofline -- regardless of context. The
+// kernel was barrier-bound, not memory- or latency-bound.
+//
+// With 32 threads the whole reduction is __shfl within one warp, which
+// needs no barrier and no shared memory. Each thread then owns head_dim/32
+// = 4 output dimensions instead of one, held in registers.
+//
+// More blocks compensate for the narrower ones: the launcher raises the
+// chunk count so the grid still fills 108 SMs.
+#define ATTN_DIMS_PER_THREAD 4
+
+extern "C" __global__ void paged_attention_warp(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k_pages,
+    const __half* __restrict__ v_pages,
+    const unsigned int* __restrict__ block_table,
+    float* __restrict__ part_acc,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    AttnFastParams p,
+    unsigned int n_chunks,
+    const unsigned int* __restrict__ seq_len_ptr)
+{
+    const unsigned int head  = blockIdx.x;
+    const unsigned int chunk = blockIdx.y;
+    if (head >= p.n_heads || chunk >= n_chunks) return;
+
+    const unsigned int lane = threadIdx.x;      // 0..31, one warp
+    const unsigned int hd = p.head_dim;
+    const unsigned int dpt = hd >> 5;           // dims per thread
+
+    const unsigned int len = seq_len_ptr[0];
+    const unsigned int per_chunk = (len + n_chunks - 1) / n_chunks;
+    const unsigned int start = chunk * per_chunk;
+    const unsigned int end = min(start + per_chunk, len);
+    const size_t out_base = ((size_t)head * n_chunks + chunk) * hd;
+
+    if (start >= end) {
+        for (unsigned int i = 0; i < dpt; ++i)
+            part_acc[out_base + lane * dpt + i] = 0.0f;
+        if (lane == 0) {
+            part_m[head * n_chunks + chunk] = -INFINITY;
+            part_l[head * n_chunks + chunk] = 0.0f;
+        }
+        return;
+    }
+
+    const unsigned int group = p.n_heads / p.n_kv_heads;
+    const unsigned int kv_head = head / group;
+
+    // Each thread holds its dims' query values and accumulators.
+    float qd[ATTN_DIMS_PER_THREAD];
+    float acc[ATTN_DIMS_PER_THREAD];
+    #pragma unroll
+    for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+        const unsigned int d = lane * dpt + i;
+        qd[i] = (d < hd) ? __half2float(q[(size_t)head * hd + d]) : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m_i = -INFINITY, l_i = 0.0f;
+
+    for (unsigned int pos = start; pos < end; ++pos) {
+        const unsigned int page = block_table[pos / p.page_size];
+        const unsigned int slot = pos % p.page_size;
+        const size_t base =
+            (((size_t)page * p.page_size + slot) * p.n_kv_heads + kv_head) * hd;
+
+        float prod = 0.0f;
+        #pragma unroll
+        for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+            const unsigned int d = lane * dpt + i;
+            if (d < hd) prod = fmaf(qd[i], __half2float(k_pages[base + d]), prod);
+        }
+        // Whole reduction inside one warp: no barrier, no shared memory.
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            prod += __shfl_xor_sync(0xffffffff, prod, off);
+        const float dot = prod * p.scale;
+
+        const float m_new = fmaxf(m_i, dot);
+        const float corr = __expf(m_i - m_new);
+        const float w = __expf(dot - m_new);
+        #pragma unroll
+        for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+            const unsigned int d = lane * dpt + i;
+            if (d < hd)
+                acc[i] = fmaf(acc[i], corr, w * __half2float(v_pages[base + d]));
+        }
+        l_i = fmaf(l_i, corr, w);
+        m_i = m_new;
+    }
+
+    #pragma unroll
+    for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+        const unsigned int d = lane * dpt + i;
+        if (d < hd) part_acc[out_base + d] = acc[i];
+    }
+    if (lane == 0) {
+        part_m[head * n_chunks + chunk] = m_i;
+        part_l[head * n_chunks + chunk] = l_i;
+    }
+}

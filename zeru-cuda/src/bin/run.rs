@@ -195,7 +195,10 @@ fn main() {
     // The fast kernel: one thread per output dimension plus sequence
     // chunking. Measured 7.6x at ctx 128 and 1.7x at ctx 2048 against the
     // original, which was 67% of a Qwen3 token.
-    let f_attn = moff.function("paged_attention_fast").unwrap();
+    // One warp per (head, chunk): the 128-thread version needed two
+    // __syncthreads() per sequence position, which capped it at a flat
+    // 19 GB/s regardless of context. Measured 441 -> 78 us at ctx 4096.
+    let f_attn = moff.function("paged_attention_warp").unwrap();
     let f_merge = moff.function("attention_merge_fast").unwrap();
     let f_rope = mdec.function("rope_inplace").unwrap();
     let f_kvw = mdec.function("kv_write").unwrap();
@@ -204,7 +207,9 @@ fn main() {
     let max_ctx = (tokens.len() + n_new + 16) as u32;
     let page = 16u32;
     let pages = max_ctx.div_ceil(page);
-    let n_chunks = 8u32;
+    // More, narrower blocks: 32 threads each, so the chunk count has to
+    // rise to keep 108 SMs busy.
+    let n_chunks = (max_ctx / 32).clamp(8, 64);
 
     let mut x = d.alloc(dm * 2).unwrap();
     let mut xn = d.alloc(dm * 2).unwrap();
@@ -350,7 +355,7 @@ fn main() {
                     ksrc.as_arg(), vb.as_arg(), kp[li].as_arg(), vp[li].as_arg(),
                     d_pos.as_arg(), arg(&mut pg), arg(&mut nkv), arg(&mut hdu)]).unwrap();
 
-                f_attn.launch((shape.n_heads, n_chunks, 1),(hd as u32,1,1),0, &mut [
+                f_attn.launch((shape.n_heads, n_chunks, 1),(32,1,1),0, &mut [
                     qsrc.as_arg(), kp[li].as_arg(), vp[li].as_arg(), bt.as_arg(),
                     pacc.as_arg(), pm.as_arg(), pl.as_arg(),
                     arg(&mut ap), arg(&mut nc), d_seq.as_arg()]).unwrap();

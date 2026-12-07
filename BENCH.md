@@ -2349,3 +2349,105 @@ that always hits cache is not traffic.
 The remaining targets are harder than the ones already taken: attention
 is latency-bound at 0.52 MB, gate+up is 3.1x off with no obvious lever
 left, and 145 of the 193 rmsnorm calls are serially dependent.
+
+---
+
+# nsys reconciliation, and barrier-bound attention (2026-12-07)
+
+**Qwen3-30B: 124 -> 130.1 tok/s. OLMoE: 342 -> 358.**
+
+## The 127% was my profiler, not overlap
+
+nsys over a 51-token window, 47,740 kernel launches:
+
+```
+sum of kernel durations:  430.59 ms
+union of GPU-active:      430.59 ms      overlap factor 1.00x
+first-to-last span:       490.06 ms
+GPU idle within span:      59.47 ms      12.1%
+```
+
+**Zero overlap.** Every kernel runs alone, so the excess in my isolated
+profiler was pure measurement error: timing a kernel in a loop with its
+own sync charges each call a full launch-and-sync round trip.
+
+| kernel | my profiler | nsys | overstated |
+|---|---|---|---|
+| **attention** | 40.96 us | **9.25 us** | **4.4x** |
+| router topk | 13.31 us | 8.52 us | 1.6x |
+| q proj | 17.41 us | 13.82 us | 1.3x |
+| rmsnorm | 11.26 us | 8.45 us | 1.3x |
+| moe gate+up | 27.65 us | 23.85 us | 1.2x |
+| moe down | 20.48 us | 20.40 us | 1.0x |
+
+The true per-token picture from nsys, 936 launches per token:
+
+| kernel | % of GPU time |
+|---|---|
+| q4_matvec_off | 17.1% |
+| q4_matvec_off_h | 16.4% |
+| moe_gate_up_off | 14.6% |
+| moe_down_off | 12.5% |
+| rmsnorm_off | 10.5% |
+| paged_attention_fast | 5.7% |
+| router_topk | 5.2% |
+
+Matvec kernels are 33.5% combined, MoE 27.1%, attention only 9.2% -- not
+the 24% my profiler claimed. Two of today's decisions were made against
+inflated attention numbers.
+
+## ncu needs root here
+
+`ERR_NVGPUCTRPERM`: GPU performance counters require elevated permission
+on the driver. The scaling measurement below gives the same distinction
+the counters would have.
+
+## Attention was barrier-bound
+
+Duration against context length, which separates the hypotheses directly:
+
+| ctx | KV MB | 128-thread us | GB/s |
+|---|---|---|---|
+| 64 | 0.13 | 21.5 | 6.1 |
+| 256 | 0.52 | 41.0 | 12.8 |
+| 1024 | 2.10 | 120.8 | 17.4 |
+| 4096 | 8.39 | 441.3 | **19.0** |
+
+Duration scales with KV bytes, so it is not latency-bound. But bandwidth
+**saturates at 19 GB/s**, 1.2% of roofline, so it is not bandwidth-bound
+either.
+
+The cause is in the kernel structure: with head_dim 128 the block is four
+warps, and combining their partial dot products needs a `__syncthreads()`
+every sequence position -- plus a second before the next iteration
+overwrites the shared slot. At context 4096 that is **1024 serialised
+barriers per block**.
+
+## One warp per (head, chunk)
+
+At 32 threads the entire reduction is `__shfl_xor` within a warp: no
+barrier, no shared memory. Each thread owns head_dim/32 = 4 output
+dimensions in registers instead of one. The chunk count rises to keep the
+grid filling 108 SMs.
+
+| ctx | 128-thread | warp | speedup | warp GB/s |
+|---|---|---|---|---|
+| 256 | 41.0 us | 31.7 us | 1.3x | 16.5 |
+| 1024 | 120.8 us | 39.9 us | 3.0x | 52.5 |
+| 2048 | 227.3 us | 54.3 us | 4.2x | 77.3 |
+| 4096 | 441.3 us | **77.8 us** | **5.7x** | **107.8** |
+
+Bandwidth now rises with context instead of flattening, which is what
+removing the serialisation should look like.
+
+End to end: 130.1 tok/s at 200 generated tokens, 126.4 at 500.
+
+## Running total
+
+| | start of today | now |
+|---|---|---|
+| Qwen3-30B | 52 | **130** |
+| OLMoE | 155 | **358** |
+
+2.5x on Qwen3. The nsys breakdown says the next target is the matvec
+kernels at 33.5% combined, not attention.
