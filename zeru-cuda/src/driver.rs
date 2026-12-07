@@ -63,6 +63,14 @@ extern "C" {
     // startup and reused, rather than per transfer -- pinning is a slow
     // syscall that also constrains the OS's paging.
     pub fn cuMemHostAlloc(pp: *mut *mut c_void, bytes: usize, flags: c_uint) -> CUresult;
+    /// Device address for a DEVICEMAP host allocation, so a kernel can
+    /// read host memory directly over PCIe.
+    pub fn cuMemHostGetDevicePointer_v2(
+        dptr: *mut CUdeviceptr, p: *mut c_void, flags: c_uint) -> CUresult;
+    /// Page-lock an existing mapping in place, which is how a 17 GB
+    /// artifact becomes device-readable without copying it.
+    pub fn cuMemHostRegister_v2(p: *mut c_void, bytes: usize, flags: c_uint) -> CUresult;
+    pub fn cuMemHostUnregister(p: *mut c_void) -> CUresult;
     pub fn cuMemFreeHost(p: *mut c_void) -> CUresult;
     pub fn cuMemcpyDtoHAsync_v2(
         dst: *mut c_void, src: CUdeviceptr, n: usize, stream: CUstream) -> CUresult;

@@ -45,6 +45,7 @@ impl Artifact {
         const O_RDONLY: i32 = 0;
         const PROT_READ: i32 = 1;
         const MAP_PRIVATE: i32 = 2;
+        const PROT_WRITE: i32 = 2;
         const SEEK_END: i32 = 2;
 
         let mut cpath = [0u8; 4096];
@@ -84,10 +85,17 @@ impl Artifact {
             unsafe { core::ptr::read_unaligned(hbuf.as_ptr() as *const Header) };
         header.validate(file_len as u64).map_err(|e| format!("{e:?}"))?;
 
-        // SAFETY: fd is a valid read-only descriptor and file_len > 0.
+        // PROT_WRITE, though nothing writes: `cuMemHostRegister` refuses
+        // a read-only mapping (measured: error 1 for PROT_READ, 0 for
+        // PROT_READ|PROT_WRITE), and page-locking the artifact is what
+        // lets a kernel read an absent expert directly instead of the
+        // host fetching it. MAP_PRIVATE keeps the file untouched: a
+        // write would fault in a private copy rather than reach disk.
+        //
+        // SAFETY: fd is a valid descriptor and file_len > 0.
         let base = unsafe {
             mmap(core::ptr::null_mut(), file_len as usize,
-                 PROT_READ, MAP_PRIVATE, fd, 0)
+                 PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0)
         };
         // SAFETY: fd is open and closed once; the mapping outlives it.
         unsafe { close(fd) };

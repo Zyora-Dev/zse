@@ -142,6 +142,39 @@ impl Device {
         Ok(PinnedBuffer { ptr: p, len: bytes })
     }
 
+    /// Page-lock an existing mapping and get its device address.
+    ///
+    /// The artifact is already mmapped; registering it makes every byte
+    /// readable by a kernel over PCIe at 26.71 GB/s -- measured equal to
+    /// the DMA rate, so a kernel-side read costs no bandwidth against a
+    /// staged copy. What it saves is the host round trip: an absent
+    /// expert is read where it is needed instead of being fetched, so
+    /// there is nothing to ask the host and nothing to wait for.
+    ///
+    /// # Safety
+    /// The mapping must stay valid and unmodified until
+    /// [`Device::unregister_host`] is called or the process exits.
+    pub unsafe fn register_host(&self, p: *const u8, bytes: usize) -> Result<CUdeviceptr, String> {
+        // Flag 2 is CU_MEMHOSTREGISTER_DEVICEMAP.
+        check(
+            cuMemHostRegister_v2(p as *mut c_void, bytes, 2),
+            "cuMemHostRegister",
+        )?;
+        let mut dp: CUdeviceptr = 0;
+        check(
+            cuMemHostGetDevicePointer_v2(&mut dp, p as *mut c_void, 0),
+            "cuMemHostGetDevicePointer",
+        )?;
+        Ok(dp)
+    }
+
+    /// # Safety
+    /// `p` must be an address previously passed to
+    /// [`Device::register_host`].
+    pub unsafe fn unregister_host(&self, p: *const u8) {
+        let _ = cuMemHostUnregister(p as *mut c_void);
+    }
+
     /// Copy into an existing buffer from ordinary pageable memory.
     ///
     /// Synchronous by nature: the driver must stage pageable memory
@@ -397,6 +430,11 @@ impl DeviceBuffer {
             )?;
         }
         Ok(out)
+    }
+
+    /// The raw device address of this allocation.
+    pub fn device_ptr(&self) -> CUdeviceptr {
+        self.ptr
     }
 
     /// Device address of a sub-range, for a copy that targets part of a

@@ -255,6 +255,107 @@ extern "C" __global__ void scale_embed(
     }
 }
 
+// Zero-copy variant: each slot's nine base addresses come from
+// `bases`, so an expert may live in VRAM or in host memory and the
+// kernel does not care which. `resolve_expert_bases` fills it.
+//
+// The row index drops the `expert * e_rows` term entirely: a base
+// already points at that expert's rows, which is what lets a host
+// address and a pool slot be used interchangeably.
+extern "C" __global__ void moe_gate_up_zc(
+    const unsigned long long* __restrict__ bases,
+    const __half* __restrict__ x,
+    __half* __restrict__ acts,
+    OffMoe p,
+    int gelu)
+{
+    const unsigned int row  = blockIdx.x;
+    const unsigned int slot = blockIdx.y;
+    if (row >= p.ffn_dim || slot >= p.n_active) return;
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.d_model >> 3;
+    const unsigned int groups_per_row = p.d_model / p.group_size;
+    const unsigned int words_per_group = p.group_size >> 3;
+
+    const unsigned long long* b = bases + (size_t)slot * 9;
+    const unsigned int* wg =
+        reinterpret_cast<const unsigned int*>(b[0]) + (size_t)row * words_per_row;
+    const __half* sg = reinterpret_cast<const __half*>(b[1]) + (size_t)row * groups_per_row;
+    const __half* bg = reinterpret_cast<const __half*>(b[2]) + (size_t)row * groups_per_row;
+    const unsigned int* wu =
+        reinterpret_cast<const unsigned int*>(b[3]) + (size_t)row * words_per_row;
+    const __half* su = reinterpret_cast<const __half*>(b[4]) + (size_t)row * groups_per_row;
+    const __half* bu = reinterpret_cast<const __half*>(b[5]) + (size_t)row * groups_per_row;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        const __half* xp = x + (v << 3);
+        acc_g += q4_dot8_off(wg[v], xp, __half2float(sg[g]), __half2float(bg[g]));
+        acc_u += q4_dot8_off(wu[v], xp, __half2float(su[g]), __half2float(bu[g]));
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc_g += __shfl_down_sync(0xffffffff, acc_g, off);
+        acc_u += __shfl_down_sync(0xffffffff, acc_u, off);
+    }
+    __shared__ float gs_sh[32], us_sh[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) { gs_sh[warp] = acc_g; us_sh[warp] = acc_u; }
+    __syncthreads();
+    if (tid == 0) {
+        float tg = 0.0f, tu = 0.0f;
+        const unsigned int nw = (tcount + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) { tg += gs_sh[i]; tu += us_sh[i]; }
+        acts[(size_t)slot * p.ffn_dim + row] = __float2half(ffn_act(tg, gelu) * tu);
+    }
+}
+
+// Down projection, zero-copy. Bases 6,7,8 are down's weights, scales
+// and biases.
+extern "C" __global__ void moe_down_zc(
+    const unsigned long long* __restrict__ bases,
+    const __half* __restrict__ acts,
+    float* __restrict__ partials,
+    OffMoe p)
+{
+    const unsigned int row  = blockIdx.x;
+    const unsigned int slot = blockIdx.y;
+    if (row >= p.d_model || slot >= p.n_active) return;
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.ffn_dim >> 3;
+    const unsigned int groups_per_row = p.ffn_dim / p.group_size;
+    const unsigned int words_per_group = p.group_size >> 3;
+
+    const unsigned long long* b = bases + (size_t)slot * 9;
+    const unsigned int* wd =
+        reinterpret_cast<const unsigned int*>(b[6]) + (size_t)row * words_per_row;
+    const __half* sd = reinterpret_cast<const __half*>(b[7]) + (size_t)row * groups_per_row;
+    const __half* bd = reinterpret_cast<const __half*>(b[8]) + (size_t)row * groups_per_row;
+
+    const __half* a = acts + (size_t)slot * p.ffn_dim;
+    float acc = 0.0f;
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        acc += q4_dot8_off(wd[v], a + (v << 3), __half2float(sd[g]), __half2float(bd[g]));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffff, acc, off);
+    __shared__ float sh[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) sh[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (tcount + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += sh[i];
+        partials[(size_t)slot * p.d_model + row] = t;
+    }
+}
+
 extern "C" __global__ void moe_gate_up_off(
     const unsigned char* __restrict__ weights,
     const __half* __restrict__ x,
@@ -1053,6 +1154,94 @@ extern "C" __global__ void moe_reduce_rmsnorm(
 // -- a single counter -- and when it is zero, which is the common case
 // once warm, there is nothing to transfer and no sync worth taking.
 #define NOT_RESIDENT 0xffffffffu
+
+// Resolve each selected expert to the nine base addresses its weights
+// live at, whether that is a VRAM cache slot or host memory.
+//
+// This is what removes the host from the critical path. Previously the
+// host had to learn which experts were absent, copy them, and only then
+// launch -- 8.19 ms of sync per token even when nothing was absent,
+// because the question itself costs a full barrier 48 times.
+//
+// Here a miss is not an event: the kernel simply reads the expert where
+// it already is. A kernel-side read of host memory runs at 26.71 GB/s
+// against 675.63 from VRAM, so a hit is 25x faster -- but a miss costs
+// no sync, no gather and no staging, and the measured rate equals what a
+// DMA would have achieved anyway.
+extern "C" __global__ void resolve_expert_bases(
+    const unsigned int* __restrict__ sel,
+    const unsigned int* __restrict__ slot_of,
+    const unsigned long long* __restrict__ host_base,
+    unsigned long long* __restrict__ out,
+    unsigned long long pool_base,
+    unsigned long long slot_stride,
+    const unsigned long long* __restrict__ region_off,
+    const unsigned long long* __restrict__ region_len,
+    unsigned int n_active,
+    unsigned int n_experts,
+    unsigned int layer)
+{
+    const unsigned int i = threadIdx.x;
+    if (i >= n_active) return;
+
+    const unsigned int e = sel[i];
+    const unsigned int slot = (e < n_experts)
+        ? slot_of[(size_t)layer * n_experts + e]
+        : 0xffffffffu;
+
+    // Nine bases per expert: gate/up/down x weights/scales/biases.
+    #pragma unroll
+    for (int r = 0; r < 9; ++r) {
+        unsigned long long base;
+        if (slot == 0xffffffffu) {
+            // Absent: point straight at the artifact in host memory.
+            base = host_base[(size_t)layer * n_experts * 9 + (size_t)e * 9 + r];
+        } else {
+            // Resident: the pool, projection-major so the kernel's own
+            // stride arithmetic is unchanged.
+            base = pool_base + (size_t)layer * slot_stride
+                 + region_off[r] + region_len[r] * slot;
+        }
+        out[(size_t)i * 9 + r] = base;
+    }
+}
+
+// Copy an expert from host memory into a VRAM slot, on the device.
+//
+// The zero-copy path reads an absent expert where it lies, so nothing
+// ever filled the cache and every read went over PCIe -- measured as a
+// flat 21 tok/s at every budget, which is exactly host-resident speed.
+//
+// Admission closes that: after the kernels have read what they need, a
+// copy kernel promotes the expert so the next token finds it in VRAM.
+// It runs on the device, so there is still no host round trip, and on
+// the copy stream, so it overlaps the compute that follows.
+extern "C" __global__ void admit_expert(
+    const unsigned long long* __restrict__ src_bases,
+    unsigned long long dst_base,
+    const unsigned long long* __restrict__ region_off,
+    const unsigned long long* __restrict__ region_len,
+    unsigned long long slot_stride,
+    unsigned int slot,
+    unsigned int which)
+{
+    // One block per region, so the nine regions copy in parallel.
+    const unsigned int r = blockIdx.y;
+    if (r >= 9) return;
+    const unsigned long long len = region_len[r];
+    if (len == 0) return;
+
+    const uint4* src = reinterpret_cast<const uint4*>(
+        src_bases[(size_t)which * 9 + r]);
+    uint4* dst = reinterpret_cast<uint4*>(
+        dst_base + region_off[r] + region_len[r] * slot);
+
+    const size_t n16 = len >> 4;
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+         i < n16; i += (size_t)gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
 
 extern "C" __global__ void map_experts_to_slots(
     unsigned int* __restrict__ sel,

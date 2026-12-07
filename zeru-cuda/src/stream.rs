@@ -112,6 +112,13 @@ pub struct ExpertStream {
     slot_of_dev: DeviceBuffer,
     /// Entries changed since the last upload.
     slot_dirty: Vec<usize>,
+    /// Device addresses of every (layer, expert, region) in host memory.
+    host_bases: DeviceBuffer,
+    /// Region offsets and lengths within one expert, on the device.
+    region_off_dev: DeviceBuffer,
+    region_len_dev: DeviceBuffer,
+    /// Where `resolve_expert_bases` writes: nine bases per active slot.
+    bases_out: DeviceBuffer,
     /// Device-side miss list: (expert, position) pairs, and a counter.
     miss_dev: DeviceBuffer,
     n_miss_dev: DeviceBuffer,
@@ -232,6 +239,34 @@ impl ExpertStream {
         let miss_dev = d.alloc(n_active * 2 * 4)?;
         let n_miss_dev = d.alloc(4)?;
         let miss_host = d.alloc_pinned(4096)?;
+
+        // Page-lock the artifact so a kernel can read any expert
+        // directly. Measured at 26.71 GB/s, the same rate a DMA
+        // achieves, so an absent expert costs bandwidth but no sync.
+        //
+        // SAFETY: the mapping belongs to the artifact, which outlives
+        // this stream, and is never written.
+        let host_dev_base = unsafe {
+            d.register_host(host_weights.as_ptr(), host_weights.len())?
+        };
+        // Nine device addresses per (layer, expert), resolved once.
+        let mut hb = Vec::with_capacity(n_layers * n_experts * 9);
+        for e in &index {
+            for sl in e.slices.iter() {
+                hb.push(host_dev_base + sl.offset);
+            }
+        }
+        let host_bases = d.upload(&hb)?;
+        // Scaled by `slots`, because the pool is projection-major:
+        // within a layer, every slot's gate weights come first, then
+        // every slot's gate scales, and so on. This must match
+        // `region_offset` exactly -- uploading the unscaled bases put
+        // eight of the nine regions in the wrong place.
+        let region_off_scaled: Vec<u64> =
+            region_base.iter().map(|&b| b * slots as u64).collect();
+        let region_off_dev = d.upload(&region_off_scaled)?;
+        let region_len_dev = d.upload(&region_len)?;
+        let bases_out = d.alloc(n_active * 9 * 8)?;
         let sel_ready = Event::new()?;
 
         Ok(ExpertStream {
@@ -247,6 +282,10 @@ impl ExpertStream {
             slot_of,
             slot_of_dev,
             slot_dirty: Vec::new(),
+            host_bases,
+            region_off_dev,
+            region_len_dev,
+            bases_out,
             miss_dev,
             n_miss_dev,
             miss_host,
@@ -307,6 +346,31 @@ impl ExpertStream {
         // table must be visible to the kernels launched next, and it is
         // 512 bytes.
         unsafe { crate::device::copy_h2d_raw(dst, row.as_ptr() as *const _, row.len() * 4) }
+    }
+
+    /// Device addresses of every expert's nine slices in host memory.
+    ///
+    /// Built once from the artifact's own index after the mapping is
+    /// page-locked, so an absent expert needs no fetch: the kernel reads
+    /// it where it already is.
+    pub fn host_bases(&self) -> &DeviceBuffer {
+        &self.host_bases
+    }
+    pub fn region_off_dev(&self) -> &DeviceBuffer {
+        &self.region_off_dev
+    }
+    pub fn region_len_dev(&self) -> &DeviceBuffer {
+        &self.region_len_dev
+    }
+    pub fn bases_out(&self) -> &DeviceBuffer {
+        &self.bases_out
+    }
+    pub fn pool_ptr(&self) -> u64 {
+        self.pool.device_ptr()
+    }
+    /// Bytes one layer occupies in the pool.
+    pub fn layer_stride(&self) -> u64 {
+        self.slots as u64 * self.expert_bytes as u64
     }
 
     pub fn slot_table(&self) -> &DeviceBuffer {
@@ -443,6 +507,80 @@ impl ExpertStream {
             }
         }
         Ok(())
+    }
+
+    /// Choose slots for a layer's experts without consulting the device.
+    ///
+    /// The zero-copy path never learns which experts a layer selected --
+    /// that is the point, since asking costs a full sync. So admission
+    /// is driven by the trace the host already has: `experts` comes from
+    /// the previous token's selection, which predicts this one well
+    /// because routing is temporally correlated (36.9% of activations
+    /// reuse the previous token's expert on Qwen3).
+    ///
+    /// Returns (expert, slot) pairs to copy. A miss here costs only a
+    /// wasted admission, never a wrong answer: the kernel reads from the
+    /// table, and the table is only updated once the copy has landed.
+    pub fn plan_admissions(&mut self, layer: usize, experts: &[u32]) -> Vec<(u32, u16)> {
+        let mut out = Vec::new();
+        for &e in experts {
+            if e as usize >= self.n_experts {
+                continue;
+            }
+            if self.slot_of[layer * self.n_experts + e as usize] != NOT_RESIDENT {
+                continue;
+            }
+            match self.sets[layer].access(e as u16) {
+                Lookup::Hit { slot } => {
+                    self.sets[layer].pin(slot);
+                    out.push((e, slot));
+                }
+                Lookup::Miss { slot, evicted } => {
+                    if let Some(old) = evicted {
+                        self.slot_of[layer * self.n_experts + old as usize] = NOT_RESIDENT;
+                    }
+                    self.sets[layer].pin(slot);
+                    out.push((e, slot));
+                }
+                Lookup::Full => break,
+            }
+        }
+        out
+    }
+
+    /// Publish admissions into the device table, after their copies land.
+    pub fn commit_admissions(
+        &mut self,
+        layer: usize,
+        admitted: &[(u32, u16)],
+    ) -> Result<(), String> {
+        for &(e, slot) in admitted {
+            self.slot_of[layer * self.n_experts + e as usize] = slot as u32;
+            self.stats.misses += 1;
+        }
+        self.sets[layer].release();
+        if !admitted.is_empty() {
+            let row = &self.slot_of[layer * self.n_experts..][..self.n_experts];
+            self.slot_of_dev_write(layer, row)?;
+        }
+        Ok(())
+    }
+
+    /// Hold the copy stream until the compute queued so far finishes,
+    /// so an admission cannot overwrite a slot a kernel is reading.
+    pub fn gate_copy_on_compute(&self) -> Result<(), String> {
+        self.compute_drained.record_null()?;
+        self.compute_drained.wait(&self.copy)
+    }
+
+    /// Hold compute until the admissions land.
+    pub fn gate_compute_on_copy(&self) -> Result<(), String> {
+        self.sel_ready.record(&self.copy)?;
+        self.sel_ready.wait_null()
+    }
+
+    pub fn copy_stream(&self) -> &Stream {
+        &self.copy
     }
 
     /// Record a layer resolved entirely from the device table.

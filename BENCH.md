@@ -3470,3 +3470,74 @@ the table was right, the pins were not.
 every layer and names the first expert they disagree about. It is what
 separated "the table is wrong" from "the pins are wrong", which reading
 the code had not.
+
+---
+
+# Zero-copy streaming: the sync is gone, the throughput is not (2026-12-07)
+
+The host sync was 8.19 ms of an 11.5 ms streamed token even when nothing
+needed fetching. This removes it: the artifact is page-locked, every
+expert has a device-readable host address, and a kernel reads an absent
+expert **where it already is**. A miss stops being an event.
+
+| | |
+|---|---|
+| `sel` sync | **8.19 ms -> 0.09 ms** |
+
+That part worked completely. The throughput did not follow:
+
+| slots | pool | before | after |
+|---|---|---|---|
+| full | 17.17 GB | 135.5 | — |
+| 128 | 16.31 GB | 86.5 | 83.4 |
+| 64 | 8.15 GB | 83.0 | 81.1 |
+| 32 | 4.08 GB | 42.0 | **45.9** |
+| 16 | 2.04 GB | 22.1 | 22.6 |
+| 8 | 1.02 GB | 16.4 | 15.4 |
+
+**Roughly flat.** Removing 8 ms of sync per token did not buy 8 ms of
+throughput, which means the sync was overlapping work that now simply
+happens elsewhere -- the admissions still move the same bytes, and a
+miss still reads 2.65 MB over PCIe at 26.71 GB/s against 675.63 from
+VRAM.
+
+Measured directly: a kernel reading host memory gets **26.71 GB/s**, the
+same rate a DMA achieves, against **675.63 GB/s** from VRAM. So
+zero-copy costs no bandwidth relative to staging, but a miss is still
+25x slower than a hit, and that is what sets the curve.
+
+## What it did prove
+
+The host is now **off the critical path entirely**: 0.09 ms per token
+against 8.19. Any future gain comes from raising the hit rate, not from
+plumbing. That is a cleaner place to stand than before, even though the
+number did not move.
+
+## Four bugs, in order
+
+**Nothing filled the cache.** Removing the fetch removed admission, so
+`slot_of` stayed empty and every read went to host -- a flat 21 tok/s at
+every budget. That is exactly host-resident speed: 1.02 GB/token at
+26.71 GB/s is 38.2 ms, plus 5.9 ms of other work, is 22.7 tok/s. The
+arithmetic matching the measurement is what identified it.
+
+**`cuMemHostRegister` refuses a read-only mapping.** Measured: error 1
+for `PROT_READ`, 0 for `PROT_READ|PROT_WRITE`. The artifact is now
+mapped writable though nothing writes; `MAP_PRIVATE` keeps the file
+untouched.
+
+**Admission copied the wrong expert.** `admit_expert` was given
+`bases_out`, which holds *this* layer's resolved experts, while the plan
+names the *previous* token's. Indexed into the full host base table
+instead.
+
+**Region offsets were not scaled by slot count.** The pool is
+projection-major, so a region's base is `region_base[r] * slots`.
+Uploading the unscaled bases put eight of nine regions in the wrong
+place and the model emitted zeros -- while the slot table verified
+clean, because the table was right and the contents were not.
+
+**Admission raced the kernels reading those slots.** Correct at 128
+slots where nothing is evicted, wrong below. Admissions now run after
+the layer's kernels are queued, ordered by two events rather than a host
+block.

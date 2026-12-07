@@ -326,6 +326,10 @@ fn main() {
     let f_embed = moff.function("embed_lookup_off").unwrap();
     let f_embed_f16 = moff.function("embed_lookup_f16").unwrap();
     let f_map = moff.function("map_experts_to_slots").unwrap();
+    let f_bases = moff.function("resolve_expert_bases").unwrap();
+    let f_gu_zc = moff.function("moe_gate_up_zc").unwrap();
+    let f_dn_zc = moff.function("moe_down_zc").unwrap();
+    let f_admit = moff.function("admit_expert").unwrap();
     let f_norm = moff.function("rmsnorm_off").unwrap();
     let f_norm_heads = moff.function("rmsnorm_heads_off").unwrap();
     // q_norm and k_norm are the only genuinely independent pair among the
@@ -426,6 +430,9 @@ fn main() {
     let mut slotbuf: Vec<u16> = Vec::with_capacity(na);
     let mut patch: Vec<(u32, u32)> = Vec::with_capacity(na);
     let verify_table = std::env::var("ZERU_VERIFY_TABLE").is_ok();
+    // Last token's expert choice per layer, to steer admissions.
+    let mut prev_sel: Vec<Vec<u32>> = vec![Vec::new(); n_layers];
+    let record_sel = stream_slots.is_some();
     // Host time spent waiting for the router's selection to come back.
     let mut dl_us = 0.0f64;
 
@@ -620,59 +627,34 @@ fn main() {
                     // gather cut copy time at every budget without moving
                     // throughput, which pointed here rather than at
                     // bandwidth.
-                    // Resolve expert ids to cache slots ON THE DEVICE.
-                    // The table lives in VRAM, so a hit never crosses to
-                    // the host -- which is what cost 8.80 ms/token even
-                    // with every expert already resident.
+                    // Zero copy: resolve each selected expert to the
+                    // nine addresses its weights live at -- a VRAM slot
+                    // when resident, host memory when not. No sync, no
+                    // fetch, no miss list. A miss is not an event, just
+                    // a slower read.
+                    //
+                    // This is what the measurements kept pointing at:
+                    // DMA hidden at 0.01 ms, threading the gather not
+                    // helping, a device-side table not helping. All of
+                    // them said the host should not be in the loop.
                     let t_dl = std::time::Instant::now();
                     let mut nact = na as u32;
                     let mut nexp = shape.n_experts;
                     let mut lay = li as u32;
-                    // SAFETY: argument list matches
-                    // map_experts_to_slots(uint*, const uint*, uint*,
-                    // uint*, uint, uint, uint).
-                    f_map.launch((1,1,1),(na.max(32) as u32,1,1),0, &mut [
+                    let mut pool_base = es.pool_ptr();
+                    let mut lstride = es.layer_stride();
+                    // SAFETY: the argument list matches
+                    // resolve_expert_bases(const uint*, const uint*,
+                    // const u64*, u64*, u64, u64, const u64*,
+                    // const u64*, uint, uint, uint).
+                    f_bases.launch((1,1,1),(na.max(32) as u32,1,1),0, &mut [
                         sel.as_arg(), es.slot_table().ptr_arg(),
-                        es.miss_buf().ptr_arg(), es.n_miss_buf().ptr_arg(),
+                        es.host_bases().ptr_arg(), es.bases_out().ptr_arg(),
+                        arg(&mut pool_base), arg(&mut lstride),
+                        es.region_off_dev().ptr_arg(), es.region_len_dev().ptr_arg(),
                         arg(&mut nact), arg(&mut nexp), arg(&mut lay)]).unwrap();
-
-                    // Four bytes. When it is zero -- the common case once
-                    // warm -- nothing else crosses and the layer costs
-                    // what a resident layer costs.
-                    let n_miss = es.miss_count().unwrap_or_else(|e| {
-                        eprintln!("miss count, layer {li}: {e}");
-                        std::process::exit(1)
-                    }) as usize;
                     dl_us += t_dl.elapsed().as_secs_f64() * 1e6;
 
-                    if n_miss > 0 {
-                        // Only on the miss path, which already syncs: the
-                        // slots the kernel resolved, so they can be
-                        // pinned against eviction by the fetch below.
-                        let resolved: Vec<u16> = es
-                            .read_selection(&sel, na)
-                            .unwrap_or_else(|e| {
-                                eprintln!("read selection, layer {li}: {e}");
-                                std::process::exit(1)
-                            })
-                            .iter()
-                            .map(|&v| v as u16)
-                            .collect();
-                        slotbuf.clear();
-                        slotbuf.extend(resolved);
-                        es.fetch_misses(li, n_miss, &slotbuf, art.weights_host(), &mut patch)
-                            .unwrap_or_else(|e| {
-                                eprintln!("expert fetch, layer {li}: {e}");
-                                std::process::exit(1)
-                            });
-                        // The kernel left missed positions holding expert
-                        // ids; overwrite them with the slots just filled.
-                        for &(pos, slot) in patch.iter() {
-                            d.copy_in_at(&sel, pos as usize * 4, &[slot]).unwrap();
-                        }
-                    } else {
-                        es.stats_hit(na);
-                    }
                     if verify_table {
                         es.verify_table(li).unwrap_or_else(|e| {
                             eprintln!("slot table: {e}");
@@ -706,12 +688,62 @@ fn main() {
                     Some(es) => es.pool().ptr_arg(),
                     None => art.weights().ptr_arg(),
                 };
+                if let Some(es) = estream.as_ref() {
+                    // Per-expert bases, so a resident and an absent
+                    // expert are read the same way.
+                    f_gu_zc.launch((ffn as u32, slots, 1),(moet,1,1),0, &mut [
+                        es.bases_out().ptr_arg(), xn.as_arg(),
+                        acts.as_arg(), arg(&mut om), arg(&mut gelu)]).unwrap();
+                    f_dn_zc.launch((dm as u32, slots, 1),(moet,1,1),0, &mut [
+                        es.bases_out().ptr_arg(), acts.as_arg(),
+                        parts.as_arg(), arg(&mut om)]).unwrap();
+                } else {
                 f_gu.launch((ffn as u32, slots, 1),(moet,1,1),0, &mut [
                     moe_base, xn.as_arg(), sel.as_arg(),
                     acts.as_arg(), arg(&mut om), arg(&mut gelu)]).unwrap();
                 f_dn.launch(((dm as u32).div_ceil(2), slots, 1),(moet,1,1),0, &mut [
                     moe_base, acts.as_arg(), sel.as_arg(),
                     parts.as_arg(), arg(&mut om)]).unwrap();
+                }
+                // Admission, after this layer's kernels are queued so a
+                // slot being filled is never one they resolved.
+                //
+                // Ordered with two events rather than a host block: the
+                // copy waits for the compute it must not disturb, and
+                // the next layer's compute waits for the copy. Neither
+                // stalls the host, which is the whole point of the
+                // zero-copy path.
+                if let Some(es) = estream.as_mut() {
+                    if !prev_sel[li].is_empty() {
+                        let plan = es.plan_admissions(li, &prev_sel[li]);
+                        if !plan.is_empty() {
+                            es.gate_copy_on_compute().unwrap();
+                            for &(expert, slot) in plan.iter() {
+                                let mut dst = es.pool_ptr()
+                                    + li as u64 * es.layer_stride();
+                                let mut stride = es.layer_stride();
+                                let mut sl = slot as u32;
+                                let mut which =
+                                    (li * shape.n_experts as usize) as u32 + expert;
+                                // SAFETY: matches admit_expert(const u64*,
+                                // u64, const u64*, const u64*, u64, uint,
+                                // uint).
+                                f_admit.launch_on(
+                                    es.copy_stream().raw(), (64, 9, 1), (256, 1, 1), 0,
+                                    &mut [es.host_bases().ptr_arg(), arg(&mut dst),
+                                          es.region_off_dev().ptr_arg(),
+                                          es.region_len_dev().ptr_arg(),
+                                          arg(&mut stride), arg(&mut sl),
+                                          arg(&mut which)]).unwrap();
+                            }
+                            // The table is published only once the
+                            // copies have landed on the device.
+                            es.gate_compute_on_copy().unwrap();
+                            es.commit_admissions(li, &plan).unwrap();
+                        }
+                    }
+                }
+
                 // NOT fused with the following norm, unlike the attention
                 // residual above. The reduce runs on 8 blocks of
                 // independent work; the norm must be one block because it
@@ -723,6 +755,13 @@ fn main() {
                 f_rd.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
                     parts.as_arg(), selw.as_arg(), x.as_arg(),
                     arg(&mut nparts)]).unwrap();
+
+                if record_sel {
+                    // Once per token, not per layer: this is the sync
+                    // the zero-copy path removed, so it is paid at a
+                    // 48th of the rate purely to steer admissions.
+                    prev_sel[li] = sel.download(na).unwrap();
+                }
 
                 if trace_layers && step + 1 == tokens.len() && li < 3 {
                     d.sync().unwrap();
