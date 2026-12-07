@@ -69,7 +69,11 @@ fn main() {
         .unwrap_or_else(|| vec![510, 5347, 273, 6181, 310]);
     let n_new: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
 
-    let d = Device::new(0).expect("device 0");
+    // One replica per GPU: the server case is N independent streams, not
+    // one stream split across GPUs. ZERU_DEV picks which.
+    let dev_ord: i32 = std::env::var("ZERU_DEV").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(0);
+    let d = Device::new(dev_ord).expect("device");
     eprintln!("device: {}", d.name());
 
     // --- cold start ---
@@ -277,9 +281,16 @@ fn main() {
         .and_then(|v| v.parse().ok()).unwrap_or(64);
     let mut out_tokens: Vec<u32> = Vec::new();
     let mut all = tokens.clone();
+    // Decode latency is what a user waits per token AFTER the prompt is in.
+    // Timing from t0 would fold prefill into the first sample and understate
+    // every later one, so each step is timed on its own and prefill steps
+    // are kept separate.
+    let mut step_us: Vec<f64> = Vec::new();
+    let mut prefill_s = 0.0f64;
     let t0 = std::time::Instant::now();
 
     for step in 0..(tokens.len() + n_new) {
+        let t_step = std::time::Instant::now();
         let mut pos = step as u32;
         let tok = if step < tokens.len() { tokens[step] } else { *all.last().unwrap() };
         d_token = d.upload(&[tok]).unwrap();
@@ -478,15 +489,39 @@ fn main() {
         }
 
         let nt: Vec<u32> = ntok.download(1).unwrap();
+        // The download above synchronizes, so the step is complete here.
+        let el = t_step.elapsed().as_secs_f64();
         if step + 1 >= tokens.len() {
             out_tokens.push(nt[0]);
             all.push(nt[0]);
+            step_us.push(el * 1e6);
+        } else {
+            prefill_s += el;
         }
     }
 
     let dt = t0.elapsed().as_secs_f64();
     eprintln!("\ngenerated {} tokens in {:.2}s = {:.1} tok/s",
               out_tokens.len(), dt, out_tokens.len() as f64 / dt);
+
+    // Decode-only rate and the latency spread one user actually sees.
+    let mut srt = step_us.clone();
+    srt.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    if !srt.is_empty() {
+        let pick = |q: f64| srt[(((srt.len() - 1) as f64) * q).round() as usize];
+        let dec_s: f64 = step_us.iter().sum::<f64>() / 1e6;
+        let mean = step_us.iter().sum::<f64>() / step_us.len() as f64;
+        eprintln!("decode {:.1} tok/s | per-token us: p50 {:.0} p90 {:.0} \
+p99 {:.0} max {:.0} mean {:.0} | prefill {:.1} ms",
+                  step_us.len() as f64 / dec_s,
+                  pick(0.50), pick(0.90), pick(0.99), srt[srt.len() - 1], mean,
+                  prefill_s * 1e3);
+        // One line a harness can parse without reading the prose above.
+        eprintln!("ZERUSTAT dev={} decode_toks={:.3} n={} p50={:.1} p90={:.1} \
+p99={:.1} mean={:.1} prefill_ms={:.2}",
+                  dev_ord, step_us.len() as f64 / dec_s, step_us.len(),
+                  pick(0.50), pick(0.90), pick(0.99), mean, prefill_s * 1e3);
+    }
     println!("{}", out_tokens.iter().map(|t| t.to_string())
              .collect::<Vec<_>>().join(","));
 }

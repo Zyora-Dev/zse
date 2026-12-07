@@ -2658,3 +2658,76 @@ Fusion is not free when the producer is wider than the consumer.
 
 2.5x on Qwen3. The 140 target needs 0.58 ms more against a matvec that
 has now resisted three separate attempts.
+
+---
+
+# Two replicas, one per A100 (2026-12-07)
+
+**261.0 tok/s aggregate, 99.4% of linear scaling, p99 latency +0.33%.**
+
+## Decode was hiding behind prefill
+
+The old timer started before the prompt and divided by every token,
+folding a 28 ms prefill into a 0.4 s run. Timing each step separately:
+
+| 50-token run | tok/s |
+|---|---|
+| end-to-end (what we reported before) | 128.9 |
+| **decode only** | **138.7** |
+
+Both are true; they answer different questions. End-to-end is what a
+short request costs. Decode is what a user waits per token once
+generation starts, and it is the number a server is judged on. At 300
+tokens the prefill amortizes and the two converge (131.3).
+
+## One replica per GPU
+
+Not one stream split across two GPUs -- two independent generators, the
+server case. `ZERU_DEV` picks the device.
+
+| | tok/s |
+|---|---|
+| solo, 3 runs | 131.27 / 131.06 / 131.89 |
+| **solo median** | **131.27** |
+| concurrent, 6 replicas across 3 trials | 130.7 129.8 131.5 129.5 130.8 131.3 |
+| **concurrent median per replica** | **130.71** |
+| **median aggregate** | **261.03** |
+
+**1.989x on two GPUs. 0.43% per-replica loss.**
+
+| latency | solo | concurrent | |
+|---|---|---|---|
+| p50 | 7.627 ms | 7.658 ms | +0.40% |
+| p99 | 8.187 ms | 8.215 ms | +0.33% |
+
+Both replicas emitted bit-identical token streams.
+
+Overlap was verified, not assumed: wall-clock stamps show the two
+processes starting 0.12 ms apart and ending 71 ms apart across a 4.0 s
+run. Earlier numbers would be worthless if one replica had been running
+alone while the other still uploaded 17 GB.
+
+## Why it scales
+
+Each replica holds its own 17.17 GB of weights on its own card. There is
+no shared tensor, no collective, no interconnect traffic -- the only
+contention is the host (PCIe during load, and one CPU thread per replica
+issuing launches). Decode is memory-bandwidth bound per card, and the
+cards have separate memory systems.
+
+So this measures something real but modest: that Zeru's per-process state
+is genuinely self-contained. The honest caveat is that **two replicas
+on two GPUs is the easy case.** It does not test batching, which is
+where server throughput actually comes from -- 261 tok/s is two users at
+131, not 261 for one.
+
+Headroom: 17.2 GB used of 80 GB per card. 62 GB idle per GPU is the
+argument for batching, not for more replicas.
+
+## Standing
+
+| | start of today | now |
+|---|---|---|
+| Qwen3-30B, 1 GPU decode | 52 | **131.3** |
+| Qwen3-30B, 2 GPU aggregate | — | **261.0** |
+| OLMoE, 1 GPU | 155 | **357** |
