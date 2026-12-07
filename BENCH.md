@@ -3849,3 +3849,66 @@ measurements are within run-to-run noise of each other.
 | unquantised non-embedding tensors | mixed-precision MLX |
 
 42 tests pass.
+
+---
+
+# The compiler stops refusing Gemma; the backend states its own limits (2026-12-07)
+
+Four Gemma 2/3 facts were refusals in the compiler. They are now
+detected and recorded, because an artifact should describe the model
+faithfully and each backend should say what it cannot execute.
+
+| fact | recorded as |
+|---|---|
+| sandwich norms | `SANDWICH_NORMS` flag + two extra norms per layer |
+| sliding window | `window` and `sliding_period` in the shape |
+| logit softcapping | `attn_softcap`, `final_softcap` |
+| `query_pre_attn_scalar` | `attn_scalar`, used by the runtime's softmax |
+
+The last one was already a silent correctness risk: the attention scale
+was `1/sqrt(head_dim)`, which is right for every model measured but
+wrong for gemma-2-27b (144) and gemma-3-27b (168). It now comes from the
+artifact.
+
+Sliding periods are detected rather than assumed: Gemma 2 alternates
+1:1 from layer 0, Gemma 3 runs five sliding layers then one full.
+Qwen2.5 declares `sliding_window: 32768` with `use_sliding_window:
+false` and is correctly read as unwindowed.
+
+## The refusal moved, it did not disappear
+
+The CUDA backend refuses at load time with the reason:
+
+```
+this artifact needs sandwich norms (Gemma 2/3), which the CUDA backend
+does not implement yet. The compiler records it faithfully; the kernels
+are what is missing.
+```
+
+That is the honest split: the compiler understands these models, the
+kernels do not run them. Putting the check in the backend means Metal
+can state different limits, and an artifact stays a true description
+rather than a record of one backend's gaps.
+
+## A stale-binary trap
+
+After adding fields to `ModelShape`, every model failed with `tensor 0
+ends at 3406213205835189567`. The header had not overflowed -- it is 240
+bytes of 256. The compiler binary was an hour old: copying sources onto
+the box does not update mtimes cargo trusts, so artifacts were still
+being written with the old layout while the runtime read the new one.
+
+Worth remembering: a format change needs `touch` on the sources, and the
+symptom is a wild offset rather than a version mismatch.
+
+## No regression
+
+| | tok/s |
+|---|---|
+| Qwen3-30B | 140.2 |
+| OLMoE | 384.1 |
+| Qwen2.5-0.5B | 415.8 |
+| TinyLlama | 371.8 |
+
+Identical tokens, and streaming still byte-identical at 32 and 8 slots.
+43 tests pass.

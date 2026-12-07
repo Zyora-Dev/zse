@@ -632,50 +632,86 @@ fn gemma_behaviour_flags() {
     assert_eq!(a.expert_layout, ExpertLayout::Dense);
 }
 
-/// Gemma 2 and 3 must be refused with a reason, not silently mis-run.
-/// Each refusal names machinery the tape genuinely cannot express.
+/// Gemma 2 and 3 differ from Gemma 1 in four ways that change the
+/// arithmetic, each verified against a real config. None can be
+/// inferred from the tensor names alone.
 #[test]
-fn gemma2_and_3_are_refused_with_a_reason() {
-    // Sandwich norms: post_attention_layernorm moves onto the attention
-    // output and two feedforward norms appear.
-    let e = Arch::from_config(GEMMA1_CFG, &|n| {
-        gemma1_present(n) || n.contains("pre_feedforward_layernorm")
+fn gemma2_and_3_facts_are_detected() {
+    // Sandwich norms: the same `post_attention_layernorm` name means
+    // the pre-MLP norm in Gemma 1 and the post-attention norm in 2/3.
+    let g2 = Arch::from_config(GEMMA1_CFG, &|n| {
+        gemma1_present(n) || n.contains("feedforward_layernorm")
     })
-    .unwrap_err();
-    assert!(e.contains("sandwich norms"), "got: {e}");
+    .unwrap();
+    assert!(g2.behaviour.sandwich_norms);
+    let g1 = Arch::from_config(GEMMA1_CFG, &gemma1_present).unwrap();
+    assert!(!g1.behaviour.sandwich_norms, "Gemma 1 keeps Llama layout");
 
-    // Alternating sliding-window attention.
+    // Sliding window, with Gemma 2's 1:1 default period.
     let sw = GEMMA1_CFG.replace(r#""rope_theta": 10000.0"#, r#""sliding_window": 4096"#);
-    let e = Arch::from_config(&sw, &gemma1_present).unwrap_err();
-    assert!(e.contains("sliding-window"), "got: {e}");
+    let a = Arch::from_config(&sw, &gemma1_present).unwrap();
+    assert_eq!(a.window, 4096);
+    assert_eq!(a.sliding_period, 2, "Gemma 2 alternates 1:1");
+
+    // Gemma 3 runs five sliding layers then one full.
+    let sw3 = GEMMA1_CFG.replace(
+        r#""rope_theta": 10000.0"#,
+        r#""sliding_window": 1024, "sliding_window_pattern": 6"#,
+    );
+    assert_eq!(
+        Arch::from_config(&sw3, &gemma1_present)
+            .unwrap()
+            .sliding_period,
+        6
+    );
 
     // Logit softcapping, which is why HF disables SDPA for Gemma 2.
     let sc = GEMMA1_CFG.replace(
         r#""rope_theta": 10000.0"#,
-        r#""attn_logit_softcapping": 50.0"#,
+        r#""attn_logit_softcapping": 50.0, "final_logit_softcapping": 30.0"#,
     );
-    let e = Arch::from_config(&sc, &gemma1_present).unwrap_err();
-    assert!(e.contains("softcapping"), "got: {e}");
+    let a = Arch::from_config(&sc, &gemma1_present).unwrap();
+    assert_eq!(a.behaviour.attn_softcap, 50.0);
+    assert_eq!(a.behaviour.final_softcap, 30.0);
 
-    // gemma-2-27b and gemma-3-27b scale by query_pre_attn_scalar (144,
-    // 168), not head_dim. Running those at 1/sqrt(head_dim) is wrong.
+    // gemma-2-27b scales by 144 and gemma-3-27b by 168, neither of
+    // which is head_dim. Running those at 1/sqrt(head_dim) is wrong.
     let qs = GEMMA1_CFG.replace(
         r#""rope_theta": 10000.0"#,
         r#""query_pre_attn_scalar": 144"#,
     );
-    let e = Arch::from_config(&qs, &gemma1_present).unwrap_err();
-    assert!(e.contains("query_pre_attn_scalar"), "got: {e}");
+    assert_eq!(
+        Arch::from_config(&qs, &gemma1_present)
+            .unwrap()
+            .behaviour
+            .attn_scalar,
+        144.0
+    );
 }
 
-/// A Gemma 2 config whose scalar equals head_dim must not trip the scale
-/// check -- only a genuine mismatch should refuse.
+/// Absent a window, nothing is windowed -- and a window that is
+/// declared but switched off is not a window.
 #[test]
-fn matching_query_scalar_is_not_refused() {
-    let ok = GEMMA1_CFG.replace(
+fn declared_but_disabled_window_is_not_used() {
+    let a = Arch::from_config(GEMMA1_CFG, &gemma1_present).unwrap();
+    assert_eq!(a.window, 0);
+    assert_eq!(a.sliding_period, 0);
+
+    // Qwen2.5's shape: a window declared with use_sliding_window false.
+    let off = LLAMA_CFG.replace(
         r#""rope_theta": 10000.0"#,
-        r#""query_pre_attn_scalar": 256"#,
+        r#""sliding_window": 32768, "use_sliding_window": false"#,
     );
-    assert!(Arch::from_config(&ok, &gemma1_present).is_ok());
+    assert_eq!(Arch::from_config(&off, &no_attn_bias).unwrap().window, 0);
+}
+
+/// Without the field, the scale falls back to head_dim, which is right
+/// for every model but the 27B Gemmas.
+#[test]
+fn scalar_defaults_to_head_dim() {
+    let a = Arch::from_config(GEMMA1_CFG, &gemma1_present).unwrap();
+    assert_eq!(a.behaviour.attn_scalar, a.head_dim as f32);
+    assert_eq!(a.behaviour.attn_scalar, 256.0);
 }
 
 /// The artifact must satisfy the format's own contract: both expert

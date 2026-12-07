@@ -116,6 +116,31 @@ fn main() {
     let dev_ord: i32 = std::env::var("ZERU_DEV").ok()
         .and_then(|v| v.parse().ok()).unwrap_or(0);
     let d = Device::new(dev_ord).expect("device");
+
+    // The runtime refuses what it cannot execute correctly. The compiler
+    // now records sandwich norms, sliding windows and logit softcapping
+    // rather than refusing them, because the artifact should describe
+    // the model faithfully -- but the CUDA kernels do not yet implement
+    // them, and running anyway would produce fluent nonsense.
+    //
+    // This check lives here, not in the compiler, so the artifact stays
+    // a true description and each backend states its own limits.
+    let unsupported = |h: &zeru_format::header::Header| -> Option<String> {
+        use zeru_format::header::flags as f;
+        if h.flags & f::SANDWICH_NORMS != 0 {
+            return Some("sandwich norms (Gemma 2/3)".into());
+        }
+        if h.shape.window != 0 {
+            return Some(format!(
+                "sliding-window attention ({} tokens, period {})",
+                h.shape.window, h.shape.sliding_period
+            ));
+        }
+        if h.shape.attn_softcap != 0.0 || h.shape.final_softcap != 0.0 {
+            return Some("logit softcapping (Gemma 2)".into());
+        }
+        None
+    };
     eprintln!("device: {}", d.name());
 
     // --- cold start ---
@@ -124,6 +149,12 @@ fn main() {
     let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
 
     let h = *art.header();
+    if let Some(what) = unsupported(&h) {
+        eprintln!("this artifact needs {what}, which the CUDA backend does not");
+        eprintln!("implement yet. The compiler records it faithfully; the");
+        eprintln!("kernels are what is missing.");
+        std::process::exit(1);
+    }
     let shape = h.shape;
     eprintln!("artifact: {:.2} GB, {} layers, {}/{} experts, vocab {}",
         art.file_len() as f64 / 1e9, shape.n_layers,
@@ -441,7 +472,9 @@ fn main() {
     let mut ap = AttnFastParams {
         n_heads: shape.n_heads, n_kv_heads: shape.n_kv_heads,
         head_dim: hd as u32, page_size: page, max_pages: pages,
-        scale: 1.0 / (hd as f32).sqrt(),
+        // From the artifact, not head_dim: gemma-2-27b scales by 144
+        // and gemma-3-27b by 168.
+        scale: 1.0 / h.shape.attn_scalar.max(1.0).sqrt(),
     };
     let mut mpr = MoeParams {
         d_model: dm as u32, ffn_dim: ffn as u32,

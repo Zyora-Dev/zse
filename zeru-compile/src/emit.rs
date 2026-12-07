@@ -438,6 +438,25 @@ only the embedding may be full precision"
 
             let n2 = self.place_norm(&a.tensor("norm2", l, 0))?;
 
+            // Gemma 2/3 bracket the MLP with two more norms, and treat
+            // norm2 as a post-attention norm rather than a pre-MLP one.
+            // Three more tensors than any op has room for, so they ride
+            // on a Prefetch marked imm=3.
+            if a.behaviour.sandwich_norms {
+                let pre = self.place_norm(&a.tensor("pre_ffn_norm", l, 0))?;
+                let post = self.place_norm(&a.tensor("post_ffn_norm", l, 0))?;
+                ops.push(Op {
+                    kind: OpKind::Prefetch,
+                    layer: l as u16,
+                    kernel: 0,
+                    inputs: [INVALID_BUFFER; 4],
+                    outputs: [INVALID_BUFFER; 2],
+                    imm: 3,
+                    tensors: [pre, post, INVALID_TENSOR],
+                    grid: [0, 1, 1],
+                });
+            }
+
             // Dense: one FFN over every token, so there is nothing to
             // route. The gate/up/down tensors are placed identically, so
             // the runtime difference is only that no expert ids are read.
@@ -614,7 +633,11 @@ only the embedding may be full precision"
             ffn_dim: a.ffn_dim as u32,
             vocab_size: a.vocab_size as u32,
             max_seq_len: max_seq,
-            window: 0,
+            window: a.window,
+            sliding_period: a.sliding_period,
+            attn_scalar: a.behaviour.attn_scalar,
+            attn_softcap: a.behaviour.attn_softcap,
+            final_softcap: a.behaviour.final_softcap,
             quant_group: a.group_size as u32,
             n_experts: a.n_experts as u32,
             n_experts_active: if a.expert_layout == ExpertLayout::Dense {

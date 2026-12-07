@@ -87,6 +87,16 @@ pub struct ModelShape {
     pub max_seq_len: u32,
     /// Sliding window size, 0 if not windowed.
     pub window: u32,
+    /// Layers repeat with this period; the last of each period sees full
+    /// context and the rest are windowed. 0 when unwindowed.
+    pub sliding_period: u32,
+    /// Softmax scale denominator. Equals head_dim except on the 27B
+    /// Gemmas, where it is 144 and 168.
+    pub attn_scalar: f32,
+    /// tanh cap on attention logits, 0 when absent (Gemma 2).
+    pub attn_softcap: f32,
+    /// tanh cap on final logits, 0 when absent (Gemma 2).
+    pub final_softcap: f32,
     /// Quantization group size (e.g. 64, 128). 0 for non-grouped schemes.
     pub quant_group: u32,
     /// MoE: total experts per layer. 0 for dense models.
@@ -124,6 +134,13 @@ pub mod flags {
     pub const TIED_EMBEDDINGS: u32 = 1 << 2;
     /// FFN activation is GeLU (tanh approximation), not SiLU.
     pub const GELU_ACTIVATION: u32 = 1 << 3;
+    /// q/k/v carry an additive learned bias (Qwen2).
+    pub const ATTN_BIAS: u32 = 1 << 4;
+    /// `post_attention_layernorm` normalises the attention output, and
+    /// two further norms bracket the MLP (Gemma 2/3). The same tensor
+    /// name means the pre-MLP norm everywhere else, so this cannot be
+    /// inferred from the tape.
+    pub const SANDWICH_NORMS: u32 = 1 << 5;
 }
 
 /// Fixed-size head of the file. `#[repr(C)]` and explicit padding so the

@@ -37,7 +37,7 @@ pub enum ExpertLayout {
 /// read: `norm_topk_prob` is false for OLMoE and true for Qwen3, and
 /// getting it wrong doubled every layer's output while still producing
 /// fluent text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Behaviour {
     /// Divide the selected router weights by their sum.
     pub norm_topk_prob: bool,
@@ -61,6 +61,17 @@ pub struct Behaviour {
     /// The q/k/v projections carry an additive learned bias. Qwen2 does;
     /// Llama, Qwen3 and OLMoE do not.
     pub attn_bias: bool,
+    /// Gemma 2/3: `post_attention_layernorm` normalises the attention
+    /// output rather than the MLP input, and two more norms bracket the
+    /// MLP.
+    pub sandwich_norms: bool,
+    /// Softmax scale denominator. Equals head_dim except on the 27B
+    /// Gemmas (144 and 168).
+    pub attn_scalar: f32,
+    /// tanh cap on attention logits, 0 when absent.
+    pub attn_softcap: f32,
+    /// tanh cap on final logits, 0 when absent.
+    pub final_softcap: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +94,11 @@ pub struct Arch {
     pub bits: usize,
     pub rms_eps: f32,
     pub rope_theta: f32,
+    /// Sliding window size, 0 when every layer sees full context.
+    pub window: u32,
+    /// Layers repeat with this period; the last of each period is full
+    /// attention, the rest are windowed. 0 when unwindowed.
+    pub sliding_period: u32,
     pub behaviour: Behaviour,
     /// Tensor-name templates, with `{l}` for the layer and `{e}` for the
     /// expert. Keeping these as data rather than code is what lets a new
@@ -145,6 +161,14 @@ fn hf_names() -> BTreeMap<&'static str, String> {
     m.insert("k", "model.layers.{l}.self_attn.k_proj".into());
     m.insert("v", "model.layers.{l}.self_attn.v_proj".into());
     m.insert("o", "model.layers.{l}.self_attn.o_proj".into());
+    m.insert(
+        "pre_ffn_norm",
+        "model.layers.{l}.pre_feedforward_layernorm.weight".into(),
+    );
+    m.insert(
+        "post_ffn_norm",
+        "model.layers.{l}.post_feedforward_layernorm.weight".into(),
+    );
     m.insert("q_norm", "model.layers.{l}.self_attn.q_norm.weight".into());
     m.insert("k_norm", "model.layers.{l}.self_attn.k_norm.weight".into());
     m.insert("router", "model.layers.{l}.mlp.gate".into());
@@ -279,42 +303,47 @@ only default RoPE works"
         //     (Gemma 2), which is why HF disables SDPA for it
         //
         // Verified against unsloth/gemma-2-9b and unsloth/gemma-3-1b-it.
-        if gemma_like && present("model.layers.0.pre_feedforward_layernorm.weight") {
-            return Err(format!(
-                "{model_type}: sandwich norms (pre/post_feedforward_layernorm) \
-are not supported yet; Gemma 1 works, Gemma 2 and 3 do not"
-            ));
-        }
+        // Gemma 2 and 3 wrap each sublayer in norms. The same
+        // `post_attention_layernorm` name means the pre-MLP norm in
+        // Gemma 1 and Llama, but in Gemma 2/3 it normalises the
+        // attention OUTPUT before the residual add, and two further
+        // norms bracket the MLP. The names do not distinguish the two
+        // layouts, so the extra tensors are probed.
+        let sandwich_norms =
+            gemma_like && present("model.layers.0.pre_feedforward_layernorm.weight");
         // A declared window is not a used one: Qwen2.5 ships
         // `sliding_window: 32768` with `use_sliding_window: false` and is
         // plain full attention. Refuse only when it is actually enabled.
-        let sliding_on = num(json, "sliding_window").is_some()
-            && flag(json, "use_sliding_window").unwrap_or(gemma_like);
-        if sliding_on {
-            return Err(format!(
-                "{model_type}: alternating sliding-window attention is not \
-supported yet"
-            ));
-        }
-        if num(json, "attn_logit_softcapping").is_some()
-            || num(json, "final_logit_softcapping").is_some()
-        {
-            return Err(format!(
-                "{model_type}: logit softcapping is not supported yet"
-            ));
-        }
+        // A declared window is not a used one: Qwen2.5 ships
+        // `sliding_window: 32768` with `use_sliding_window: false` and
+        // is plain full attention.
+        let window = num(json, "sliding_window")
+            .filter(|_| flag(json, "use_sliding_window").unwrap_or(gemma_like))
+            .map(|v| v as u32)
+            .unwrap_or(0);
+        // Gemma 2 alternates 1:1 starting with a sliding layer; Gemma 3
+        // runs 5 sliding then 1 full, full where (i+1) % 6 == 0. Both
+        // verified against unsloth/gemma-2-9b and gemma-3-1b-it.
+        let sliding_period = if window == 0 {
+            0
+        } else {
+            num(json, "sliding_window_pattern")
+                .map(|v| v as u32)
+                .unwrap_or(2)
+        };
+        // Gemma 2 caps attention and final logits with
+        // x/c -> tanh -> x*c. Gemma 3 declares both fields as null.
+        let attn_softcap = num(json, "attn_logit_softcapping").unwrap_or(0.0) as f32;
+        let final_softcap = num(json, "final_logit_softcapping").unwrap_or(0.0) as f32;
         // Gemma 2/3 scale attention by query_pre_attn_scalar, which is not
         // head_dim for the 27B models (144 and 168). Running those with
         // 1/sqrt(head_dim) is silently wrong, so refuse the mismatch.
-        if let Some(q) = num(json, "query_pre_attn_scalar") {
-            let hd = num(json, "head_dim").unwrap_or((d_model / n_heads) as f64);
-            if (q - hd).abs() > 0.5 {
-                return Err(format!(
-                    "{model_type}: query_pre_attn_scalar {q} differs from \
-head_dim {hd}; this model needs a non-default attention scale"
-                ));
-            }
-        }
+        // The softmax scale is 1/sqrt(query_pre_attn_scalar), which
+        // equals head_dim for most models but not for gemma-2-27b (144)
+        // or gemma-3-27b (168).
+        let attn_scalar = num(json, "query_pre_attn_scalar")
+            .map(|v| v as f32)
+            .unwrap_or_else(|| num(json, "head_dim").unwrap_or((d_model / n_heads) as f64) as f32);
 
         Ok(Arch {
             expert_layout,
@@ -347,6 +376,8 @@ head_dim {hd}; this model needs a non-default attention scale"
             bits: num(json, "bits").unwrap_or(4.0) as usize,
             rms_eps: num(json, "rms_norm_eps").unwrap_or(1e-5) as f32,
             rope_theta: num(json, "rope_theta").unwrap_or(10000.0) as f32,
+            window,
+            sliding_period,
             behaviour: Behaviour {
                 norm_topk_prob: norm_topk,
                 qk_norm,
@@ -362,6 +393,10 @@ head_dim {hd}; this model needs a non-default attention scale"
                 tied_embeddings: !present("lm_head.weight") && !present("lm_head.scales"),
                 gelu_activation: act.contains("gelu"),
                 attn_bias,
+                sandwich_norms,
+                attn_scalar,
+                attn_softcap,
+                final_softcap,
             },
             names,
         })
