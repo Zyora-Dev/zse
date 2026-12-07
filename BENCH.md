@@ -2731,3 +2731,105 @@ argument for batching, not for more replicas.
 | Qwen3-30B, 1 GPU decode | 52 | **131.3** |
 | Qwen3-30B, 2 GPU aggregate | — | **261.0** |
 | OLMoE, 1 GPU | 155 | **357** |
+
+---
+
+# A home for artifacts, and a Linux build that is checked in (2026-12-07)
+
+Two failures from the two-replica run, fixed at the root.
+
+## Compiling Qwen3 cost 105 s and 17 GB, and we kept losing it
+
+The artifact had no home. It was written wherever the caller pointed --
+usually inside the checkout, beside `target/` -- so a disk cleanup took
+it and the next benchmark rebuilt it from the checkpoint.
+
+`ZERU_MODEL_DIR` now names a persistent directory, and `zeruc <dir>`
+with no output path keys the artifact by **checkpoint digest,
+quantization, max_seq and `FORMAT_VERSION`**. A `cargo build` changes
+none of those, so it reuses the model.
+
+**The hit has to be cheap, and at first it was not:**
+
+| `zeruc model-qwen3` | |
+|---|---|
+| miss (compiles) | 111.3 s |
+| hit, first attempt | **13.6 s** |
+| hit, after reorder | **0.002 s** |
+
+13.6 s was almost entirely `sys`: `SafeTensors::open_dir` mapped all four
+shards before the store was consulted. A hit needs none of that, so the
+store is now answered from `config.json` and directory metadata alone.
+That shortcut is only safe while the config-derived key matches the one
+`Arch` would produce, so a test asserts they agree on both model configs.
+
+## Only finished builds get a name
+
+Compile to `.<name>.<pid>.partial` beside the destination, **validate the
+header, then `rename`** -- atomic, same filesystem. A compile that dies
+leaves a temp file, never an artifact that opens and produces garbage.
+
+`is_complete` parses the header rather than calling `exists()`, because
+the file the full disk left behind existed and was useless.
+
+## Two writers, one build
+
+An `O_EXCL` lock per artifact. The loser waits, then finds a hit. The
+holder's pid is recorded so a lock from a crashed process is broken via
+`kill(pid, 0)` instead of waiting out the timeout.
+
+**A real bug the live race exposed:** `std::process::exit` does not run
+destructors, so the first failing compile left its lock behind. Every
+error path after the lock is taken now releases it explicitly.
+
+## The space check earned itself immediately
+
+The racing compile asked for `--force`:
+
+```
+refusing to compile: need 18.2 GB (17.2 artifact + 1.1 scratch),
+11.1 GB free on /home/zyora/zeru-models
+```
+
+Correct and non-obvious: replacing an artifact needs room for both copies
+at once. Previously this filled the disk at 96% and took unrelated work
+with it.
+
+`free_bytes` shells out to `df -Pk`. A hand-bound `statvfs` was tried and
+**returned `u64::MAX`** -- macOS packs 32-bit block counts into a 64-byte
+struct, Linux uses 64-bit. A wrong answer defeats the whole point of a
+preflight, and the overflow in `need + SCRATCH` that hid behind it was
+caught by the test that exercised it.
+
+## Cleanup is explicit
+
+`--list`, `--prune` (dry run by default, `--yes` to act, `--keep N`), and
+`--pin` for the benchmark artifact. Verified in a throwaway store: a
+pinned artifact survives `--prune --yes`.
+
+## The Linux build was never reproducible
+
+The real cause of `package ID specification 'zeru-compile' did not match
+any packages` was not the missing member -- it was that
+**`Cargo-linux.toml` was never tracked by git.** It existed only on the
+A100 box, so no checkout could reproduce the Linux build.
+
+It is now tracked, with `zeru-compile` included (it has no Metal
+dependency; the exclusion was never necessary), and
+`./scripts/build-linux-a100 --check` prints the resolved toolchain, GPU
+arch, workspace members, model dir and commit, then proves the binaries
+work. **It needs no checkpoint and no GPU**, so it catches a missing
+workspace member in seconds rather than after a 17 GB download.
+
+## Still true afterwards
+
+Both replicas load the *same* on-disk artifact while keeping their own
+GPU allocations:
+
+| | tok/s |
+|---|---|
+| dev 0 | 133.7 |
+| dev 1 | 131.8 |
+| **aggregate** | **265.5** |
+
+Bit-identical output. 23 tests pass on both hosts.

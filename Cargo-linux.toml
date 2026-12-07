@@ -1,0 +1,29 @@
+# Workspace for Linux/CUDA hosts.
+#
+# Same as Cargo.toml minus `zeru-metal`, which does not build off macOS.
+# Every other member is included -- notably `zeru-compile`, whose absence
+# here meant `cargo build -p zeru-compile` failed on the A100 box with
+# "did not match any packages" while working fine on the Mac.
+#
+# This file is tracked. It previously existed only on the server, which is
+# why no checkout could reproduce the Linux build.
+[workspace]
+resolver = "2"
+members = [
+    "zeru-format",
+    "zeru-runtime",
+    "zeru-cache",
+    "zeru-cachesim",
+    "zeru-cuda",
+    "zeru-compile",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

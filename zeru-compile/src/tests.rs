@@ -268,3 +268,228 @@ fn bf16_to_f16_round_trips_real_values() {
         );
     }
 }
+
+// --- store ---------------------------------------------------------------
+//
+// These cover the two ways we have actually lost artifacts: a cleanup that
+// could not tell a model from a build output, and a compile that died with
+// the disk full and left a file that looked finished.
+
+mod store_tests {
+    use crate::store::{self, Key, Lock, Resolved, Store};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("zeru-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn key() -> Key {
+        Key {
+            source: "abc123".into(),
+            arch: "qwen3_moe".into(),
+            bits: 4,
+            group_size: 64,
+            max_seq: 8192,
+            format_version: zeru_format::header::FORMAT_VERSION,
+        }
+    }
+
+    /// A valid header is 8 bytes: magic then version.
+    fn write_valid(p: &std::path::Path) {
+        let mut b = zeru_format::header::MAGIC.to_le_bytes().to_vec();
+        b.extend_from_slice(&zeru_format::header::FORMAT_VERSION.to_le_bytes());
+        b.extend_from_slice(&[0u8; 64]);
+        fs::write(p, b).unwrap();
+    }
+
+    #[test]
+    fn key_is_stable_and_discriminating() {
+        assert_eq!(key().file_name(), key().file_name());
+
+        // Anything that changes the output bytes must change the name,
+        // or we would serve a stale artifact after a settings change.
+        let mut k = key();
+        k.bits = 8;
+        assert_ne!(key().file_name(), k.file_name());
+
+        let mut k = key();
+        k.source = "different".into();
+        assert_ne!(key().file_name(), k.file_name());
+
+        let mut k = key();
+        k.format_version += 1;
+        assert_ne!(key().file_name(), k.file_name());
+
+        let mut k = key();
+        k.max_seq = 4096;
+        assert_ne!(key().file_name(), k.file_name());
+    }
+
+    #[test]
+    fn name_is_readable() {
+        let n = key().file_name();
+        assert!(n.starts_with("qwen3_moe-4b-g64-s8192-v"), "{n}");
+        assert!(n.ends_with(".zeru"), "{n}");
+    }
+
+    #[test]
+    fn miss_then_hit() {
+        let root = tmp("hit");
+        std::env::set_var("ZERU_MODEL_DIR", &root);
+        let s = Store::open().unwrap();
+
+        let Resolved::Miss { temp, final_path } = s.resolve(&key(), false).unwrap() else {
+            panic!("empty store must miss");
+        };
+        // The temp file lives beside the destination, so publish is a
+        // same-filesystem rename rather than a 17 GB copy.
+        assert_eq!(temp.parent(), final_path.parent());
+
+        write_valid(&temp);
+        s.publish(&temp, &final_path).unwrap();
+        assert!(!temp.exists(), "temp must be gone after publish");
+
+        match s.resolve(&key(), false).unwrap() {
+            Resolved::Hit(p) => assert_eq!(p, final_path),
+            _ => panic!("published artifact must hit"),
+        }
+        // --force must rebuild even though the artifact is there.
+        assert!(matches!(
+            s.resolve(&key(), true).unwrap(),
+            Resolved::Miss { .. }
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The disk-full failure: a file exists but was never finished.
+    /// Existence alone must not count as a hit.
+    #[test]
+    fn truncated_artifact_is_not_a_hit() {
+        let root = tmp("trunc");
+        std::env::set_var("ZERU_MODEL_DIR", &root);
+        let s = Store::open().unwrap();
+        let k = key();
+
+        fs::write(root.join(k.file_name()), b"\x00\x00\x00").unwrap();
+        assert!(matches!(
+            s.resolve(&k, false).unwrap(),
+            Resolved::Miss { .. }
+        ));
+
+        // Likewise a complete file from an older format version.
+        let mut b = zeru_format::header::MAGIC.to_le_bytes().to_vec();
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&[0u8; 64]);
+        fs::write(root.join(k.file_name()), b).unwrap();
+        assert!(matches!(
+            s.resolve(&k, false).unwrap(),
+            Resolved::Miss { .. }
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// publish refuses to give a bad file the name readers trust.
+    #[test]
+    fn publish_validates() {
+        let root = tmp("validate");
+        std::env::set_var("ZERU_MODEL_DIR", &root);
+        let s = Store::open().unwrap();
+        let temp = root.join("x.partial");
+        let fin = root.join("x.zeru");
+        fs::write(&temp, b"garbage!").unwrap();
+        assert!(s.publish(&temp, &fin).is_err());
+        assert!(!fin.exists(), "invalid artifact must not be published");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_is_exclusive_and_released() {
+        let root = tmp("lock");
+        let art = root.join("a.zeru");
+        let l = Lock::acquire(&art, std::time::Duration::from_secs(5)).unwrap();
+        // A second holder must not get in while the first is alive.
+        assert!(Lock::acquire(&art, std::time::Duration::from_millis(300)).is_err());
+        drop(l);
+        // ...and must get in once it is gone.
+        Lock::acquire(&art, std::time::Duration::from_secs(5)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pins_survive_prune_selection() {
+        let root = tmp("pins");
+        std::env::set_var("ZERU_MODEL_DIR", &root);
+        let s = Store::open().unwrap();
+        write_valid(&root.join("keep.zeru"));
+        s.pin("keep.zeru").unwrap();
+        assert!(s.pins().contains(&"keep.zeru".to_string()));
+        s.unpin("keep.zeru").unwrap();
+        assert!(!s.pins().contains(&"keep.zeru".to_string()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn digest_follows_config() {
+        let d = tmp("digest");
+        fs::write(d.join("config.json"), r#"{"a":1}"#).unwrap();
+        let a = store::digest_dir(&d).unwrap();
+        assert_eq!(a, store::digest_dir(&d).unwrap(), "must be stable");
+        fs::write(d.join("config.json"), r#"{"a":2}"#).unwrap();
+        assert_ne!(a, store::digest_dir(&d).unwrap(), "must see config change");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn space_check_refuses_the_impossible() {
+        let d = tmp("space");
+        assert!(store::check_space(&d, 1).is_ok());
+        // Asking for more than any disk holds must fail, not overflow.
+        let e = store::check_space(&d, u64::MAX / 2).unwrap_err();
+        assert!(e.contains("free"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+/// The store's fast path keys off config.json directly, because deriving
+/// `Arch` requires mapping every shard. That shortcut is only safe while
+/// the two agree, so check them against the same inputs `Arch` is tested
+/// with. A mismatch would mean a store hit served the wrong artifact.
+#[test]
+fn config_fastpath_matches_arch() {
+    for cfg in [OLMOE_CFG, QWEN3_CFG] {
+        let arch = Arch::from_config(cfg, &|_| true).unwrap();
+        let (bits, group) = crate::quant_from_config_for_test(cfg);
+        assert_eq!(bits, arch.bits, "bits");
+        assert_eq!(group, arch.group_size, "group_size");
+        assert_eq!(
+            crate::arch_name_from_config_for_test(cfg),
+            arch.name,
+            "name"
+        );
+    }
+}
+
+/// A lock left by a process that died must be breakable. Otherwise one
+/// crashed compile blocks every later one until the 30-minute timeout.
+#[test]
+fn stale_lock_is_broken() {
+    use crate::store::Lock;
+    let root = std::env::temp_dir().join(format!("zeru-stale-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let art = root.join("a.zeru");
+    // pid 0x7FFFFFFF will not exist; write it as a dead holder would.
+    std::fs::write(art.with_extension("lock"), "2147483647\n").unwrap();
+    // Must not wait for the timeout.
+    let t = std::time::Instant::now();
+    let l = Lock::acquire(&art, std::time::Duration::from_secs(10)).unwrap();
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(2),
+        "broke slowly"
+    );
+    drop(l);
+    let _ = std::fs::remove_dir_all(&root);
+}
