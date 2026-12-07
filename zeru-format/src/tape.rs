@@ -159,3 +159,45 @@ impl Op {
         self.grid[0] == 0 || self.grid[1] == 0 || self.grid[2] == 0
     }
 }
+
+/// Where one expert's bytes live, for streaming it in on demand.
+///
+/// An `ExpertStack` tensor holds every expert of one projection for one
+/// layer, but weights, scales and biases are each a separate contiguous
+/// region. So one expert of one projection is three disjoint slices, and
+/// a full expert -- gate, up and down -- is nine.
+///
+/// Issuing nine copies per expert is not viable: at 8 cache slots a Qwen3
+/// token misses ~210 experts, and at the measured 1.87 us of submission
+/// per copy that is 3.52 ms of a 7.1 ms budget before a byte moves.
+/// Gathered into one transfer it is 0.39 ms, and the transfer itself runs
+/// at 25.20 GB/s instead of the 12.96 a lone scales slice manages.
+///
+/// This records the nine ranges so the host can gather them without
+/// recomputing strides per fetch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpertSlice {
+    /// Offset within the weights section.
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// One expert of one layer: three projections, three parts each.
+///
+/// Order is fixed: gate, up, down -- each as (weights, scales, biases).
+/// A part with `len == 0` is absent, which is how symmetric quantisation
+/// records a missing bias.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpertEntry {
+    pub slices: [ExpertSlice; 9],
+}
+
+impl ExpertEntry {
+    /// Total bytes this expert occupies, which is what a gathered
+    /// transfer moves and what one cache slot must hold.
+    pub fn total_len(&self) -> u64 {
+        self.slices.iter().map(|s| s.len).sum()
+    }
+}

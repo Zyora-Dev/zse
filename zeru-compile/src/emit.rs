@@ -80,6 +80,9 @@ pub struct Compiler<'a> {
     /// Flat list of (source name, destination offset) to copy.
     copies: Vec<(String, u64)>,
     cursor: u64,
+    /// Per-(layer, expert) byte ranges, flat: layer * n_experts + e.
+    /// Empty for a dense model.
+    expert_index: Vec<ExpertEntry>,
 }
 
 impl<'a> Compiler<'a> {
@@ -91,6 +94,7 @@ impl<'a> Compiler<'a> {
             index: HashMap::new(),
             copies: Vec::new(),
             cursor: 0,
+            expert_index: Vec::new(),
         }
     }
 
@@ -465,6 +469,10 @@ only the embedding may be full precision"
             let g = self.place_expert_stack(l, "gate")?;
             let u = self.place_expert_stack(l, "up")?;
             let dn = self.place_expert_stack(l, "down")?;
+            // Record where each expert's nine slices live, so streaming
+            // can gather one expert in a single read instead of
+            // recomputing three strides per fetch.
+            self.index_experts(l, [g, u, dn]);
             ops.push(Op {
                 kind: OpKind::MoeExpert,
                 layer: l as u16,
@@ -501,6 +509,55 @@ only the embedding may be full precision"
         });
 
         Ok(ops)
+    }
+
+    /// Record the per-expert byte ranges for one layer.
+    ///
+    /// An ExpertStack packs every expert of one projection contiguously,
+    /// so expert `e` occupies a uniform slice of each of the three
+    /// regions. Dividing by `n_experts` is exact: the compiler always
+    /// records rows-per-expert, whichever layout the checkpoint used.
+    fn index_experts(&mut self, layer: usize, stacks: [TensorId; 3]) {
+        let ne = self.arch.n_experts as u64;
+        if ne == 0 {
+            return; // dense: nothing to stream per expert
+        }
+        if self.expert_index.len() < (layer + 1) * ne as usize {
+            self.expert_index
+                .resize((layer + 1) * ne as usize, ExpertEntry::default());
+        }
+        for e in 0..ne {
+            let mut entry = ExpertEntry::default();
+            for (p, &tid) in stacks.iter().enumerate() {
+                let t = &self.tensors[tid as usize];
+                // Each region divides evenly across experts; a region
+                // that is absent (len 0) stays absent.
+                for (k, (off, len)) in [
+                    (t.data_offset, t.data_len),
+                    (t.scales_offset, t.scales_len),
+                    (t.biases_offset, t.biases_len),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    entry.slices[p * 3 + k] = if len == 0 {
+                        ExpertSlice { offset: 0, len: 0 }
+                    } else {
+                        let per = len / ne;
+                        ExpertSlice {
+                            offset: off + e * per,
+                            len: per,
+                        }
+                    };
+                }
+            }
+            self.expert_index[layer * ne as usize + e as usize] = entry;
+        }
+    }
+
+    /// The per-expert index, empty for a dense model.
+    pub fn expert_index(&self) -> &[ExpertEntry] {
+        &self.expert_index
     }
 
     pub fn weights_len(&self) -> u64 {
@@ -568,6 +625,10 @@ only the embedding may be full precision"
         let s_plan = sec(plan_bytes, &mut cursor);
         let s_tape = sec(tape_bytes, &mut cursor);
         let s_table = sec(table_bytes, &mut cursor);
+        // The expert index comes before the weights so a reader can map
+        // it without pulling in 17 GB.
+        let index_bytes = (self.expert_index.len() * core::mem::size_of::<ExpertEntry>()) as u64;
+        let s_index = sec(index_bytes, &mut cursor);
         let s_weights = sec(self.cursor, &mut cursor);
 
         let header = Header {
@@ -584,7 +645,7 @@ only the embedding may be full precision"
             tape: s_tape,
             tensor_table: s_table,
             weights: s_weights,
-            expert_index: SectionRef { offset: 0, len: 0 },
+            expert_index: s_index,
             tokenizer: SectionRef { offset: 0, len: 0 },
             metadata: SectionRef { offset: 0, len: 0 },
             content_digest: [0u8; 32],
@@ -649,6 +710,19 @@ only the embedding may be full precision"
             table_blob.extend_from_slice(&b);
         }
         wr(&mut f, s_table.offset, &table_blob)?;
+
+        // Per-expert byte ranges, so streaming gathers an expert in one
+        // read rather than recomputing strides per fetch.
+        if !self.expert_index.is_empty() {
+            let mut idx_blob = Vec::with_capacity(index_bytes as usize);
+            for ee in &self.expert_index {
+                // SAFETY: ExpertEntry is repr(C) POD.
+                let b: [u8; core::mem::size_of::<ExpertEntry>()] =
+                    unsafe { core::mem::transmute_copy(ee) };
+                idx_blob.extend_from_slice(&b);
+            }
+            wr(&mut f, s_index.offset, &idx_blob)?;
+        }
 
         // Weights, copied in the order the compiler placed them.
         //

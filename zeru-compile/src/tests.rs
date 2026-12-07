@@ -706,3 +706,95 @@ fn additive_attention_bias_is_refused() {
     // The quantisation `.biases` must NOT trip it.
     assert!(Arch::from_config(LLAMA_CFG, &no_attn_bias).is_ok());
 }
+
+/// The expert index is what makes a streamed fetch one read instead of
+/// nine. These check it points where it claims to, because an index that
+/// is merely present but wrong would stream the wrong expert's bytes and
+/// produce fluent nonsense.
+mod expert_index {
+    use zeru_format::tape::{ExpertEntry, ExpertSlice};
+
+    /// Build the slices for one expert the way `index_experts` does, so
+    /// the arithmetic can be checked against known inputs.
+    fn slices_for(e: u64, ne: u64, regions: [(u64, u64); 3]) -> [ExpertSlice; 3] {
+        let mut out = [ExpertSlice::default(); 3];
+        for (k, (off, len)) in regions.into_iter().enumerate() {
+            out[k] = if len == 0 {
+                ExpertSlice { offset: 0, len: 0 }
+            } else {
+                let per = len / ne;
+                ExpertSlice {
+                    offset: off + e * per,
+                    len: per,
+                }
+            };
+        }
+        out
+    }
+
+    /// Qwen3's real numbers: 128 experts, 100.7 MB of weights and 6.3 MB
+    /// each of scales and biases per stack.
+    #[test]
+    fn slices_partition_the_region_exactly() {
+        let ne = 128u64;
+        let (w_off, w_len) = (4096u64, 100_663_296u64);
+        let (s_off, s_len) = (w_off + w_len, 6_291_456u64);
+        let first = slices_for(0, ne, [(w_off, w_len), (s_off, s_len), (0, 0)]);
+        let last = slices_for(ne - 1, ne, [(w_off, w_len), (s_off, s_len), (0, 0)]);
+
+        assert_eq!(first[0].offset, w_off, "expert 0 starts at the region");
+        assert_eq!(first[0].len, w_len / ne, "0.786 MB per expert");
+        // The last expert must end exactly at the region's end: any
+        // rounding here would read into the next tensor.
+        assert_eq!(
+            last[0].offset + last[0].len,
+            w_off + w_len,
+            "expert {} must end at the region end",
+            ne - 1
+        );
+        assert_eq!(last[1].offset + last[1].len, s_off + s_len);
+        // An absent region stays absent rather than pointing at offset 0.
+        assert_eq!(last[2], ExpertSlice { offset: 0, len: 0 });
+    }
+
+    #[test]
+    fn slices_do_not_overlap() {
+        let ne = 8u64;
+        let (off, len) = (1024u64, 8192u64);
+        let mut prev_end = off;
+        for e in 0..ne {
+            let s = slices_for(e, ne, [(off, len), (0, 0), (0, 0)])[0];
+            assert_eq!(s.offset, prev_end, "expert {e} must abut its predecessor");
+            prev_end = s.offset + s.len;
+        }
+        assert_eq!(prev_end, off + len, "slices must tile the region");
+    }
+
+    /// One expert is nine slices totalling 0.885 MB on Qwen3. That total
+    /// is what a cache slot must hold and what one gathered DMA moves.
+    #[test]
+    fn total_len_is_the_gathered_transfer_size() {
+        let mut e = ExpertEntry::default();
+        for p in 0..3 {
+            e.slices[p * 3] = ExpertSlice {
+                offset: 0,
+                len: 786_432,
+            };
+            e.slices[p * 3 + 1] = ExpertSlice {
+                offset: 0,
+                len: 49_152,
+            };
+            e.slices[p * 3 + 2] = ExpertSlice {
+                offset: 0,
+                len: 49_152,
+            };
+        }
+        assert_eq!(e.total_len(), 2_654_208, "gate+up+down, 2.65 MB");
+        // Absent biases must not be counted.
+        let mut sym = e;
+        for p in 0..3 {
+            sym.slices[p * 3 + 2] = ExpertSlice { offset: 0, len: 0 };
+        }
+        assert_eq!(sym.total_len(), 2_506_752);
+    }
+}

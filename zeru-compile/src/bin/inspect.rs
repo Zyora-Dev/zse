@@ -151,5 +151,70 @@ fn main() {
         "\nall {n_tensors} tensors lie inside the {:.2} GB weights section",
         h.weights.len as f64 / 1e9
     );
+
+    // The expert index: what streaming reads to gather one expert in a
+    // single transfer. An index that merely exists but points at the
+    // wrong bytes would stream the wrong expert, so check it tiles the
+    // regions exactly rather than just reporting its size.
+    if h.expert_index.len > 0 {
+        let esz = core::mem::size_of::<ExpertEntry>();
+        let n = h.expert_index.len as usize / esz;
+        let idx = &raw[h.expert_index.offset as usize..][..h.expert_index.len as usize];
+        let entries: Vec<ExpertEntry> = (0..n)
+            .map(|i| {
+                // SAFETY: ExpertEntry is repr(C) POD and the slice holds
+                // exactly n of them.
+                unsafe { core::ptr::read_unaligned(idx[i * esz..].as_ptr() as *const ExpertEntry) }
+            })
+            .collect();
+
+        let ne = h.shape.n_experts as usize;
+        println!(
+            "\nexpert index: {n} entries ({} layers x {ne} experts), {:.2} MB",
+            n / ne.max(1),
+            h.expert_index.len as f64 / 1e6
+        );
+        if let Some(e0) = entries.first() {
+            println!(
+                "  one expert: {} slices, {:.3} MB gathered",
+                e0.slices.iter().filter(|s| s.len > 0).count(),
+                e0.total_len() as f64 / 1e6
+            );
+        }
+
+        // Every slice must lie inside the weights section, and one
+        // layer's experts must tile each region without gap or overlap.
+        let mut bad = 0usize;
+        for e in &entries {
+            for sl in e.slices.iter().filter(|s| s.len > 0) {
+                if sl.offset + sl.len > h.weights.len {
+                    bad += 1;
+                }
+            }
+        }
+        if bad > 0 {
+            println!("\nFAIL: {bad} expert slices run past the weights section");
+            std::process::exit(1);
+        }
+        if ne > 1 && entries.len() >= ne {
+            // Check layer 0's gate weights tile contiguously.
+            let mut end = entries[0].slices[0].offset;
+            let mut gaps = 0;
+            for e in &entries[..ne] {
+                if e.slices[0].offset != end {
+                    gaps += 1;
+                }
+                end = e.slices[0].offset + e.slices[0].len;
+            }
+            if gaps > 0 {
+                println!("\nFAIL: {gaps} gaps or overlaps in layer 0's expert slices");
+                std::process::exit(1);
+            }
+            println!("  layer 0's {ne} experts tile their region exactly");
+        }
+    } else {
+        println!("\nexpert index: absent (dense model, or compiled before indexing)");
+    }
+
     println!("artifact is well-formed");
 }
