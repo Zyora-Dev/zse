@@ -1882,3 +1882,86 @@ The runtime is unchanged between them. It reads a tape, binds tensors by
 offset, and applies flags the artifact carries. That is the division of
 labour the format exists for, and this is the first evidence it holds for
 a model it was not designed around.
+
+---
+
+# Attention was 67% of a token (2026-12-07)
+
+**Qwen3-30B: 52 -> 95 tok/s. OLMoE: 155 -> 265 tok/s.** Both 1.8x, from
+one kernel. Output unchanged on both models.
+
+## Profiling first, because guessing had failed
+
+19.2 ms per Qwen3 token against a 0.63 ms bandwidth floor is 30x off.
+Three previous attempts to explain that gap by reasoning were wrong, so
+every kernel in the real decode path was timed with CUDA events:
+
+| Kernel | us each | count | ms/token | % |
+|---|---|---|---|---|
+| **attention** | **268.3** | 48 | **12.88** | **67%** |
+| qkvo proj | 26.6 | 192 | 5.11 | 27% |
+| rmsnorm | 11.3 | 193 | 2.17 | 11% |
+| moe gate+up | 35.8 | 48 | 1.72 | 9% |
+| router topk | 27.7 | 48 | 1.33 | 7% |
+| moe down | 23.6 | 48 | 1.13 | 6% |
+| lm_head | 583.7 | 1 | 0.58 | 3% |
+
+Attention dominated. The MoE kernels I had been optimising were 17%
+combined.
+
+(The column sums above 100% because isolated timing adds per-launch
+overhead that overlaps in a real run. The ratios are the point.)
+
+268 us per layer for 0.52 MB of KV is **822x off** the bandwidth limit.
+
+## Two causes, and fixing either alone makes things worse
+
+**Occupancy.** Every thread held `float acc[128]` and the reduction used a
+32x128 float shared buffer: 32 KB of registers and 16 KB of shared per
+block. An A100 has 256 KB of registers and 164 KB of shared per SM, so
+that caps occupancy at a handful of blocks.
+
+This is the same defect found on Metal, where cutting the reduction slots
+from 32 to 8 gave 2x. It was never carried across to CUDA.
+
+**Parallelism.** Decode has one query, so one block per head dispatches
+32 blocks onto 108 SMs, and each then walks the whole sequence serially.
+
+Fixing occupancy alone (one thread per output dimension, one block per
+head) measured:
+
+| ctx | old | new | |
+|---|---|---|---|
+| 128 | 212 us | 112 us | **1.9x faster** |
+| 2048 | 393 us | 1663 us | **4.2x slower** |
+
+Faster where there is little work, far slower where there is a lot --
+exactly what too few blocks looks like.
+
+## Both together
+
+One thread per output dimension (accumulator is one register, shared
+state is one float) AND the sequence split into chunks, with a merge pass
+combining the partial online-softmax states:
+
+| ctx | old | new | speedup |
+|---|---|---|---|
+| 128 | 211 us | 27.7 us | **7.6x** |
+| 256 | 309 us | 41.0 us | **7.6x** |
+| 512 | 315 us | 67.6 us | 4.7x |
+| 1024 | 342 us | 120.8 us | 2.8x |
+| 2048 | 392 us | 227.3 us | 1.7x |
+
+Registers per block fall from 32 KB to about 1 KB, shared from 16 KB to
+16 bytes.
+
+## Current standing
+
+| | before | after | roofline |
+|---|---|---|---|
+| Qwen3-30B | 52 tok/s | **95 tok/s** | 1577 |
+| OLMoE | 155 tok/s | **265 tok/s** | 3350 |
+
+Still 16x off the bandwidth limit on Qwen3. The next targets are visible
+in the profile above: qkvo projections at 27% and the 870 kernel launches
+per token.

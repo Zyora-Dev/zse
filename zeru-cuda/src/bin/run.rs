@@ -184,8 +184,11 @@ fn main() {
     let f_router = mdec.function("router_topk").unwrap();
     let f_cast = mdec.function("cast_f32_f16").unwrap();
     let f_accum = mdec.function("accum_scaled").unwrap();
-    let f_attn = mdec.function("paged_attention_split").unwrap();
-    let f_merge = mdec.function("attention_merge").unwrap();
+    // The fast kernel: one thread per output dimension plus sequence
+    // chunking. Measured 7.6x at ctx 128 and 1.7x at ctx 2048 against the
+    // original, which was 67% of a Qwen3 token.
+    let f_attn = moff.function("paged_attention_fast").unwrap();
+    let f_merge = moff.function("attention_merge_fast").unwrap();
     let f_rope = mdec.function("rope_inplace").unwrap();
     let f_kvw = mdec.function("kv_write").unwrap();
     let f_argmax = mdec.function("argmax_kernel").unwrap();
@@ -226,10 +229,16 @@ fn main() {
         (0..n_layers).map(|_| d.alloc(kvel * 2).unwrap()).collect();
     let mut bt = d.upload(&(0..pages).collect::<Vec<u32>>()).unwrap();
 
-    let mut ap = AttnParams {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AttnFastParams {
+        n_heads: u32, n_kv_heads: u32, head_dim: u32,
+        page_size: u32, max_pages: u32, scale: f32,
+    }
+    let mut ap = AttnFastParams {
         n_heads: shape.n_heads, n_kv_heads: shape.n_kv_heads,
         head_dim: hd as u32, page_size: page, max_pages: pages,
-        seq_len: 0, scale: 1.0 / (hd as f32).sqrt(),
+        scale: 1.0 / (hd as f32).sqrt(),
     };
     let mut mpr = MoeParams {
         d_model: dm as u32, ffn_dim: ffn as u32,
@@ -323,11 +332,11 @@ fn main() {
                     ksrc.as_arg(), vb.as_arg(), kp[li].as_arg(), vp[li].as_arg(),
                     d_pos.as_arg(), arg(&mut pg), arg(&mut nkv), arg(&mut hdu)]).unwrap();
 
-                f_attn.launch((shape.n_heads, n_chunks, 1),(64,1,1),0, &mut [
+                f_attn.launch((shape.n_heads, n_chunks, 1),(hd as u32,1,1),0, &mut [
                     qsrc.as_arg(), kp[li].as_arg(), vp[li].as_arg(), bt.as_arg(),
                     pacc.as_arg(), pm.as_arg(), pl.as_arg(),
                     arg(&mut ap), arg(&mut nc), d_seq.as_arg()]).unwrap();
-                f_merge.launch((shape.n_heads,1,1),(1,1,1),0, &mut [
+                f_merge.launch((shape.n_heads,1,1),(hd as u32,1,1),0, &mut [
                     pacc.as_arg(), pm.as_arg(), pl.as_arg(), ao.as_arg(),
                     arg(&mut ap), arg(&mut nc)]).unwrap();
 

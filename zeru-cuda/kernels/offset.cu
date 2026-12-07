@@ -10,6 +10,15 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 
+struct AttnFastParams {
+    unsigned int n_heads;
+    unsigned int n_kv_heads;
+    unsigned int head_dim;
+    unsigned int page_size;
+    unsigned int max_pages;
+    float scale;
+};
+
 struct OffQ4 {
     unsigned long long w;   // byte offsets into the weights buffer
     unsigned long long s;
@@ -326,4 +335,144 @@ extern "C" __global__ void rmsnorm_heads_off(
     for (unsigned int i = tid; i < head_dim; i += n) {
         oh[i] = __float2half(__half2float(xh[i]) * s * __half2float(weight[i]));
     }
+}
+
+
+// Fast paged attention for decode.
+//
+// Two problems had to be fixed together, and fixing either alone makes
+// things worse at one end of the context range.
+//
+// OCCUPANCY. The original gave every thread a `float acc[128]` and used a
+// 32x128 float shared buffer: 32 KB of registers and 16 KB of shared per
+// block, which on an A100 caps occupancy at a handful of blocks per SM. It
+// measured 268 us per layer against a 0.3 us bandwidth floor and was 67%
+// of a whole Qwen3 token.
+//
+// PARALLELISM. Decode has one query, so a kernel with one block per head
+// dispatches only n_heads blocks. On 108 SMs that is starvation, and the
+// single block then walks the entire sequence serially. Measured: a
+// one-block-per-head version was 1.9x FASTER at ctx 128 and 4x SLOWER at
+// ctx 2048.
+//
+// This version does both: one thread per output dimension (so the
+// accumulator is one register and shared state is one float), and the
+// sequence split into chunks so there are n_heads * n_chunks blocks. Each
+// chunk emits a partial online-softmax state; `attention_merge_fast`
+// combines them, which is exact because the merge is associative.
+extern "C" __global__ void paged_attention_fast(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k_pages,
+    const __half* __restrict__ v_pages,
+    const unsigned int* __restrict__ block_table,
+    float* __restrict__ part_acc,    // [head][chunk][head_dim]
+    float* __restrict__ part_m,      // [head][chunk]
+    float* __restrict__ part_l,
+    AttnFastParams p,
+    unsigned int n_chunks,
+    const unsigned int* __restrict__ seq_len_ptr)
+{
+    const unsigned int head  = blockIdx.x;
+    const unsigned int chunk = blockIdx.y;
+    if (head >= p.n_heads || chunk >= n_chunks) return;
+
+    const unsigned int d = threadIdx.x;
+    const unsigned int hd = p.head_dim;
+    if (d >= hd) return;
+
+    const unsigned int len = seq_len_ptr[0];
+    const unsigned int per_chunk = (len + n_chunks - 1) / n_chunks;
+    const unsigned int start = chunk * per_chunk;
+    const unsigned int end = min(start + per_chunk, len);
+    const size_t out_base = ((size_t)head * n_chunks + chunk) * hd;
+
+    if (start >= end) {
+        part_acc[out_base + d] = 0.0f;
+        if (d == 0) {
+            part_m[head * n_chunks + chunk] = -INFINITY;
+            part_l[head * n_chunks + chunk] = 0.0f;
+        }
+        return;
+    }
+
+    const unsigned int group = p.n_heads / p.n_kv_heads;
+    const unsigned int kv_head = head / group;
+    const float qd = __half2float(q[(size_t)head * hd + d]);
+
+    // Only the dot product crosses threads; the running max and sum are
+    // identical in every thread so each keeps its own register copy.
+    __shared__ float sh_dot;
+    __shared__ float warp_dot[8];
+
+    float acc = 0.0f;
+    float m_i = -INFINITY, l_i = 0.0f;
+    const unsigned int lane = d & 31, warp = d >> 5;
+    const unsigned int nwarps = (hd + 31) >> 5;
+
+    for (unsigned int pos = start; pos < end; ++pos) {
+        const unsigned int page = block_table[pos / p.page_size];
+        const unsigned int slot = pos % p.page_size;
+        const size_t base =
+            (((size_t)page * p.page_size + slot) * p.n_kv_heads + kv_head) * hd;
+
+        float prod = qd * __half2float(k_pages[base + d]);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            prod += __shfl_down_sync(0xffffffff, prod, off);
+        if (lane == 0) warp_dot[warp] = prod;
+        __syncthreads();
+        if (d == 0) {
+            float t = 0.0f;
+            for (unsigned int i = 0; i < nwarps; ++i) t += warp_dot[i];
+            sh_dot = t * p.scale;
+        }
+        __syncthreads();
+
+        const float dot = sh_dot;
+        const float m_new = fmaxf(m_i, dot);
+        const float corr = __expf(m_i - m_new);
+        const float w = __expf(dot - m_new);
+        acc = fmaf(acc, corr, w * __half2float(v_pages[base + d]));
+        l_i = fmaf(l_i, corr, w);
+        m_i = m_new;
+        __syncthreads();
+    }
+
+    part_acc[out_base + d] = acc;
+    if (d == 0) {
+        part_m[head * n_chunks + chunk] = m_i;
+        part_l[head * n_chunks + chunk] = l_i;
+    }
+}
+
+// Merge the per-chunk partial states. One thread per output dimension, so
+// this is as cheap as the main kernel.
+extern "C" __global__ void attention_merge_fast(
+    const float* __restrict__ part_acc,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    __half* __restrict__ out,
+    AttnFastParams p,
+    unsigned int n_chunks)
+{
+    const unsigned int head = blockIdx.x;
+    const unsigned int d = threadIdx.x;
+    if (head >= p.n_heads || d >= p.head_dim) return;
+    const unsigned int hd = p.head_dim;
+
+    float m_f = -INFINITY, l_f = 0.0f, acc = 0.0f;
+    for (unsigned int c = 0; c < n_chunks; ++c) {
+        const float m_c = part_m[head * n_chunks + c];
+        if (m_c == -INFINITY) continue;
+        const float l_c = part_l[head * n_chunks + c];
+        const float v = part_acc[((size_t)head * n_chunks + c) * hd + d];
+        const float m_new = fmaxf(m_f, m_c);
+        const float c_f = (m_f == -INFINITY) ? 0.0f : __expf(m_f - m_new);
+        const float c_c = __expf(m_c - m_new);
+        acc = fmaf(acc, c_f, v * c_c);
+        l_f = fmaf(l_f, c_f, l_c * c_c);
+        m_f = m_new;
+    }
+    const float inv = (l_f > 0.0f) ? (1.0f / l_f) : 0.0f;
+    out[(size_t)head * hd + d] = __float2half(acc * inv);
 }
