@@ -2119,3 +2119,90 @@ Benchmarking the kernel in isolation at 64 threads while production ran
 
 2.1x on Qwen3 across today's two changes. Still ~10x off bandwidth, and
 the next profile should be taken fresh rather than reused.
+
+---
+
+# Fresh trace at production geometry (2026-12-07)
+
+**Qwen3-30B: 111.6 -> 122.2 tok/s. OLMoE: 307 -> 332.**
+
+Reprofiled at the settings the runtime actually uses (q4 128 threads, MoE
+64), with dense and routed projections separated.
+
+## The trace
+
+8.96 ms per Qwen3 token:
+
+| | ms/token | % |
+|---|---|---|
+| rmsnorm (193 launches) | 2.17 | 24.3% |
+| attention | 1.97 | 21.9% |
+| **routed: topk** | **1.33** | **14.8%** |
+| routed: gate+up | 1.33 | 14.8% |
+| cast f32->f16 (144 launches) | 1.18 | 13.2% |
+| routed: down | 0.98 | 11.0% |
+| dense: k/v proj | 0.98 | 11.0% |
+| dense: q proj | 0.84 | 9.3% |
+| dense: o proj | 0.84 | 9.3% |
+| routed: router mv | 0.49 | 5.5% |
+| routed: reduce | 0.39 | 4.4% |
+| lm_head | 0.34 | 3.8% |
+
+**Dense 2.65 ms, routed 4.52 ms**, as asked. But the informative split was
+elsewhere: the top-k selection costs as much as the entire gate+up
+matmul while touching 512 bytes.
+
+## 1,156 launches per token
+
+Counting them explains the shape of the trace:
+
+| Kernel | launches/token |
+|---|---|
+| rmsnorm | 193 |
+| q/k/v proj | 144 |
+| **cast** | **144** |
+| q/k norm | 96 |
+| rope | 96 |
+| everything else | 483 |
+
+rmsnorm + topk + reduce + cast is **5.07 ms, 57% of the token**, for
+kernels that do almost no arithmetic. At ~8 us per launch on an A100,
+these kernels ARE their launch cost.
+
+## Two fixes
+
+**Fused the cast (111.6 -> 116.3).** The matvec wrote f32 and a separate
+kernel converted it to f16: 144 launches to move 4 KB. `q4_matvec_off_h`
+writes `__half` directly from a reduction that has already happened.
+
+**Rewrote the router top-k (116.3 -> 122.2).** The old kernel ran k
+sequential passes, each ending with ONE thread scanning 128 shared slots
+while 127 waited at a barrier. The new one gives each thread an expert
+and reduces with `__shfl`, so a pass is a warp reduction.
+
+## The bug the rewrite introduced
+
+The new top-k owns experts by thread id. The runtime launched 64 threads.
+
+OLMoE has 64 experts, so every expert was owned and output stayed
+correct. Qwen3 has 128, so experts 64-127 were never examined -- and it
+produced fluent but wrong text.
+
+The old kernel strided (`for i = tid; i < n; i += tcount`) and worked at
+any thread count, which is why the thread count had never mattered.
+
+Fixed by launching `n_experts` rounded to a power of two, AND by making
+the kernel write a poison value rather than truncate silently when given
+too few threads. A kernel that quietly computes a subset is worse than
+one that fails.
+
+## Against the decision thresholds
+
+| Target | Needed | Status |
+|---|---|---|
+| 120 tok/s | save 0.62 ms | **met: 122.2** |
+| 130 tok/s | save 1.26 ms | not yet |
+
+Remaining targets from the same trace: rmsnorm at 2.17 ms over 193
+launches is now the largest single line, and `rmsnorm_batch_off` is
+written but not yet wired in.

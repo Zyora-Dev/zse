@@ -175,6 +175,8 @@ fn main() {
     let mmoe = d.load_module(PTX_MOE.as_bytes()).unwrap();
     let mdec = d.load_module(PTX_DEC.as_bytes()).unwrap();
     let f_q4 = moff.function("q4_matvec_off").unwrap();
+    // Writes __half directly, removing a separate cast launch per use.
+    let f_q4h = moff.function("q4_matvec_off_h").unwrap();
     let f_embed = moff.function("embed_lookup_off").unwrap();
     let f_norm = moff.function("rmsnorm_off").unwrap();
     let f_norm_heads = moff.function("rmsnorm_heads_off").unwrap();
@@ -290,14 +292,13 @@ fn main() {
                     x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
                     arg(&mut n1), arg(&mut dmu), arg(&mut eps)]).unwrap();
 
-                for (bd, dst, n) in [(l.q,&mut qb,qdim),(l.k,&mut kb,kvdim),(l.v,&mut vb,kvdim)] {
+                // Q/K/V straight to f16: the separate cast was 144 launches
+                // per token at ~8us, 1.18 ms, to move 4 KB.
+                for (bd, dst) in [(l.q,&mut qb),(l.k,&mut kb),(l.v,&mut vb)] {
                     let mut p = bd;
-                    f_q4.launch((bd.rows,1,1),(q4t,1,1),0, &mut [
-                        art.weights().ptr_arg(), xn.as_arg(), tmp.as_arg(),
+                    f_q4h.launch((bd.rows,1,1),(q4t,1,1),0, &mut [
+                        art.weights().ptr_arg(), xn.as_arg(), dst.as_arg(),
                         arg(&mut p)]).unwrap();
-                    let mut nn = n as u32;
-                    f_cast.launch(((n as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
-                        tmp.as_arg(), dst.as_arg(), arg(&mut nn)]).unwrap();
                 }
 
                 // q/k norm when the artifact carries them.
@@ -366,7 +367,11 @@ fn main() {
                     art.weights().ptr_arg(), xn.as_arg(), rlog.as_arg(),
                     arg(&mut pr)]).unwrap();
                 let mut ntk = l.norm_topk;
-                f_router.launch((1,1,1),(64,1,1),0, &mut [
+                // One thread per expert: the kernel owns experts by thread
+                // id, so launching fewer threads than experts silently
+                // drops the rest. Qwen3 has 128, OLMoE 64.
+                let rt = shape.n_experts.next_power_of_two().clamp(32, 1024);
+                f_router.launch((1,1,1),(rt,1,1),0, &mut [
                     rlog.as_arg(), sel.as_arg(), selw.as_arg(),
                     arg(&mut nex), arg(&mut ktop), arg(&mut ntk)]).unwrap();
 

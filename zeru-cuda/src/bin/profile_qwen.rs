@@ -151,11 +151,36 @@ fn main() {
             arg(&mut norm_off.clone()), arg(&mut dmu), arg(&mut eps)]).unwrap(); }
     }));
 
+    // Production geometry, not the benchmark's own choice: measuring at a
+    // different thread count than the runtime launches hid a 2x effect
+    // once already.
+    let q4t: u32 = std::env::var("ZERU_Q4T").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(128);
+    let moet: u32 = std::env::var("ZERU_MOET").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(64);
+    println!("geometry: q4 {q4t} threads, moe {moet} threads\n");
+
+    // Dense projections split by shape: q is [4096 x 2048], k/v are
+    // [512 x 2048], o is [2048 x 4096]. Lumping them hides which one costs.
     let mut qp = qb_t;
-    rows.push(bench("qkvo proj", 4*n_layers, 100, &mut || {
+    rows.push(bench("  dense: q proj", n_layers, 100, &mut || {
         // SAFETY: matches q4_matvec_off.
-        unsafe { f_q4.launch((qp.rows,1,1),(32,1,1),0, &mut [
+        unsafe { f_q4.launch((qp.rows,1,1),(q4t,1,1),0, &mut [
             art.weights().ptr_arg(), xn.as_arg(), tmp.as_arg(), arg(&mut qp)]).unwrap(); }
+    }));
+
+    let mut kvp = OffQ4 { rows: (s.n_kv_heads*s.head_dim), ..qb_t };
+    rows.push(bench("  dense: k/v proj", 2*n_layers, 200, &mut || {
+        // SAFETY: matches q4_matvec_off.
+        unsafe { f_q4.launch((kvp.rows,1,1),(q4t,1,1),0, &mut [
+            art.weights().ptr_arg(), xn.as_arg(), tmp.as_arg(), arg(&mut kvp)]).unwrap(); }
+    }));
+
+    let mut op_ = o_t;
+    rows.push(bench("  dense: o proj", n_layers, 100, &mut || {
+        // SAFETY: matches q4_matvec_off.
+        unsafe { f_q4.launch((op_.rows,1,1),(q4t,1,1),0, &mut [
+            art.weights().ptr_arg(), xn.as_arg(), tmp.as_arg(), arg(&mut op_)]).unwrap(); }
     }));
 
     let mut nn = qdim as u32;
@@ -192,14 +217,14 @@ fn main() {
     }));
 
     let mut rp = router_t;
-    rows.push(bench("router matvec", n_layers, 200, &mut || {
+    rows.push(bench("  routed: router mv", n_layers, 200, &mut || {
         // SAFETY: matches q4_matvec_off.
-        unsafe { f_q4.launch((rp.rows,1,1),(32,1,1),0, &mut [
+        unsafe { f_q4.launch((rp.rows,1,1),(q4t,1,1),0, &mut [
             art.weights().ptr_arg(), xn.as_arg(), rlog.as_arg(), arg(&mut rp)]).unwrap(); }
     }));
 
     let (mut nex, mut kk, mut ntk) = (s.n_experts, na as u32, 1u32);
-    rows.push(bench("router topk", n_layers, 200, &mut || {
+    rows.push(bench("  routed: topk", n_layers, 200, &mut || {
         // SAFETY: matches router_topk.
         unsafe { f_router.launch((1,1,1),(128,1,1),0, &mut [
             rlog.as_arg(), sel.as_arg(), selw.as_arg(),
@@ -207,23 +232,23 @@ fn main() {
     }));
 
     let mut om = moe;
-    rows.push(bench("moe gate+up", n_layers, 60, &mut || {
+    rows.push(bench("  routed: gate+up", n_layers, 60, &mut || {
         // SAFETY: matches moe_gate_up_off.
-        unsafe { f_gu.launch((ffn as u32, na as u32,1),(32,1,1),0, &mut [
+        unsafe { f_gu.launch((ffn as u32, na as u32,1),(moet,1,1),0, &mut [
             art.weights().ptr_arg(), xn.as_arg(), sel.as_arg(),
             acts.as_arg(), arg(&mut om)]).unwrap(); }
     }));
 
-    rows.push(bench("moe down", n_layers, 60, &mut || {
+    rows.push(bench("  routed: down", n_layers, 60, &mut || {
         // SAFETY: matches moe_down_off.
-        unsafe { f_dn.launch(((dm as u32).div_ceil(2), na as u32,1),(32,1,1),0, &mut [
+        unsafe { f_dn.launch(((dm as u32).div_ceil(2), na as u32,1),(moet,1,1),0, &mut [
             art.weights().ptr_arg(), acts.as_arg(), sel.as_arg(),
             parts.as_arg(), arg(&mut om)]).unwrap(); }
     }));
 
     let mut mpr = MoeParams { d_model: dm as u32, ffn_dim: ffn as u32,
                               group_size: group, n_active: na as u32 };
-    rows.push(bench("moe reduce", n_layers, 300, &mut || {
+    rows.push(bench("  routed: reduce", n_layers, 300, &mut || {
         // SAFETY: matches moe_reduce.
         unsafe { f_rd.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
             parts.as_arg(), selw.as_arg(), x.as_arg(), arg(&mut mpr)]).unwrap(); }
@@ -232,7 +257,7 @@ fn main() {
     let mut hp = head_t;
     rows.push(bench("lm_head", 1, 60, &mut || {
         // SAFETY: matches q4_matvec_off.
-        unsafe { f_q4.launch((hp.rows,1,1),(32,1,1),0, &mut [
+        unsafe { f_q4.launch((hp.rows,1,1),(q4t,1,1),0, &mut [
             art.weights().ptr_arg(), xn.as_arg(), logits.as_arg(), arg(&mut hp)]).unwrap(); }
     }));
 
@@ -244,6 +269,17 @@ fn main() {
                  n, each*1e6, c, ms, ms/measured_ms*100.0);
     }
     println!("{:-<20} {:->10} {:->7} {:->12} {:->8}", "", "", "", "", "");
+    let dense: f64 = rows.iter().filter(|(n,_,_)| n.contains("dense"))
+        .map(|(_,e,c)| e * *c as f64 * 1e3).sum();
+    let routed: f64 = rows.iter().filter(|(n,_,_)| n.contains("routed"))
+        .map(|(_,e,c)| e * *c as f64 * 1e3).sum();
+    let other = total - dense - routed;
+    println!("{:<20} {:>10} {:>7} {:>12.3} {:>7.1}%",
+             "DENSE total", "", "", dense, dense/measured_ms*100.0);
+    println!("{:<20} {:>10} {:>7} {:>12.3} {:>7.1}%",
+             "ROUTED total", "", "", routed, routed/measured_ms*100.0);
+    println!("{:<20} {:>10} {:>7} {:>12.3} {:>7.1}%",
+             "other", "", "", other, other/measured_ms*100.0);
     println!("{:<20} {:>10} {:>7} {:>12.3} {:>7.1}%",
              "SUM", "", "", total, total/measured_ms*100.0);
     println!("\nmeasured end to end: {measured_ms:.3} ms");

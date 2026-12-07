@@ -472,3 +472,105 @@ extern "C" __global__ void attention_merge_fast(
     const float inv = (l_f > 0.0f) ? (1.0f / l_f) : 0.0f;
     out[(size_t)head * hd + d] = __float2half(acc * inv);
 }
+
+
+// Matvec writing __half directly.
+//
+// The runtime ran q4_matvec_off into an f32 buffer and then launched a
+// separate cast kernel to make it f16 for the next stage: 144 extra
+// launches per Qwen3 token at ~8 us each, 1.18 ms, to move 4 KB. The cast
+// is a single instruction at the end of a reduction that has already
+// happened, so it belongs inside the kernel.
+extern "C" __global__ void q4_matvec_off_h(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    OffQ4 p)
+{
+    const unsigned int row = blockIdx.x;
+    if (row >= p.rows) return;
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+
+    const unsigned int* wr =
+        reinterpret_cast<const unsigned int*>(weights + p.w)
+        + (size_t)row * words_per_row;
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s)
+                     + (size_t)row * groups_per_row;
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b)
+                     + (size_t)row * groups_per_row;
+
+    float acc = 0.0f;
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int word = wr[v];
+        const unsigned int g = v / words_per_group;
+        const __half* xp = x + (v << 3);
+        acc += q4_dot8_off(word, xp, __half2float(sc[g]), __half2float(bi[g]));
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffff, acc, off);
+    __shared__ float warp_sums[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) warp_sums[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int nw = (tcount + 31) >> 5;
+        float t = 0.0f;
+        for (unsigned int i = 0; i < nw; ++i) t += warp_sums[i];
+        out[row] = __float2half(t);
+    }
+}
+
+// RMSNorm over several independent vectors in one launch.
+//
+// A Qwen3 token runs 193 rmsnorm launches, each a single block over 2048
+// elements: 11.3 us apiece, 2.17 ms per token, for a kernel that moves
+// 4 KB. Most of that is launch overhead.
+//
+// One block per vector lets the per-layer norms that do not depend on each
+// other go in one launch. `offsets` names where each weight lives, so the
+// caller batches whatever is independent.
+extern "C" __global__ void rmsnorm_batch_off(
+    const __half* __restrict__ x,          // [n][d]
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,              // [n][d]
+    const unsigned long long* __restrict__ offsets,  // [n]
+    unsigned int d, float eps)
+{
+    const unsigned int vec = blockIdx.x;
+    const __half* xv = x + (size_t)vec * d;
+    __half* ov = out + (size_t)vec * d;
+    const __half* weight =
+        reinterpret_cast<const __half*>(weights + offsets[vec]);
+
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = __half2float(xv[i]);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
+
+    __shared__ float partial[32];
+    __shared__ float scale_sh;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+
+    const float sc = scale_sh;
+    for (unsigned int i = tid; i < d; i += n) {
+        ov[i] = __float2half(__half2float(xv[i]) * sc * __half2float(weight[i]));
+    }
+}

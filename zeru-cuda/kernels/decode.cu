@@ -295,6 +295,16 @@ extern "C" __global__ void attention_merge(
 // norm_topk_prob is FALSE for OLMoE: the selected weights are used as-is
 // and sum to slightly under 1. Qwen3 sets it true, hence the flag.
 
+// Router top-k.
+//
+// Measured 27.65 us per call, 1.33 ms per Qwen3 token -- as much as the
+// entire gate+up matmul, for 512 bytes of logits. The cost was structural:
+// k sequential passes, each ending with ONE thread scanning 128 shared
+// slots while the other 127 waited at a barrier.
+//
+// This version gives each thread one expert and reduces with __shfl, so a
+// pass is a warp reduction rather than a serial scan. With n_experts <=
+// 1024 the whole selection is k warp reductions.
 extern "C" __global__ void router_topk(
     const float* __restrict__ logits,
     unsigned int* __restrict__ out_experts,
@@ -302,52 +312,87 @@ extern "C" __global__ void router_topk(
     unsigned int n_experts, unsigned int k, unsigned int norm_topk)
 {
     const unsigned int tid = threadIdx.x, tcount = blockDim.x;
-    __shared__ float sh[256];
-    __shared__ unsigned int shi[256];
-    __shared__ bool taken[256];
-    __shared__ float maxl_sh, denom_sh;
 
-    float m = -INFINITY;
-    for (unsigned int i = tid; i < n_experts; i += tcount) m = fmaxf(m, logits[i]);
-    sh[tid] = m;
-    for (unsigned int i = tid; i < n_experts; i += tcount) taken[i] = false;
+    // Each thread owns ONE expert. Launching fewer threads than experts
+    // would silently drop the rest -- which produced correct output on
+    // OLMoE (64 experts, 64 threads) and wrong output on Qwen3 (128
+    // experts, 64 threads). The caller must launch at least n_experts.
+    if (tcount < n_experts) {
+        if (tid == 0) {
+            for (unsigned int s = 0; s < k; ++s) {
+                out_experts[s] = 0xFFFFFFFFu;   // poison, not silence
+                out_weights[s] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    float my = (tid < n_experts) ? logits[tid] : -INFINITY;
+    const unsigned int my_id = tid;
+
+    // Stable softmax denominator over ALL experts, including unselected
+    // ones -- the weight is softmax(logits)[expert], not exp(logit).
+    float m = my;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, off));
+    __shared__ float warp_m[32], warp_s[32];
+    __shared__ float maxl_sh, denom_sh;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    const unsigned int nwarps = (tcount + 31) >> 5;
+    if (lane == 0) warp_m[warp] = m;
     __syncthreads();
     if (tid == 0) {
         float mm = -INFINITY;
-        for (unsigned int i = 0; i < tcount; ++i) mm = fmaxf(mm, sh[i]);
+        for (unsigned int i = 0; i < nwarps; ++i) mm = fmaxf(mm, warp_m[i]);
         maxl_sh = mm;
     }
     __syncthreads();
     const float maxl = maxl_sh;
 
-    float sum = 0.0f;
-    for (unsigned int i = tid; i < n_experts; i += tcount) sum += __expf(logits[i] - maxl);
-    sh[tid] = sum;
+    float e = (tid < n_experts) ? __expf(my - maxl) : 0.0f;
+    float sum = e;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, off);
+    if (lane == 0) warp_s[warp] = sum;
     __syncthreads();
     if (tid == 0) {
-        float d = 0.0f;
-        for (unsigned int i = 0; i < tcount; ++i) d += sh[i];
-        denom_sh = d;
+        float t = 0.0f;
+        for (unsigned int i = 0; i < nwarps; ++i) t += warp_s[i];
+        denom_sh = t;
     }
     __syncthreads();
     const float denom = denom_sh;
 
+    // k rounds: pick the max, then mask it out. Each round is a warp
+    // reduction carrying (value, index) rather than a serial scan.
+    __shared__ float round_v[32];
+    __shared__ unsigned int round_i[32];
+    float cur = my;
     for (unsigned int s = 0; s < k; ++s) {
-        float best = -INFINITY; unsigned int bi = 0;
-        for (unsigned int i = tid; i < n_experts; i += tcount) {
-            if (!taken[i] && logits[i] > best) { best = logits[i]; bi = i; }
+        float bv = cur;
+        unsigned int bi = my_id;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffff, bv, off);
+            const unsigned int oi = __shfl_xor_sync(0xffffffff, bi, off);
+            if (ov > bv) { bv = ov; bi = oi; }
         }
-        sh[tid] = best; shi[tid] = bi;
+        if (lane == 0) { round_v[warp] = bv; round_i[warp] = bi; }
         __syncthreads();
         if (tid == 0) {
-            float bv = -INFINITY; unsigned int b = 0;
-            for (unsigned int i = 0; i < tcount; ++i) {
-                if (sh[i] > bv) { bv = sh[i]; b = shi[i]; }
+            float v = -INFINITY; unsigned int idx = 0;
+            for (unsigned int i = 0; i < nwarps; ++i) {
+                if (round_v[i] > v) { v = round_v[i]; idx = round_i[i]; }
             }
-            taken[b] = true;
-            out_experts[s] = b;
-            out_weights[s] = __expf(bv - maxl) / denom;
+            out_experts[s] = idx;
+            out_weights[s] = __expf(v - maxl) / denom;
+            round_i[0] = idx;
         }
+        __syncthreads();
+        // Mask the winner so the next round cannot pick it again.
+        if (my_id == round_i[0]) cur = -INFINITY;
         __syncthreads();
     }
 
