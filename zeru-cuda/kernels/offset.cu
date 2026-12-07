@@ -816,3 +816,28 @@ extern "C" __global__ void paged_attention_warp(
         part_l[head * n_chunks + chunk] = l_i;
     }
 }
+
+
+// TRIED AND REVERTED: hoisting the activation sum out of the matvec.
+//
+// The quantised dot expands as
+//     sum((nibble*scale + bias) * x) = scale*sum(nibble*x) + bias*sum(x)
+// and the second term depends only on the activations. Every row was
+// recomputing it -- 4096 rows x 2048 columns is 8.4M redundant adds per
+// projection -- and SASS confirmed FADD as the largest instruction class
+// in the loop, 47 of 256.
+//
+// Hoisting it cut FADD from 47 to 38 but raised total instructions from
+// 264 to 464, because the bias contribution then needs one multiply-add
+// per group at the end, executed by thread 0 while the other 127 wait.
+//
+// Measured on the real shapes at production geometry:
+//
+//   4096x2048   17.41 us -> 18.43 us   0.94x
+//   2048x4096   17.41 us -> 19.46 us   0.89x
+//   plus 8.19 us per layer for the group sums themselves
+//
+// Numerically correct (max relative difference 3e-5) but slower. The
+// inner-loop FADDs run in parallel across 128 threads; the per-group
+// epilogue does not. Instruction count is not cost when the instructions
+// removed were parallel and the ones added are serial.

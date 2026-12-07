@@ -2516,3 +2516,75 @@ nsys cannot find its own importer.
 130.1 -> 140 tok/s needs 0.544 ms/token. Against 29.6% of elapsed time in
 matvec, that is a 1.27x combined matvec speedup, assuming nothing else
 changes.
+
+---
+
+# Matvec: lop3 unnecessary, hoisting the activation sum fails (2026-12-07)
+
+**No gain. Qwen3 holds at 129.5 tok/s.** Both candidate optimisations
+tested and rejected on measurement.
+
+## The compiler already emits lop3
+
+Inspecting the SASS before writing anything, as suggested: the unpack
+expression already compiles to **15 LOP3.LUT** instructions. Writing
+`lop3` by hand would produce the same code, so that benchmark was skipped
+entirely.
+
+## What the SASS actually showed
+
+Instruction mix in the `q4_matvec_off` loop, 256 instructions total:
+
+| op | count |
+|---|---|
+| **FADD** | **47** |
+| IMAD | 27 |
+| IADD3 | 21 |
+| ISETP | 20 |
+| SHF | 11 |
+| LOP3 | 10 |
+| I2F | 10 |
+
+FADD dominates, and most of it is the activation sum. The quantised dot
+expands as
+
+```
+sum((nibble*scale + bias) * x) = scale*sum(nibble*x) + bias*sum(x)
+```
+
+and `sum(x)` depends only on the activations. Every row recomputed it:
+4096 rows x 2048 columns is **8.4M redundant adds per projection**.
+
+## Hoisting it made things slower
+
+Precomputing per-group sums once per layer and adding the bias
+contribution as one multiply-add per group:
+
+| | FADD | total instructions |
+|---|---|---|
+| original | 47 | 264 |
+| hoisted | 38 | **464** |
+
+| shape | original | hoisted | |
+|---|---|---|---|
+| 4096 x 2048 | 17.41 us | 18.43 us | **0.94x** |
+| 2048 x 4096 | 17.41 us | 19.46 us | **0.89x** |
+
+Plus 8.19 us per layer for the group sums themselves. Numerically
+correct -- max relative difference 3e-5 -- and reverted.
+
+The reason is visible in the structure: the inner-loop FADDs run in
+parallel across 128 threads, while the per-group epilogue runs on thread
+0 alone with 127 waiting. **Instruction count is not cost when the
+instructions removed were parallel and the ones added are serial.**
+
+That is the third optimisation today whose arithmetic looked sound and
+whose measurement did not: uint4 loads (no change, worse precision),
+shared-memory staging (126.5 -> 110.4), and this.
+
+## Where the matvec stands
+
+2.831 ms/token, 29.6% of elapsed time, and the two obvious levers are
+spent. The remaining idea from the ablation -- two rows per block to
+reuse the activation reads -- is untested, but the shared-memory result
+suggests the activations are already cheap from L2.
