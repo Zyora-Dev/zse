@@ -2451,3 +2451,68 @@ End to end: 130.1 tok/s at 200 generated tokens, 126.4 at 500.
 
 2.5x on Qwen3. The nsys breakdown says the next target is the matvec
 kernels at 33.5% combined, not attention.
+
+---
+
+# Trace reporting replaces the hand-rolled profiler (2026-12-07)
+
+`trace_report` reads an nsys CSV export. Acceptance test against the
+reference trace, reproducing all three figures exactly:
+
+```
+sum of kernel durations       430.59 ms
+kernel-active (union)         430.59 ms
+idle within span               59.47 ms  (12.1% of elapsed)
+first-to-last span            490.06 ms
+```
+
+Every percentage now names its denominator, because the two differ by
+the idle fraction and that is enough to change a decision.
+
+## Fresh baseline at 128.5 tok/s
+
+51 tokens, 936 launches each, 8.341 ms kernel-active and 9.554 ms elapsed
+per token:
+
+| kernel | n/token | us/token | avg us | % active | % elapsed | grid x blk |
+|---|---|---|---|---|---|---|
+| q4_matvec_off | 105 | 1445.6 | 13.82 | 17.3% | 15.1% | 2048x1x1 128 |
+| q4_matvec_off_h | 155 | 1385.0 | 8.92 | 16.6% | 14.5% | 4096x1x1 128 |
+| moe_gate_up_off | 52 | 1234.5 | 23.85 | 14.8% | 12.9% | 768x8x1 64 |
+| moe_down_off | 52 | 1057.0 | 20.42 | 12.7% | 11.1% | 1024x8x1 64 |
+| rmsnorm_off | 105 | 884.4 | 8.45 | 10.6% | 9.3% | 1x1x1 256 |
+| router_topk | 52 | 441.2 | 8.52 | 5.3% | 4.6% | 1x1x1 128 |
+| rope_inplace | 104 | 379.4 | 3.67 | 4.5% | 4.0% | 8x1x1 256 |
+| paged_attention_warp | 52 | 375.5 | 7.25 | 4.5% | 3.9% | 32x8x1 32 |
+
+| group | ms/token | % kernel-active | % elapsed |
+|---|---|---|---|
+| **matvec** | **2.831** | **33.9%** | **29.6%** |
+| moe | 2.493 | 29.9% | 26.1% |
+| rmsnorm | 1.092 | 13.1% | 11.4% |
+| attention | 0.669 | 8.0% | 7.0% |
+| router | 0.441 | 5.3% | 4.6% |
+
+Attention is now 8% of kernel-active time, down from the 24% my old
+profiler claimed before the warp rewrite -- and it was never 24%.
+
+## Getting there took three attempts
+
+The nsys SQLite file looked like the obvious input, and reading it
+without a dependency took two failed tries: the column layout is not
+stable across nsys versions, and a hand-written b-tree walker returned
+one row of StringIds because it did not follow overflow pages.
+
+`nsys stats --report gputrace --format csv` gives the same data in a
+format that does not need any of that, including grid and block
+dimensions the SQLite path would have needed more work to recover.
+
+Worth recording: the report name is `gputrace`, not `cuda_gpu_trace`,
+and `QdstrmImporter` has to be invoked by full path on this host because
+nsys cannot find its own importer.
+
+## Target for the next pass
+
+130.1 -> 140 tok/s needs 0.544 ms/token. Against 29.6% of elapsed time in
+matvec, that is a 1.27x combined matvec speedup, assuming nothing else
+changes.
