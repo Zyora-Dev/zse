@@ -3659,3 +3659,77 @@ allocation. `DeviceBuffer` carries a flag so `Drop` does the right one.
 `test_overlap` and `test_dma_cost` still used the four-argument
 `copy_async` from before the source-offset parameter was added. They are
 standing regression tests, so they were fixed rather than deleted.
+
+---
+
+# A planner: decide how to run, and say why (2026-12-07)
+
+Sixteen environment knobs currently decide throughput -- `ZERU_SLOTS`,
+`ZERU_CACHE_POLICY`, `ZERU_WEIGHTD`, `ZERU_Q4T`, `ZERU_MOET` and the
+rest. Today every one of them was chosen by measuring. A user cannot do
+that, and getting one wrong is silent: 48 slots where 32 fits wastes 1.5
+GB, LRU where LFU belongs costs 20 points of hit rate, and a weight
+holder on a long run pays 8% of every token to save 794 ms once.
+
+`plan` probes the machine, reads the artifact's own `MemoryPlan`, and
+prints what it would do and why:
+
+```
+machine:
+  NVIDIA A100 80GB PCIe x2
+  VRAM 66.4 GB free of 85.1
+  host RAM 465 GB, 48 cores
+  disk 23 GB free
+
+plan:
+  model is 17.17 GB of weights, 128 experts
+  fits whole with 47.1 GB to spare
+  weight holder off: one long run, so 8% per token exceeds 794 ms once
+  2 GPUs present: one replica each gives ~2x aggregate
+```
+
+`ZERU_PRETEND_VRAM` plans for a smaller card than the one present,
+because the streaming half of the logic only runs when memory is tight
+and this machine has 66 GB free:
+
+| pretend | decision |
+|---|---|
+| 24 GB | resident, 4.7 GB spare |
+| 16 GB | 64 slots, **LRU** |
+| 8 GB | 32 slots, **LFU** |
+| 6 GB | 16 slots, LFU |
+| 4 GB | **refused** |
+
+The policy flips at the measured crossover: LFU where nearly every
+admission evicts, LRU where the working set nearly fits.
+
+**Every recommendation was then run, and every one produced output
+byte-identical to the resident model.** A planner that suggested a
+configuration that did not work would be worse than no planner.
+
+## Each decision cites the measurement behind it
+
+| decision | basis |
+|---|---|
+| slots | free VRAM minus non-expert weights and working space |
+| policy | LFU +20 points at 8 slots, -0.8 at 48 |
+| gather threads | a batch is one layer's misses, at most `n_active` |
+| holder | 794 ms saved once against 8% per token |
+| replicas | 99.4% scaling measured across two A100s |
+
+## It refuses rather than guesses
+
+```
+REFUSED: 0.99 GB left for experts after 0.87 GB of non-expert weights
+and 2.1 GB of working space, which holds 7 per layer; 8 are active,
+and a layer that cannot hold its own experts would evict them mid-use
+```
+
+The first version of that message compared the pool against *total*
+free VRAM and read as an arithmetic error -- "needs 1.0 GB and 4.0 GB is
+free". The decision was right and the explanation was not, which in a
+tool whose whole purpose is explanation is the same as being wrong.
+
+9 tests cover the thresholds, including that a dense model is refused
+rather than streamed, that slots never fall below `n_active`, and that
+the refusal names the shortfall.

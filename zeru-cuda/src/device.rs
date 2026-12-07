@@ -145,6 +145,33 @@ impl Device {
         Ok(PinnedBuffer { ptr: p, len: bytes })
     }
 
+    /// Free and total device memory, in bytes.
+    ///
+    /// Free is what a plan must respect: another process may hold the
+    /// card, and with a weight holder running the weights are already
+    /// resident and must not be counted twice.
+    pub fn memory_info(&self) -> (u64, u64) {
+        let (mut f, mut t) = (0usize, 0usize);
+        // SAFETY: both are valid out-params and a context is current.
+        unsafe { cuMemGetInfo_v2(&mut f, &mut t) };
+        (f as u64, t as u64)
+    }
+
+    /// How many CUDA devices are present.
+    pub fn count() -> i32 {
+        // SAFETY: cuInit is idempotent; count is a valid out-param.
+        unsafe {
+            if cuInit(0) != 0 {
+                return 0;
+            }
+            let mut n = 0;
+            if cuDeviceGetCount(&mut n) != 0 {
+                return 0;
+            }
+            n
+        }
+    }
+
     /// Which device this context is on. IPC handles are device-local,
     /// so a client must ask the holder serving its own GPU.
     pub fn ordinal(&self) -> i32 {

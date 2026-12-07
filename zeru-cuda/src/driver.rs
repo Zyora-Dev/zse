@@ -33,11 +33,15 @@ pub const FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 #[link(name = "cuda")]
 extern "C" {
     pub fn cuInit(flags: c_uint) -> CUresult;
-    pub fn cuDeviceGetCount(count: *mut c_int) -> CUresult;
     pub fn cuDeviceGet(device: *mut CUdevice, ordinal: c_int) -> CUresult;
     pub fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: CUdevice) -> CUresult;
     pub fn cuDeviceGetAttribute(pi: *mut c_int, attrib: c_int, dev: CUdevice) -> CUresult;
     pub fn cuDeviceTotalMem_v2(bytes: *mut usize, dev: CUdevice) -> CUresult;
+    /// Free and total device memory for the current context. Planning
+    /// needs free, not total: another process may already hold most of
+    /// the card, and a holder process holds the weights themselves.
+    pub fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
+    pub fn cuDeviceGetCount(count: *mut c_int) -> CUresult;
     pub fn cuCtxCreate_v2(pctx: *mut CUcontext, flags: c_uint, dev: CUdevice) -> CUresult;
     pub fn cuCtxDestroy_v2(ctx: CUcontext) -> CUresult;
     pub fn cuCtxSetCurrent(ctx: CUcontext) -> CUresult;

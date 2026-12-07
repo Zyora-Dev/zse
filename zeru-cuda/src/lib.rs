@@ -6,6 +6,7 @@
 pub mod artifact;
 pub mod device;
 pub mod model;
+pub mod plan;
 pub mod gather;
 pub mod ipc;
 pub mod stream;
