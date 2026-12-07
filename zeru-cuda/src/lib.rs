@@ -4,6 +4,7 @@
 //! backend, for the same reason.
 
 pub mod artifact;
+pub mod batch;
 pub mod device;
 pub mod model;
 pub mod plan;

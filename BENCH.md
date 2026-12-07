@@ -4092,3 +4092,66 @@ launched, and final-logit softcapping.
 Identical tokens on the four that already worked. Gemma costs one extra
 launch per layer, since its norms cannot fuse with the residual add.
 45 tests pass, 19 GB free -- Qwen3 never had to be deleted.
+
+---
+
+# Continuous batching, part one: the scheduler (2026-12-08)
+
+## Why batching, measured rather than assumed
+
+Decode at batch 1 runs at **14% of the A100's 1607 GB/s roofline**. A
+Qwen3 token reads 1.65 GB of weights -- 1.019 GB of active experts plus
+attention and embeddings -- which is 1.03 ms at the roofline against
+7.14 ms measured.
+
+Profiling says where the rest goes. Excluding the one-time weight
+upload:
+
+| kernel | ms | % | calls | us/call |
+|---|---|---|---|---|
+| `q4_matvec_off` | 60.40 | 17.7% | 4365 | 13.84 |
+| `q4_matvec_off_h` | 57.75 | 16.9% | 6480 | 8.91 |
+| `moe_gate_up_off` | 51.72 | 15.1% | 2160 | 23.94 |
+| `moe_down_off` | 44.11 | 12.9% | 2160 | 20.42 |
+| `accum_rmsnorm` | 19.80 | 5.8% | 2160 | 9.17 |
+| | **341.87** | | | **8.55 ms/token** |
+
+**812 launches per token**, most of them 4-24 us. That is launch
+overhead and small-kernel inefficiency, not bandwidth.
+
+Batching does not reduce the launch count -- the same kernels run with
+more rows each -- it amortises it over B tokens. Projected: **~3-5x
+aggregate throughput** at B=8 to 16.
+
+## What the scheduler owns
+
+The KV cache was already paged with a block table, which is what makes
+this tractable: sequences need not be contiguous, so one can finish and
+be replaced without moving anyone else's pages. That is what makes the
+batching *continuous* rather than static.
+
+`Batch` owns the page pool, per-sequence block tables, and admission and
+retirement. Four decisions worth stating:
+
+* **Running out of pages retires a sequence** rather than letting it
+  write past its last page. A refused answer beats a wrong one, and the
+  caller can resubmit.
+* **A finished sequence frees its slot and pages immediately**, so the
+  next step can admit a replacement. Waiting for the batch's slowest
+  member is what makes static batching waste a GPU.
+* **Unused block-table entries repeat the last valid page.** The
+  attention kernel bounds reads by sequence length, so they are never
+  used -- but a repeated valid page cannot fault if that bound is ever
+  wrong.
+* **Admission returns None rather than erroring** when the batch is full
+  or pages are short. That is back-pressure, which a server needs.
+
+20 tests, including that pages are never issued twice and that free plus
+held equals the pool across 200 steps of random admission and churn.
+
+One test asserted an absolute page count and failed: the surviving
+sequence legitimately grew onto a new page during the same step, so the
+free count moved for two reasons at once. The code was right and the
+test's arithmetic was not; it now asserts the property.
+
+The kernels still take one sequence. That is part two.
