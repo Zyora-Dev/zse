@@ -3758,3 +3758,32 @@ The middle case is advice; the first is an observation. Distinguishing
 them matters because the arithmetic differs: when the weights are
 already in VRAM there is no 794 ms to save or spend, only the 8% to
 decide about, and for a short run that trade is worth taking.
+
+## Disk headroom: prune by space, not by count
+
+The store's `--prune` took `--keep N`, which asks the user to convert
+gigabytes into a count by hand. The question a full disk actually poses
+is "make room for this compile", so `--free GB` answers that directly:
+oldest unpinned first, stopping as soon as enough is reclaimed.
+
+| asked | selected |
+|---|---|
+| 0.5 GB | one artifact, 0.71 GB |
+| 1 GB | two, 4.61 GB (0.71 alone is not enough) |
+| 50 GB | all 4.61 GB, with a warning that it is short |
+
+The first version used `take_while`, which kept everything up to *and
+including* the item that crossed the threshold and then carried on --
+asking for 1 GB selected 4.61.
+
+The space preflight now names the fix instead of only the problem:
+
+```
+refusing to compile: need 18.2 GB (17.2 artifact + 1.1 scratch),
+9.7 GB free on /home/zyora/zeru-models
+  `zeruc --prune --free 4.6` would reclaim 4.6 GB of unpinned artifacts
+```
+
+That number was `.ceil()`ed at first, so the advice said `--free 5` when
+only 4.6 GB existed and following it printed a warning. A suggestion
+that does not work as printed is worse than none.

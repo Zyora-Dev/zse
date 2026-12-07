@@ -30,7 +30,8 @@ fn usage() -> ! {
     eprintln!("usage:");
     eprintln!("  zeruc <model-dir> [out.zeru] [max_seq]  compile (store-managed if no path)");
     eprintln!("  zeruc --list                            artifacts in the store");
-    eprintln!("  zeruc --prune [--yes] [--keep N]        remove unpinned artifacts");
+    eprintln!("  zeruc --prune [--yes] [--keep N] [--free GB]");
+    eprintln!("                                          remove unpinned artifacts");
     eprintln!("  zeruc --pin <file> | --unpin <file>     protect from prune");
     eprintln!();
     eprintln!("  --force   recompile even on a store hit");
@@ -223,13 +224,38 @@ fn main() {
         .to_path_buf();
     match store::check_space(&target_dir, c.weights_len() as u64) {
         Ok(free) => println!("  disk: {:.1} GB free", free as f64 / 1e9),
-        Err(e) => die(
-            lock.take(),
-            &format!(
-                "\nrefusing to compile: {e}\n\
-                 free space or set ZERU_MODEL_DIR to a larger volume."
-            ),
-        ),
+        Err(e) => {
+            let reclaimable = Store::open()
+                .ok()
+                .and_then(|st| {
+                    let pins = st.pins();
+                    st.list().ok().map(|items| {
+                        items
+                            .iter()
+                            .filter(|(p, _, _)| {
+                                !pins.contains(
+                                    &p.file_name().unwrap().to_string_lossy().into_owned(),
+                                )
+                            })
+                            .map(|(_, sz, _)| *sz)
+                            .sum::<u64>()
+                    })
+                })
+                .unwrap_or(0);
+            let hint = if reclaimable > 0 {
+                format!(
+                    "\n  `zeruc --prune --free {:.1}` would reclaim {:.1} GB \
+of unpinned artifacts",
+                    reclaimable as f64 / 1e9,
+                    reclaimable as f64 / 1e9
+                )
+            } else {
+                "\n  nothing unpinned to prune; free space or set \
+ZERU_MODEL_DIR to a larger volume"
+                    .into()
+            };
+            die(lock.take(), &format!("\nrefusing to compile: {e}{hint}"))
+        }
     }
 
     let h = match c.write(&out, &ops, max_seq) {
@@ -305,6 +331,16 @@ fn cmd_prune(argv: &[String]) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
 
+    // `--free N` is the question actually being asked: a compile needs
+    // room and the store is holding artifacts it may no longer need.
+    // Answering it as "which oldest unpinned artifacts free N GB" beats
+    // making the user convert gigabytes into a count by hand.
+    let free_gb: Option<f64> = argv
+        .iter()
+        .position(|a| a == "--free")
+        .and_then(|i| argv.get(i + 1))
+        .and_then(|v| v.parse().ok());
+
     let pins = s.pins();
     let items = s.list().expect("list");
     // Newest first, so `--keep N` keeps the N most recent.
@@ -321,7 +357,41 @@ fn cmd_prune(argv: &[String]) {
         println!("nothing to prune ({} kept, {} pinned)", keep, pins.len());
         return;
     }
+    // With `--free`, stop as soon as enough has been reclaimed: removing
+    // more than asked is a surprise, and these cost minutes to rebuild.
+    let doomed: Vec<_> = match free_gb {
+        None => doomed,
+        Some(gb) => {
+            let want = (gb * 1e9) as u64;
+            let mut acc = 0u64;
+            let mut out = Vec::new();
+            // Oldest first: the least recently used artifact is the one
+            // least likely to be wanted again.
+            for item in doomed.into_iter().rev() {
+                if acc >= want {
+                    break;
+                }
+                acc += item.1 .1;
+                out.push(item);
+            }
+            out
+        }
+    };
+    if doomed.is_empty() {
+        println!("nothing to prune ({keep} kept, {} pinned)", pins.len());
+        return;
+    }
+
     let total: u64 = doomed.iter().map(|(_, (_, sz, _))| sz).sum();
+    if let Some(gb) = free_gb {
+        let got = total as f64 / 1e9;
+        if got < gb {
+            println!(
+                "  only {got:.2} GB can be freed; {gb:.2} GB was asked for \
+(the rest is pinned or inside --keep)"
+            );
+        }
+    }
     for (_, (p, sz, _)) in &doomed {
         println!(
             "  {} {:>8.2} GB  {}",

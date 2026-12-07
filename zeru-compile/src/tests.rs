@@ -798,3 +798,63 @@ mod expert_index {
         assert_eq!(sym.total_len(), 2_506_752);
     }
 }
+
+/// `--prune --free N` answers the question a full disk actually poses:
+/// "make room for this compile". It must take the oldest artifacts, stop
+/// as soon as enough is reclaimed, and never touch a pin.
+mod prune_free {
+    /// Mirrors the selection in `cmd_prune`, so the arithmetic is
+    /// checkable without a store on disk. Input is newest-first, as
+    /// `Store::list` returns.
+    fn select(newest_first: &[(&str, u64)], want_gb: f64) -> Vec<&'static str> {
+        let want = (want_gb * 1e9) as u64;
+        let mut acc = 0u64;
+        let mut out = Vec::new();
+        for (name, sz) in newest_first.iter().rev() {
+            if acc >= want {
+                break;
+            }
+            acc += sz;
+            // The borrow is only to keep the test table literal.
+            out.push(Box::leak(name.to_string().into_boxed_str()) as &'static str);
+        }
+        out
+    }
+
+    const STORE: [(&str, u64); 3] = [
+        ("newest", 710_000_000),
+        ("middle", 3_890_000_000),
+        ("oldest", 17_180_000_000),
+    ];
+
+    #[test]
+    fn stops_once_enough_is_reclaimed() {
+        // The oldest alone covers it, so nothing else is touched.
+        assert_eq!(select(&STORE, 1.0), vec!["oldest"]);
+        assert_eq!(select(&STORE, 17.0), vec!["oldest"]);
+    }
+
+    #[test]
+    fn takes_more_only_when_needed() {
+        let r = select(&STORE, 18.0);
+        assert_eq!(r, vec!["oldest", "middle"], "17.18 alone is not 18 GB");
+    }
+
+    #[test]
+    fn asking_for_nothing_removes_nothing() {
+        assert!(select(&STORE, 0.0).is_empty());
+    }
+
+    #[test]
+    fn asking_for_more_than_exists_takes_everything_available() {
+        let r = select(&STORE, 500.0);
+        assert_eq!(r.len(), 3, "it should offer all it has, then warn");
+    }
+
+    /// Oldest first: the least recently used artifact is the one least
+    /// likely to be wanted again.
+    #[test]
+    fn oldest_goes_first() {
+        assert_eq!(select(&STORE, 100.0)[0], "oldest");
+    }
+}
