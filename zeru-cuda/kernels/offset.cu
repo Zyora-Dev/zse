@@ -185,6 +185,18 @@ extern "C" __global__ void moe_gate_up_off(
     const unsigned int groups_per_row = p.d_model / p.group_size;
     const unsigned int words_per_group = p.group_size >> 3;
 
+    // TRIED AND REVERTED: staging the activations in shared memory.
+    //
+    // Every block in a layer reads the same d_model activations, so the
+    // arithmetic looked compelling: 6144 blocks x 4 KB = 25.2 MB of
+    // activation reads against 14.2 MB of weights.
+    //
+    // Measured 126.5 -> 110.4 tok/s. The staging loop costs more than it
+    // saves: a block loads all 2048 activations to do 256 words of work,
+    // which at 64 threads is 32 staging loads per thread for 4 words of
+    // real work. The activations were already resident in L2 from the
+    // other 6143 blocks reading them.
+    //
     // Scalar loads: uint4 on the weights makes each thread visit four
     // separate activation windows, which stops the warp coalescing on the
     // activations. Measured 287 vs 580 GB/s on the same shape.

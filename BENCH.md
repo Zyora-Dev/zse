@@ -2267,3 +2267,85 @@ version of this.
 | OLMoE | 155 | **342** |
 
 2.4x on Qwen3. The 130 tok/s threshold needs 0.36 ms more.
+
+---
+
+# Fresh trace, and a failed experiment (2026-12-07)
+
+**Qwen3-30B holds at ~124 tok/s.** No gain this round; recording what was
+tried and why it did not work.
+
+## The profiler was measuring kernels that no longer run
+
+Before choosing a target, the profiler had to be fixed: it still timed
+the separate cast (now fused into the matvec) and the unbatched q/k norm.
+Its sum against the real token time fell from **151% to 127%** once
+corrected, which is itself evidence the two fixes landed.
+
+Corrected trace, 8.13 ms/token:
+
+| | ms/token | % |
+|---|---|---|
+| attention | 1.97 | 24.2% |
+| **routed: gate+up** | **1.33** | **16.3%** |
+| rmsnorm (n1, n2, final) | 1.09 | 13.4% |
+| routed: down | 0.98 | 12.1% |
+| dense: k/v proj | 0.98 | 12.1% |
+| dense: q proj | 0.84 | 10.3% |
+| dense: o proj | 0.84 | 10.3% |
+| routed: topk | 0.64 | 7.9% |
+| routed: router mv | 0.49 | 6.0% |
+| qk norm (batched) | 0.44 | 5.4% |
+
+Dense 2.65 ms, routed 3.83 ms.
+
+## Why gate+up was chosen
+
+| | measured | at roofline | off by |
+|---|---|---|---|
+| gate+up | 27.65 us | 8.8 us | **3.1x** |
+| attention | 40.96 us | 0.33 us | 126x |
+
+Attention is further off but moves 0.52 MB; it is latency-bound, not
+bandwidth-bound, and was already rewritten once today. gate+up moves
+14.16 MB per layer with a clear ceiling.
+
+Thread count was swept first and 64 is already optimal (123.4 at 32,
+126.5 at 64, 121.8 at 128, 110.1 at 256), so the geometry was not the
+problem this time.
+
+## What was tried: staging activations in shared memory
+
+Every block in a layer reads the SAME d_model activations. The traffic
+arithmetic looked compelling:
+
+```
+6144 blocks x 4 KB of activations = 25.2 MB
+weights for the same layer        = 14.2 MB
+```
+
+Activation traffic exceeded weight traffic, and it is one 4 KB vector
+re-read 6144 times. Staging it once per block into shared memory should
+have removed most of that.
+
+**Measured 126.5 -> 110.4 tok/s. Reverted.**
+
+The staging loop costs more than it saves. A block loads all 2048
+activations in order to do 256 words of work -- at 64 threads that is 32
+staging loads per thread for 4 words of real work. And the activations
+were already resident in L2 precisely BECAUSE 6144 blocks read them, so
+the global reads were cheap to begin with.
+
+Counting bytes moved is not the same as counting time spent. A re-read
+that always hits cache is not traffic.
+
+## Standing
+
+| | start of today | now |
+|---|---|---|
+| Qwen3-30B | 52 | **124** |
+| OLMoE | 155 | **342** |
+
+The remaining targets are harder than the ones already taken: attention
+is latency-bound at 0.52 MB, gate+up is 3.1x off with no obvious lever
+left, and 145 of the 193 rmsnorm calls are serially dependent.

@@ -85,6 +85,8 @@ fn main() {
     let mmoe = d.load_module(PTX_MOE.as_bytes()).unwrap();
     let mdec = d.load_module(PTX_DEC.as_bytes()).unwrap();
     let f_q4 = moff.function("q4_matvec_off").unwrap();
+    let f_q4h = moff.function("q4_matvec_off_h").unwrap();
+    let f_qk = moff.function("rmsnorm_qk_off").unwrap();
     let f_norm = moff.function("rmsnorm_off").unwrap();
     let f_gu = moff.function("moe_gate_up_off").unwrap();
     let f_dn = moff.function("moe_down_off").unwrap();
@@ -144,7 +146,7 @@ fn main() {
     let mut rows: Vec<(String, f64, usize)> = Vec::new();
     let (mut dmu, mut eps) = (dm as u32, 1e-6f32);
 
-    rows.push(bench("rmsnorm", 4*n_layers+1, 200, &mut || {
+    rows.push(bench("rmsnorm (n1,n2,final)", 2*n_layers+1, 200, &mut || {
         // SAFETY: matches rmsnorm_off.
         unsafe { f_norm.launch((1,1,1),(256,1,1),0, &mut [
             x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
@@ -164,16 +166,16 @@ fn main() {
     // [512 x 2048], o is [2048 x 4096]. Lumping them hides which one costs.
     let mut qp = qb_t;
     rows.push(bench("  dense: q proj", n_layers, 100, &mut || {
-        // SAFETY: matches q4_matvec_off.
-        unsafe { f_q4.launch((qp.rows,1,1),(q4t,1,1),0, &mut [
-            art.weights().ptr_arg(), xn.as_arg(), tmp.as_arg(), arg(&mut qp)]).unwrap(); }
+        // SAFETY: matches q4_matvec_off_h.
+        unsafe { f_q4h.launch((qp.rows,1,1),(q4t,1,1),0, &mut [
+            art.weights().ptr_arg(), xn.as_arg(), qbuf.as_arg(), arg(&mut qp)]).unwrap(); }
     }));
 
     let mut kvp = OffQ4 { rows: (s.n_kv_heads*s.head_dim), ..qb_t };
     rows.push(bench("  dense: k/v proj", 2*n_layers, 200, &mut || {
-        // SAFETY: matches q4_matvec_off.
-        unsafe { f_q4.launch((kvp.rows,1,1),(q4t,1,1),0, &mut [
-            art.weights().ptr_arg(), xn.as_arg(), tmp.as_arg(), arg(&mut kvp)]).unwrap(); }
+        // SAFETY: matches q4_matvec_off_h (writes half, no separate cast).
+        unsafe { f_q4h.launch((kvp.rows,1,1),(q4t,1,1),0, &mut [
+            art.weights().ptr_arg(), xn.as_arg(), qbuf.as_arg(), arg(&mut kvp)]).unwrap(); }
     }));
 
     let mut op_ = o_t;
@@ -183,11 +185,18 @@ fn main() {
             art.weights().ptr_arg(), xn.as_arg(), tmp.as_arg(), arg(&mut op_)]).unwrap(); }
     }));
 
-    let mut nn = qdim as u32;
-    rows.push(bench("cast f32->f16", 3*n_layers, 300, &mut || {
-        // SAFETY: matches cast_f32_f16.
-        unsafe { f_cast.launch(((qdim as u32).div_ceil(256),1,1),(256,1,1),0,
-            &mut [tmp.as_arg(), qbuf.as_arg(), arg(&mut nn)]).unwrap(); }
+    // q/k norm, batched into one launch per layer.
+    let mut qn_b = d.alloc(qdim*2).unwrap();
+    let mut kn_b = d.alloc(kvdim*2).unwrap();
+    let mut kbuf = d.alloc(kvdim*2).unwrap();
+    let (mut nhh, mut nkvh, mut hdd) = (s.n_heads, s.n_kv_heads, hd as u32);
+    let (mut qo2, mut ko2) = (norm_off, norm_off);
+    rows.push(bench("qk norm (batched)", n_layers, 200, &mut || {
+        // SAFETY: matches rmsnorm_qk_off.
+        unsafe { f_qk.launch((s.n_heads + s.n_kv_heads,1,1),(hd as u32,1,1),0, &mut [
+            qbuf.as_arg(), kbuf.as_arg(), art.weights().ptr_arg(),
+            qn_b.as_arg(), kn_b.as_arg(), arg(&mut qo2), arg(&mut ko2),
+            arg(&mut nhh), arg(&mut nkvh), arg(&mut hdd), arg(&mut eps)]).unwrap(); }
     }));
 
     #[repr(C)]
