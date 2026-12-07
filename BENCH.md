@@ -4267,3 +4267,66 @@ compile, and the batched router allocated 8 KB of shared memory it
 never read, which would have cost occupancy for nothing.
 
 All five models still emit identical tokens with the new PTX linked in.
+
+## Part four: the serving loop, and where it stands
+
+`serve` is a separate binary, not a rewrite of `run`. The single-sequence
+engine produces correct output on five models, and putting that at risk
+for a measured 1.35x would be the wrong trade. `serve` shares the
+artifact, bindings and kernels and drives the batched variants.
+
+**It runs.** Four sequences concurrently, mean width 4.00 of 4, 32 steps,
+529.7 tok/s aggregate at 132.8 tok/s per user. The scheduler admits,
+advances and retires exactly as designed.
+
+**Its output is wrong**, and the check that says so is the point:
+
+```
+  first sequence: 2,2,2,2,2,2,2,2
+  SEQUENCES DIVERGED -- they share a prompt and decode greedily
+```
+
+Every sequence runs the same prompt under greedy decoding, so they must
+produce identical tokens. Divergence means sequences are reading each
+other's state. That assertion found three bugs:
+
+**The prompt was never prefilled.** `admit` was told the prompt was
+already resident, so attention read uninitialised KV pages. Sequences
+are now admitted empty and walk their prompt through the same batched
+step -- slower than a dedicated prefill, but correct and one code path.
+
+**Positions were off by one.** A sequence at length L writes slot L, not
+L-1, and attention must see L+1 because the token written this step is
+part of its own context.
+
+**Widening ran in place.** `half_to_float(&logits, &logits)` overwrites
+its own input: an f32 write at index i lands on f16 elements 2i and
+2i+1. Two buffers now, for the lm_head and the attention projection.
+
+After those, batch 1 still disagrees with `run` on the same prompt:
+
+```
+  serve --batch 1: 2,2,2,2,2,2,2,2,2,2,2,2
+  run:             3,3,187,3,1552,310,247,806,14,10816,14511,273,247
+```
+
+**Batch 1 disagreeing is the useful finding**: it is not a batching bug
+at all, it is the batched pipeline itself. That is a much smaller search
+space than "something about concurrency", and it is where the next
+session should start.
+
+## What is verified
+
+* The twelve batched kernels are bit-identical to the kernels they
+  replace, re-checked after every change.
+* `run` is untouched: all five models emit the same tokens they did
+  before any of this.
+* The scheduler is correct in isolation: 20 tests, page conservation
+  under 200 steps of random churn.
+
+## What is not
+
+`serve` produces wrong tokens. The engine is wired and the scheduler
+drives it, but the per-step arithmetic has at least one more defect.
+Keeping it in a separate binary is what makes that acceptable: nothing
+that works today depends on it.

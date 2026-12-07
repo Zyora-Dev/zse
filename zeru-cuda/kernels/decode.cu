@@ -100,6 +100,56 @@ extern "C" __global__ void rmsnorm(
 // produced correct output on OLMoE (64 experts) and wrong output on
 // Qwen3 (128) until it was caught. The caller must still launch at
 // least n_experts threads.
+// Append this step's k/v into each sequence's own page.
+//
+// A sequence's position decides which page and which slot within it,
+// and its block table says which physical page that is. Two sequences
+// at the same position write different pages, which is exactly what
+// the page scheduler guarantees.
+extern "C" __global__ void kv_append_batch(
+    __half* __restrict__ k_pages,
+    __half* __restrict__ v_pages,
+    const __half* __restrict__ k_new,
+    const __half* __restrict__ v_new,
+    const unsigned int* __restrict__ pos,
+    const unsigned int* __restrict__ tables,
+    unsigned int batch,
+    unsigned int table_stride,
+    unsigned int page_size,
+    unsigned int n_kv_heads,
+    unsigned int head_dim)
+{
+    const unsigned int seq = blockIdx.y;
+    if (seq >= batch) return;
+    const unsigned int kvdim = n_kv_heads * head_dim;
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kvdim) return;
+
+    const unsigned int p = pos[seq];
+    const unsigned int page = tables[(size_t)seq * table_stride + p / page_size];
+    const unsigned int slot = p % page_size;
+    const unsigned int head = i / head_dim;
+    const unsigned int d = i % head_dim;
+    const size_t dst =
+        (((size_t)page * page_size + slot) * n_kv_heads + head) * head_dim + d;
+    const size_t src = (size_t)seq * kvdim + i;
+
+    k_pages[dst] = k_new[src];
+    v_pages[dst] = v_new[src];
+}
+
+// Widen f16 to f32 in place or into another buffer.
+//
+// The batched matvec writes __half because that is what the next
+// projection reads, but the residual accumulator and the sampler read
+// f32. One pass rather than a cast fused into every producer.
+extern "C" __global__ void half_to_float(
+    const __half* __restrict__ src, float* __restrict__ dst, unsigned int n)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(src[i]);
+}
+
 extern "C" __global__ void router_topk_batch(
     const float* __restrict__ logits,
     unsigned int* __restrict__ out_experts,
