@@ -2033,3 +2033,89 @@ Batching is not the next lever. The kernels are 10x off bandwidth at
 batch 1, and that gap has to close first. The measured decomposition of a
 Qwen3 token after the attention rewrite points at the Q/K/V/O projections,
 which use the same matvec measured here.
+
+---
+
+# Matvec ablation: the vectorised loads were the problem (2026-12-07)
+
+**Qwen3-30B: 95 -> 111.7 tok/s. OLMoE: 265 -> 307 tok/s.**
+
+An Amdahl analysis predicted 113 tok/s if the matvec got 2.5x. It got 2x
+in isolation, and the end-to-end result landed at 111.7.
+
+## Reprofiling first
+
+The 27% figure for the projections was measured BEFORE the attention
+rewrite. After it, the decomposition is different:
+
+| Kernel | ms/token | % of 10.53 ms |
+|---|---|---|
+| **qkvo projections** | **5.11** | **48.5%** |
+| attention | 1.97 | 18.7% |
+| rmsnorm | 2.17 | 20.6% |
+| moe gate+up | 1.72 | 16.3% |
+| moe down | 1.13 | 10.7% |
+
+Attention fell from 67% to 18.7%; the projections rose from 27% to 48.5%.
+Optimising against the stale profile would have aimed at the wrong target.
+
+## The ablation
+
+Four variants on the real Qwen3 shape, identical grid and block size,
+each writing an observable result:
+
+| Variant | GB/s | % roofline |
+|---|---|---|
+| load only (checksum) | **1293** | 80% |
+| + unpack and scale | 776 | 48% |
+| + dot, **uint4 loads** | **287** | 18% |
+| + dot, **scalar loads** | **580** | **36%** |
+
+Two findings:
+
+**Memory is not the problem.** Loading alone reaches 80% of roofline, so
+the access pattern is sound.
+
+**The uint4 loads were costing 2x.** Loading four weight words at once
+forces each thread to then visit four separate activation windows at
+`x + (v<<3)` with `v = q*4 + j`. Those reads jump, so the warp stops
+coalescing on the activations. One word per thread keeps consecutive
+threads reading consecutive activation chunks.
+
+Register check first ruled out the other hypothesis: 22-40 registers
+across all four variants, zero spills. Not register pressure.
+
+The same uint4 change was tried on Metal months ago and measured exactly
+no gain. This explains why, and it was my own optimisation making things
+slower in both backends.
+
+## The fix that mattered more
+
+Switching the matvec to scalar loads alone moved Qwen3 from 95 to 96
+tok/s -- a 2x kernel speedup buying 1%.
+
+The reason: the runtime was launching these kernels with **32 threads**
+while the ablation had used 64. Sweeping both:
+
+| q4 threads | MoE threads | tok/s |
+|---|---|---|
+| 32 | 32 | 98.9 |
+| 64 | 64 | 111.5 |
+| **128** | **64** | **112.5** |
+| 256 | 64 | 112.3 |
+
+Flat from 128 to 256 on the matvec. Defaults set to 128/64.
+
+A kernel improvement is worth nothing if the launch geometry wastes it.
+Benchmarking the kernel in isolation at 64 threads while production ran
+32 hid that completely.
+
+## Standing
+
+| | before today | now | roofline |
+|---|---|---|---|
+| Qwen3-30B | 52 | **111.7** | ~1150 |
+| OLMoE | 155 | **307** | ~3350 |
+
+2.1x on Qwen3 across today's two changes. Still ~10x off bandwidth, and
+the next profile should be taken fresh rather than reused.

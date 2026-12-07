@@ -54,6 +54,23 @@ __device__ __forceinline__ float q4_dot8_off(
     return fmaf(s, nx, b * sx);
 }
 
+// SCALAR weight loads, not uint4.
+//
+// An ablation on the real Qwen3 shape measured, against the 1607 GB/s
+// roofline:
+//
+//   load only            1293 GB/s   80%   <- memory itself is fine
+//   + unpack and scale    776 GB/s   48%
+//   + dot, uint4 loads    287 GB/s   18%
+//   + dot, scalar loads   580 GB/s   36%   <- 2x faster
+//
+// Loading four weight words at once forces each thread to then visit four
+// separate activation windows at x + (v<<3) with v = q*4 + j. Those reads
+// jump, so the warp stops coalescing on the activations. One word per
+// thread keeps consecutive threads reading consecutive activation chunks.
+//
+// The same uint4 change was tried on the Metal backend and gained exactly
+// nothing there either; this measurement explains why.
 extern "C" __global__ void q4_matvec_off(
     const unsigned char* __restrict__ weights,
     const __half* __restrict__ x,
@@ -65,30 +82,23 @@ extern "C" __global__ void q4_matvec_off(
 
     const unsigned int tid = threadIdx.x, tcount = blockDim.x;
     const unsigned int words_per_row = p.cols >> 3;
-    const unsigned int quads = words_per_row >> 2;
     const unsigned int groups_per_row = p.cols / p.group;
     const unsigned int words_per_group = p.group >> 3;
 
-    const uint4* wr = reinterpret_cast<const uint4*>(weights + p.w)
-                    + (size_t)row * quads;
+    const unsigned int* wr =
+        reinterpret_cast<const unsigned int*>(weights + p.w)
+        + (size_t)row * words_per_row;
     const __half* sc = reinterpret_cast<const __half*>(weights + p.s)
                      + (size_t)row * groups_per_row;
     const __half* bi = reinterpret_cast<const __half*>(weights + p.b)
                      + (size_t)row * groups_per_row;
 
     float acc = 0.0f;
-    for (unsigned int q = tid; q < quads; q += tcount) {
-        const uint4 packed = wr[q];
-        const unsigned int vbase = q << 2;
-        #pragma unroll
-        for (unsigned int j = 0; j < 4; ++j) {
-            const unsigned int v = vbase + j;
-            const unsigned int g = v / words_per_group;
-            const __half* xp = x + (v << 3);
-            const unsigned int word = (j==0)?packed.x:(j==1)?packed.y
-                                    :(j==2)?packed.z:packed.w;
-            acc += q4_dot8_off(word, xp, __half2float(sc[g]), __half2float(bi[g]));
-        }
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int word = wr[v];
+        const unsigned int g = v / words_per_group;
+        const __half* xp = x + (v << 3);
+        acc += q4_dot8_off(word, xp, __half2float(sc[g]), __half2float(bi[g]));
     }
 
     #pragma unroll
@@ -172,33 +182,28 @@ extern "C" __global__ void moe_gate_up_off(
     const unsigned int expert = sel[slot];
     const unsigned int tid = threadIdx.x, tcount = blockDim.x;
     const unsigned int words_per_row = p.d_model >> 3;
-    const unsigned int quads = words_per_row >> 2;
     const unsigned int groups_per_row = p.d_model / p.group_size;
     const unsigned int words_per_group = p.group_size >> 3;
 
+    // Scalar loads: uint4 on the weights makes each thread visit four
+    // separate activation windows, which stops the warp coalescing on the
+    // activations. Measured 287 vs 580 GB/s on the same shape.
     const size_t wrow = (size_t)expert * p.e_rows + row;
-    const uint4* wg = reinterpret_cast<const uint4*>(weights + p.gw) + wrow*quads;
-    const uint4* wu = reinterpret_cast<const uint4*>(weights + p.uw) + wrow*quads;
+    const unsigned int* wg =
+        reinterpret_cast<const unsigned int*>(weights + p.gw) + wrow*words_per_row;
+    const unsigned int* wu =
+        reinterpret_cast<const unsigned int*>(weights + p.uw) + wrow*words_per_row;
     const __half* sg = reinterpret_cast<const __half*>(weights + p.gs) + wrow*groups_per_row;
     const __half* bg = reinterpret_cast<const __half*>(weights + p.gb) + wrow*groups_per_row;
     const __half* su = reinterpret_cast<const __half*>(weights + p.us) + wrow*groups_per_row;
     const __half* bu = reinterpret_cast<const __half*>(weights + p.ub) + wrow*groups_per_row;
 
     float acc_g = 0.0f, acc_u = 0.0f;
-    for (unsigned int q = tid; q < quads; q += tcount) {
-        const uint4 pg = wg[q];
-        const uint4 pu = wu[q];
-        const unsigned int vbase = q << 2;
-        #pragma unroll
-        for (unsigned int j = 0; j < 4; ++j) {
-            const unsigned int v = vbase + j;
-            const unsigned int g = v / words_per_group;
-            const __half* xp = x + (v << 3);
-            const unsigned int gw_ = (j==0)?pg.x:(j==1)?pg.y:(j==2)?pg.z:pg.w;
-            const unsigned int uw_ = (j==0)?pu.x:(j==1)?pu.y:(j==2)?pu.z:pu.w;
-            acc_g += q4_dot8_off(gw_, xp, __half2float(sg[g]), __half2float(bg[g]));
-            acc_u += q4_dot8_off(uw_, xp, __half2float(su[g]), __half2float(bu[g]));
-        }
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        const __half* xp = x + (v << 3);
+        acc_g += q4_dot8_off(wg[v], xp, __half2float(sg[g]), __half2float(bg[g]));
+        acc_u += q4_dot8_off(wu[v], xp, __half2float(su[g]), __half2float(bu[g]));
     }
 
     #pragma unroll
@@ -234,13 +239,13 @@ extern "C" __global__ void moe_down_off(
     const unsigned int expert = sel[slot];
     const unsigned int tid = threadIdx.x, tcount = blockDim.x;
     const unsigned int words_per_row = p.ffn_dim >> 3;
-    const unsigned int quads = words_per_row >> 2;
     const unsigned int groups_per_row = p.ffn_dim / p.group_size;
     const unsigned int words_per_group = p.group_size >> 3;
 
     const size_t wrow = (size_t)expert * p.d_rows + row0;
-    const uint4* wd  = reinterpret_cast<const uint4*>(weights + p.dw) + wrow*quads;
-    const uint4* wd1 = wd + quads;
+    const unsigned int* wd =
+        reinterpret_cast<const unsigned int*>(weights + p.dw) + wrow*words_per_row;
+    const unsigned int* wd1 = wd + words_per_row;
     const __half* sd  = reinterpret_cast<const __half*>(weights + p.ds) + wrow*groups_per_row;
     const __half* bd  = reinterpret_cast<const __half*>(weights + p.db) + wrow*groups_per_row;
     const __half* sd1 = sd + groups_per_row;
@@ -248,21 +253,12 @@ extern "C" __global__ void moe_down_off(
     const __half* a = acts + (size_t)slot * p.ffn_dim;
 
     float acc0 = 0.0f, acc1 = 0.0f;
-    for (unsigned int q = tid; q < quads; q += tcount) {
-        const uint4 k0 = wd[q];
-        const uint4 k1 = have1 ? wd1[q] : make_uint4(0,0,0,0);
-        const unsigned int vbase = q << 2;
-        #pragma unroll
-        for (unsigned int j = 0; j < 4; ++j) {
-            const unsigned int v = vbase + j;
-            const unsigned int g = v / words_per_group;
-            const __half* ap = a + (v << 3);
-            const unsigned int w0 = (j==0)?k0.x:(j==1)?k0.y:(j==2)?k0.z:k0.w;
-            acc0 += q4_dot8_off(w0, ap, __half2float(sd[g]), __half2float(bd[g]));
-            if (have1) {
-                const unsigned int w1 = (j==0)?k1.x:(j==1)?k1.y:(j==2)?k1.z:k1.w;
-                acc1 += q4_dot8_off(w1, ap, __half2float(sd1[g]), __half2float(bd1[g]));
-            }
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        const __half* ap = a + (v << 3);
+        acc0 += q4_dot8_off(wd[v], ap, __half2float(sd[g]), __half2float(bd[g]));
+        if (have1) {
+            acc1 += q4_dot8_off(wd1[v], ap, __half2float(sd1[g]), __half2float(bd1[g]));
         }
     }
 

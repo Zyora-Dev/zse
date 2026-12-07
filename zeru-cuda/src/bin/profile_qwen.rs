@@ -90,7 +90,9 @@ fn main() {
     let f_dn = moff.function("moe_down_off").unwrap();
     let f_rd = mmoe.function("moe_reduce").unwrap();
     let f_router = mdec.function("router_topk").unwrap();
-    let f_attn = mdec.function("paged_attention_split").unwrap();
+    // Must measure the kernel the runtime actually launches.
+    let f_attn = moff.function("paged_attention_fast").unwrap();
+    let f_merge = moff.function("attention_merge_fast").unwrap();
     let f_cast = mdec.function("cast_f32_f16").unwrap();
 
     let ctx = 256u32;
@@ -132,7 +134,9 @@ fn main() {
 
     println!("Qwen3-30B: {n_layers} layers, {}/{} experts, ffn {ffn}, d_model {dm}",
              na, s.n_experts);
-    println!("measured end to end: 19.2 ms/token (52 tok/s)\n");
+    let measured_ms: f64 = std::env::var("ZERU_MS").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(10.53);
+    println!("measured end to end: {measured_ms:.2} ms/token\n");
     println!("{:<20} {:>10} {:>7} {:>12} {:>8}",
              "kernel", "us each", "count", "ms/token", "% token");
     println!("{:-<20} {:->10} {:->7} {:->12} {:->8}", "", "", "", "", "");
@@ -161,18 +165,30 @@ fn main() {
             &mut [tmp.as_arg(), qbuf.as_arg(), arg(&mut nn)]).unwrap(); }
     }));
 
-    let mut ap = AttnParams {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AttnFastParams {
+        n_heads: u32, n_kv_heads: u32, head_dim: u32,
+        page_size: u32, max_pages: u32, scale: f32,
+    }
+    let mut ap = AttnFastParams {
         n_heads: s.n_heads, n_kv_heads: s.n_kv_heads, head_dim: hd as u32,
-        page_size: page, max_pages: pages, seq_len: ctx,
+        page_size: page, max_pages: pages,
         scale: 1.0/(hd as f32).sqrt(),
     };
     let mut nc = n_chunks;
+    let mut ao = d.alloc(qdim*2).unwrap();
     rows.push(bench("attention", n_layers, 100, &mut || {
-        // SAFETY: matches paged_attention_split.
-        unsafe { f_attn.launch((s.n_heads, n_chunks,1),(64,1,1),0, &mut [
-            qbuf.as_arg(), kp.as_arg(), vp.as_arg(), bt.as_arg(),
-            pacc.as_arg(), pm.as_arg(), pl.as_arg(),
-            arg(&mut ap), arg(&mut nc), d_seq.as_arg()]).unwrap(); }
+        // SAFETY: matches paged_attention_fast then attention_merge_fast.
+        unsafe {
+            f_attn.launch((s.n_heads, n_chunks,1),(hd as u32,1,1),0, &mut [
+                qbuf.as_arg(), kp.as_arg(), vp.as_arg(), bt.as_arg(),
+                pacc.as_arg(), pm.as_arg(), pl.as_arg(),
+                arg(&mut ap), arg(&mut nc), d_seq.as_arg()]).unwrap();
+            f_merge.launch((s.n_heads,1,1),(hd as u32,1,1),0, &mut [
+                pacc.as_arg(), pm.as_arg(), pl.as_arg(), ao.as_arg(),
+                arg(&mut ap), arg(&mut nc)]).unwrap();
+        }
     }));
 
     let mut rp = router_t;
@@ -225,12 +241,14 @@ fn main() {
         let ms = each * *c as f64 * 1e3;
         total += ms;
         println!("{:<20} {:>10.2} {:>7} {:>12.3} {:>7.1}%",
-                 n, each*1e6, c, ms, ms/19.2*100.0);
+                 n, each*1e6, c, ms, ms/measured_ms*100.0);
     }
     println!("{:-<20} {:->10} {:->7} {:->12} {:->8}", "", "", "", "", "");
     println!("{:<20} {:>10} {:>7} {:>12.3} {:>7.1}%",
-             "SUM", "", "", total, total/19.2*100.0);
-    println!("\nmeasured end to end: 19.200 ms");
-    println!("unaccounted:         {:.3} ms", 19.2 - total);
+             "SUM", "", "", total, total/measured_ms*100.0);
+    println!("\nmeasured end to end: {measured_ms:.3} ms");
+    println!("difference:          {:+.3} ms", measured_ms - total);
+    println!("(isolated timing adds per-launch overhead that overlaps in a");
+    println!(" real run, so the sum exceeds the total; ratios are the point)");
     let _ = &mut o_t;
 }

@@ -246,6 +246,15 @@ fn main() {
     };
 
     let trace_layers = std::env::var("ZERU_TRACE_LAYERS").is_ok();
+    // Swept on Qwen3-30B: 128 threads for the matvec and 64 for the MoE
+    // kernels gave 112.5 tok/s against 98.9 at the previous 32/32, with
+    // the surface flat within ~1% from 128 to 256 on the matvec. The
+    // runtime had been launching 32, which an isolated ablation showed was
+    // half the achievable bandwidth.
+    let q4t: u32 = std::env::var("ZERU_Q4T").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(128);
+    let moet: u32 = std::env::var("ZERU_MOET").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(64);
     let mut out_tokens: Vec<u32> = Vec::new();
     let mut all = tokens.clone();
     let t0 = std::time::Instant::now();
@@ -283,7 +292,7 @@ fn main() {
 
                 for (bd, dst, n) in [(l.q,&mut qb,qdim),(l.k,&mut kb,kvdim),(l.v,&mut vb,kvdim)] {
                     let mut p = bd;
-                    f_q4.launch((bd.rows,1,1),(32,1,1),0, &mut [
+                    f_q4.launch((bd.rows,1,1),(q4t,1,1),0, &mut [
                         art.weights().ptr_arg(), xn.as_arg(), tmp.as_arg(),
                         arg(&mut p)]).unwrap();
                     let mut nn = n as u32;
@@ -341,7 +350,7 @@ fn main() {
                     arg(&mut ap), arg(&mut nc)]).unwrap();
 
                 let mut po = l.o;
-                f_q4.launch((l.o.rows,1,1),(32,1,1),0, &mut [
+                f_q4.launch((l.o.rows,1,1),(q4t,1,1),0, &mut [
                     art.weights().ptr_arg(), ao.as_arg(), proj.as_arg(),
                     arg(&mut po)]).unwrap();
                 f_accum.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
@@ -353,7 +362,7 @@ fn main() {
                     arg(&mut n2), arg(&mut dmu), arg(&mut eps)]).unwrap();
 
                 let mut pr = l.router;
-                f_q4.launch((l.router.rows,1,1),(32,1,1),0, &mut [
+                f_q4.launch((l.router.rows,1,1),(q4t,1,1),0, &mut [
                     art.weights().ptr_arg(), xn.as_arg(), rlog.as_arg(),
                     arg(&mut pr)]).unwrap();
                 let mut ntk = l.norm_topk;
@@ -362,10 +371,10 @@ fn main() {
                     arg(&mut nex), arg(&mut ktop), arg(&mut ntk)]).unwrap();
 
                 let mut om = l.moe;
-                f_gu.launch((ffn as u32, na as u32, 1),(32,1,1),0, &mut [
+                f_gu.launch((ffn as u32, na as u32, 1),(moet,1,1),0, &mut [
                     art.weights().ptr_arg(), xn.as_arg(), sel.as_arg(),
                     acts.as_arg(), arg(&mut om)]).unwrap();
-                f_dn.launch(((dm as u32).div_ceil(2), na as u32, 1),(32,1,1),0, &mut [
+                f_dn.launch(((dm as u32).div_ceil(2), na as u32, 1),(moet,1,1),0, &mut [
                     art.weights().ptr_arg(), acts.as_arg(), sel.as_arg(),
                     parts.as_arg(), arg(&mut om)]).unwrap();
                 f_rd.launch(((dm as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
@@ -394,7 +403,7 @@ fn main() {
                 x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
                 arg(&mut fno), arg(&mut dmu), arg(&mut eps)]).unwrap();
             let mut ph = head;
-            f_q4.launch((head.rows,1,1),(32,1,1),0, &mut [
+            f_q4.launch((head.rows,1,1),(q4t,1,1),0, &mut [
                 art.weights().ptr_arg(), xn.as_arg(), logits.as_arg(),
                 arg(&mut ph)]).unwrap();
             f_argmax.launch((1,1,1),(1024,1,1),0, &mut [
