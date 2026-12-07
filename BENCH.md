@@ -3541,3 +3541,61 @@ clean, because the table was right and the contents were not.
 slots where nothing is evicted, wrong below. Admissions now run after
 the layer's kernels are queued, ordered by two events rather than a host
 block.
+
+---
+
+# Profiling the zero-copy path (2026-12-07)
+
+At 128 slots -- every expert resident, zero gather, zero copies, 0.09 ms
+of sync -- the zero-copy path runs **85.6 tok/s against 136.1**. Nothing
+streaming happens, so the gap is the mechanism itself.
+
+Traced:
+
+| kernel | ms | % | calls |
+|---|---|---|---|
+| `[CUDA memcpy HtoD]` | 829.87 | **45.9%** | 1211 |
+| `admit_expert` | 281.86 | **15.6%** | 2690 |
+| `moe_gate_up_zc` | 278.73 | 15.4% | 2160 |
+| `moe_down_zc` | 156.58 | 8.7% | 2160 |
+| `q4_matvec_off` | 60.89 | 3.4% | 4365 |
+
+Two findings:
+
+**Admission is 15.6%, more than the gate_up kernel it serves.** 2690
+calls over 40 tokens is 67 per token, still running at full residency.
+It converges -- only the 8 experts per layer in the previous token's
+selection are admitted, so filling 128 slots takes many tokens -- but
+during that time it costs more than the compute.
+
+**`memcpy HtoD` is 45.9%**, which at 128 slots is the pool being filled.
+Same cause.
+
+One fix applied: `moe_down_zc` did one row per block where
+`moe_down_off` does two. A down row is half a gate_up row, so a block
+with one row has too little sequential work. Restoring the pairing gave
+84.3 -> 85.6 tok/s -- real but small, and not the main cost.
+
+## Honest standing on streaming
+
+Five attempts: threading the gather, a device-side slot table,
+zero-copy reads, device-side admission, and restoring the row pairing.
+Each removed a measured cost. The curve has not moved:
+
+| slots | first measurement | now |
+|---|---|---|
+| 32 | 50.1 | 46.6 |
+| 8 | 13.3 | 15.5 |
+
+What *has* changed is where the cost lives. It began as a host round
+trip (8.19 ms/token), then a single-threaded gather (8.13 ms), and is
+now admission traffic. Each fix exposed the next layer, which is
+progress of a kind -- but after five rounds the honest reading is that
+**the design moves the cost around rather than removing it**, and the
+remaining gap is structural: a miss reads host memory at 26.71 GB/s
+against 675.63 from VRAM, 25x slower, and admission pays that cost
+again to populate the cache.
+
+Correctness is not in question: output is byte-identical to the
+resident model at every budget, on every model, verified by three
+independent instruments.

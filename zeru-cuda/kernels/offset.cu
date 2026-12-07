@@ -315,15 +315,20 @@ extern "C" __global__ void moe_gate_up_zc(
 
 // Down projection, zero-copy. Bases 6,7,8 are down's weights, scales
 // and biases.
+// Two rows per block, matching `moe_down_off`. A down row is half the
+// length of a gate_up row, so a block handling one row has too little
+// sequential work to cover its own loads. The first zero-copy version
+// did one row per block and measured 84.3 tok/s against 134.7 with
+// every expert resident -- a 1.6x loss with no streaming involved.
 extern "C" __global__ void moe_down_zc(
     const unsigned long long* __restrict__ bases,
     const __half* __restrict__ acts,
     float* __restrict__ partials,
     OffMoe p)
 {
-    const unsigned int row  = blockIdx.x;
+    const unsigned int row0 = blockIdx.x * 2;
     const unsigned int slot = blockIdx.y;
-    if (row >= p.d_model || slot >= p.n_active) return;
+    if (row0 >= p.d_model || slot >= p.n_active) return;
 
     const unsigned int tid = threadIdx.x, tcount = blockDim.x;
     const unsigned int words_per_row = p.ffn_dim >> 3;
@@ -331,28 +336,41 @@ extern "C" __global__ void moe_down_zc(
     const unsigned int words_per_group = p.group_size >> 3;
 
     const unsigned long long* b = bases + (size_t)slot * 9;
-    const unsigned int* wd =
-        reinterpret_cast<const unsigned int*>(b[6]) + (size_t)row * words_per_row;
-    const __half* sd = reinterpret_cast<const __half*>(b[7]) + (size_t)row * groups_per_row;
-    const __half* bd = reinterpret_cast<const __half*>(b[8]) + (size_t)row * groups_per_row;
-
+    const unsigned int* wbase = reinterpret_cast<const unsigned int*>(b[6]);
+    const __half* sbase = reinterpret_cast<const __half*>(b[7]);
+    const __half* bbase = reinterpret_cast<const __half*>(b[8]);
     const __half* a = acts + (size_t)slot * p.ffn_dim;
-    float acc = 0.0f;
-    for (unsigned int v = tid; v < words_per_row; v += tcount) {
-        const unsigned int g = v / words_per_group;
-        acc += q4_dot8_off(wd[v], a + (v << 3), __half2float(sd[g]), __half2float(bd[g]));
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffff, acc, off);
-    __shared__ float sh[32];
+
+    __shared__ float sh[2][32];
     const unsigned int lane = tid & 31, warp = tid >> 5;
-    if (lane == 0) sh[warp] = acc;
+    const unsigned int nw = (tcount + 31) >> 5;
+
+    #pragma unroll
+    for (unsigned int k = 0; k < 2; ++k) {
+        const unsigned int row = row0 + k;
+        if (row >= p.d_model) break;
+        const unsigned int* wd = wbase + (size_t)row * words_per_row;
+        const __half* sd = sbase + (size_t)row * groups_per_row;
+        const __half* bd = bbase + (size_t)row * groups_per_row;
+
+        float acc = 0.0f;
+        for (unsigned int v = tid; v < words_per_row; v += tcount) {
+            const unsigned int g = v / words_per_group;
+            acc += q4_dot8_off(wd[v], a + (v << 3), __half2float(sd[g]), __half2float(bd[g]));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffff, acc, off);
+        if (lane == 0) sh[k][warp] = acc;
+    }
     __syncthreads();
-    if (tid == 0) {
-        float t = 0.0f;
-        const unsigned int nw = (tcount + 31) >> 5;
-        for (unsigned int i = 0; i < nw; ++i) t += sh[i];
-        partials[(size_t)slot * p.d_model + row] = t;
+
+    if (tid < 2) {
+        const unsigned int row = row0 + tid;
+        if (row < p.d_model) {
+            float t = 0.0f;
+            for (unsigned int i = 0; i < nw; ++i) t += sh[tid][i];
+            partials[(size_t)slot * p.d_model + row] = t;
+        }
     }
 }
 

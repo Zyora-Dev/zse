@@ -694,7 +694,7 @@ fn main() {
                     f_gu_zc.launch((ffn as u32, slots, 1),(moet,1,1),0, &mut [
                         es.bases_out().ptr_arg(), xn.as_arg(),
                         acts.as_arg(), arg(&mut om), arg(&mut gelu)]).unwrap();
-                    f_dn_zc.launch((dm as u32, slots, 1),(moet,1,1),0, &mut [
+                    f_dn_zc.launch(((dm as u32).div_ceil(2), slots, 1),(moet,1,1),0, &mut [
                         es.bases_out().ptr_arg(), acts.as_arg(),
                         parts.as_arg(), arg(&mut om)]).unwrap();
                 } else {
