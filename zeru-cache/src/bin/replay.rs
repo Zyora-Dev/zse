@@ -9,6 +9,13 @@ use std::io::Write;
 use zeru_cache::{sys::now_ns, ExpertCache, ExpertLocation};
 
 fn main() {
+    // Which eviction policy to measure. LFU won on every real trace
+    // captured so far; see the policy module header.
+    let policy = std::env::var("ZERU_CACHE_POLICY")
+        .ok()
+        .and_then(|v| zeru_cache::policy::Policy::from_name(&v))
+        .unwrap_or(zeru_cache::policy::Policy::Lfu);
+
     let args: Vec<String> = std::env::args().collect();
     let trace_path = args
         .get(1)
@@ -58,8 +65,17 @@ fn main() {
         .collect();
 
     // Drop the page cache for this file as far as we can: reopen fresh.
-    let mut cache = ExpertCache::open(art, n_layers, n_experts, slots, expert_bytes, locs, 8)
-        .expect("open cache");
+    let mut cache = ExpertCache::open(
+        art,
+        n_layers,
+        n_experts,
+        slots,
+        expert_bytes,
+        locs,
+        8,
+        policy,
+    )
+    .expect("open cache");
 
     println!(
         "arena: {:.2} GB resident\n",

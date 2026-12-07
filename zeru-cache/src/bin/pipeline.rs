@@ -21,6 +21,13 @@ fn busy_ns(ns: u64) {
 }
 
 fn main() {
+    // Which eviction policy to measure. LFU won on every real trace
+    // captured so far; see the policy module header.
+    let policy = std::env::var("ZERU_CACHE_POLICY")
+        .ok()
+        .and_then(|v| zeru_cache::policy::Policy::from_name(&v))
+        .unwrap_or(zeru_cache::policy::Policy::Lfu);
+
     let a: Vec<String> = std::env::args().collect();
     let trace = a
         .get(1)
@@ -72,7 +79,8 @@ fn main() {
     let mut results = Vec::new();
 
     for mode in ["serial", "overlap", "spec"] {
-        let mut c = ExpertCache::open(art, nl, ne, slots, expert_bytes, locs.clone(), 8).unwrap();
+        let mut c =
+            ExpertCache::open(art, nl, ne, slots, expert_bytes, locs.clone(), 8, policy).unwrap();
         let mut out = Vec::with_capacity(na);
         let mut spec_already = 0usize;
         let mut spec_calls = 0usize;

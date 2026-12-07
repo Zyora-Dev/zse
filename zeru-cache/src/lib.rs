@@ -22,7 +22,7 @@ pub mod sys;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use io::ReadPool;
-use policy::{ExpertId, Lookup, LruSet, Slot};
+use policy::{CacheSet, ExpertId, Lookup, Policy, Slot};
 
 /// Where an expert's bytes live in the artifact.
 #[derive(Clone, Copy, Debug)]
@@ -107,7 +107,7 @@ impl Drop for Arena {
 
 /// Expert cache over one artifact file.
 pub struct ExpertCache {
-    sets: Vec<LruSet>,
+    sets: Vec<CacheSet>,
     // DROP ORDER IS LOAD-BEARING. Workers write into `arena` and pread on
     // `fd`, so the pool must be joined before either goes away. `pool` is an
     // Option so Drop can take and join it explicitly, rather than relying on
@@ -135,6 +135,7 @@ impl ExpertCache {
         expert_bytes: usize,
         locations: Vec<ExpertLocation>,
         io_threads: usize,
+        policy: Policy,
     ) -> Result<Self, String> {
         if locations.len() != n_layers * n_experts {
             return Err(format!(
@@ -166,7 +167,7 @@ impl ExpertCache {
         }
 
         let sets = (0..n_layers)
-            .map(|_| LruSet::new(slots_per_layer, n_experts as u16))
+            .map(|_| CacheSet::new(policy, slots_per_layer, n_experts as u16))
             .collect();
         let arena = Arena::new(n_layers, slots_per_layer as usize, expert_bytes);
         let pool = ReadPool::new(fd, io_threads);
@@ -282,7 +283,7 @@ impl ExpertCache {
     }
 
     pub fn resident(&self, layer: usize) -> impl Iterator<Item = ExpertId> + '_ {
-        self.sets[layer].iter_mru()
+        self.sets[layer].resident()
     }
 
     /// (reads, bytes, short_reads, errors) from the I/O pool.

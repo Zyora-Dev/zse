@@ -3043,3 +3043,74 @@ hurt. Both effects are real and they push in opposite directions.
 `ZERU_TRACE_ROUTING=<path>` records the routing decisions. The download
 forces a sync, so it costs throughput (119 tok/s while tracing against
 140.6 without) and is off by default.
+
+---
+
+# LFU and LRU cross over, and the crossing is the useful finding (2026-12-07)
+
+Yesterday's simulator said LFU beat LRU everywhere. Run through the
+**shipping `CacheSet`** rather than the simulator's own models, against
+real traces, the picture is sharper and partly different.
+
+## Qwen3-30B, two prompts
+
+| slots | LRU | LFU | gain | evict/token |
+|---|---|---|---|---|
+| 8 | 25.5% | **45.2%** | **+19.7** | 209.7 |
+| 16 | 53.1% | **69.5%** | **+16.4** | 115.8 |
+| 24 | 69.9% | **82.4%** | **+12.6** | 65.1 |
+| 32 | 88.6% | **91.2%** | +2.6 | 30.8 |
+| 48 | **97.9%** | 97.1% | −0.8 | 6.5 |
+| 64 | **98.3%** | 98.1% | −0.1 | 1.1 |
+
+Second prompt: +10.1 at 8 slots, +1.7 at 32, **−1.2 at 48**.
+
+## There is a crossover, and it sits where capacity stops being scarce
+
+LFU wins by **20 points** at 8 slots and **loses slightly** at 48. Both
+prompts agree on the shape and on roughly where it turns.
+
+The mechanism is visible in the eviction column. At 8 slots a token
+causes **209.7 evictions**; at 48 it causes 6.5. When nearly every
+admission costs an eviction, picking the right victim is the whole game
+and frequency picks better. Once the working set fits, almost nothing is
+evicted, both policies hold the same experts, and LFU's refusal to
+forget becomes a small liability.
+
+So the earlier claim that "LFU wins" was too simple. **LFU wins where it
+matters** -- small budgets, which is the entire reason to stream -- and
+is a wash or marginally worse where you had enough memory anyway.
+
+The policy is therefore selectable (`ZERU_CACHE_POLICY`), defaulting to
+LFU, rather than hardcoded. The old module header asserted LRU on the
+strength of one OLMoE measurement; re-measured, LFU wins on OLMoE too,
+by 4-10 points across every budget below 48.
+
+## Why the simulator and the implementation disagreed
+
+The simulator reported LFU at 93.9% against LRU's 88.6% at 32 slots;
+the real cache says 91.2% against 88.6%. The simulator models the
+policies separately from the code that ships. These numbers come from
+the `CacheSet` the runtime will actually call, which is the only version
+whose behaviour is a fact rather than a prediction.
+
+`hitrate` exists because `replay` must build a backing file the size of
+the model -- 36 GB for Qwen3, which does not fit beside the 17 GB
+artifact. Policy decisions need no bytes, so this measures them alone.
+
+## Transfer cost, corrected
+
+A Qwen3 token reads **0.91 GB** of experts, not the 1.02 GB estimated
+earlier (the earlier figure double-counted scales). At the measured
+26.70 GB/s a full miss costs **34 ms**, so:
+
+| | hit rate | predicted |
+|---|---|---|
+| 32 slots, LFU, 3.62 GB resident | 91.2% | 139 tok/s |
+| 24 slots, LFU, 2.72 GB resident | 82.4% | 84 tok/s |
+| 16 slots, LFU, 1.81 GB resident | 69.5% | 57 tok/s |
+
+Still a prediction: it assumes a miss costs a full serial transfer and
+gives no credit for the prefetch window, and it ignores per-transfer
+latency. The point of wiring the cache is to replace these with measured
+numbers.

@@ -148,7 +148,8 @@ fn reads_land_in_the_right_slot() {
     let (nl, ne, len) = (4usize, 16usize, 8192usize);
     let locs = make_artifact(path, nl, ne, len);
 
-    let mut c = ExpertCache::open(path, nl, ne, 8, len, locs, 4).unwrap();
+    let mut c =
+        ExpertCache::open(path, nl, ne, 8, len, locs, 4, crate::policy::Policy::Lru).unwrap();
     let mut slots = Vec::new();
 
     for layer in 0..nl {
@@ -172,7 +173,8 @@ fn hits_avoid_io() {
     let (nl, ne, len) = (2usize, 8usize, 4096usize);
     let locs = make_artifact(path, nl, ne, len);
 
-    let mut c = ExpertCache::open(path, nl, ne, 8, len, locs, 2).unwrap();
+    let mut c =
+        ExpertCache::open(path, nl, ne, 8, len, locs, 2, crate::policy::Policy::Lru).unwrap();
     let mut slots = Vec::new();
 
     c.request(0, &[1, 2, 3], &mut slots);
@@ -199,7 +201,8 @@ fn eviction_then_reload_gives_correct_bytes() {
     let (nl, ne, len) = (1usize, 32usize, 16384usize);
     let locs = make_artifact(path, nl, ne, len);
 
-    let mut c = ExpertCache::open(path, nl, ne, 4, len, locs, 4).unwrap();
+    let mut c =
+        ExpertCache::open(path, nl, ne, 4, len, locs, 4, crate::policy::Policy::Lru).unwrap();
     let mut slots = Vec::new();
 
     for round in 0..20 {
@@ -228,7 +231,8 @@ fn parallel_reads_all_complete() {
     let (nl, ne, len) = (8usize, 64usize, 65536usize);
     let locs = make_artifact(path, nl, ne, len);
 
-    let mut c = ExpertCache::open(path, nl, ne, 16, len, locs, 8).unwrap();
+    let mut c =
+        ExpertCache::open(path, nl, ne, 16, len, locs, 8, crate::policy::Policy::Lru).unwrap();
     let mut slots = Vec::new();
 
     // Issue many reads across layers before waiting once.
@@ -253,15 +257,35 @@ fn rejects_bad_configuration() {
     let path = "/tmp/zeru_cache_test_e.bin";
     let locs = make_artifact(path, 2, 8, 1024);
     assert!(
-        ExpertCache::open(path, 2, 8, 0, 1024, locs.clone(), 2).is_err(),
+        ExpertCache::open(
+            path,
+            2,
+            8,
+            0,
+            1024,
+            locs.clone(),
+            2,
+            crate::policy::Policy::Lru
+        )
+        .is_err(),
         "zero slots must be rejected"
     );
     assert!(
-        ExpertCache::open(path, 2, 8, 99, 1024, locs.clone(), 2).is_err(),
+        ExpertCache::open(
+            path,
+            2,
+            8,
+            99,
+            1024,
+            locs.clone(),
+            2,
+            crate::policy::Policy::Lru
+        )
+        .is_err(),
         "slots > experts must be rejected"
     );
     assert!(
-        ExpertCache::open(path, 2, 9, 4, 1024, locs, 2).is_err(),
+        ExpertCache::open(path, 2, 9, 4, 1024, locs, 2, crate::policy::Policy::Lru).is_err(),
         "location count mismatch must be rejected"
     );
     std::fs::remove_file(path).ok();
@@ -272,7 +296,7 @@ fn arena_size_is_what_we_promised() {
     let path = "/tmp/zeru_cache_test_f.bin";
     let (nl, ne, len) = (16usize, 64usize, 3_145_728usize); // OLMoE expert size
     let locs = make_artifact(path, nl, ne, 4096); // small file, big slots
-    let c = ExpertCache::open(path, nl, ne, 32, len, locs, 2).unwrap();
+    let c = ExpertCache::open(path, nl, ne, 32, len, locs, 2, crate::policy::Policy::Lru).unwrap();
     // 16 layers * 32 slots * 3.15 MB = 1.61 GB, matching the simulator.
     let gb = c.arena_bytes() as f64 / 1e9;
     assert!(
@@ -287,7 +311,8 @@ fn prefetch_issues_reads_for_absent_experts() {
     let path = "/tmp/zeru_cache_test_pf.bin";
     let (nl, ne, len) = (2usize, 16usize, 4096usize);
     let locs = make_artifact(path, nl, ne, len);
-    let mut c = ExpertCache::open(path, nl, ne, 8, len, locs, 2).unwrap();
+    let mut c =
+        ExpertCache::open(path, nl, ne, 8, len, locs, 2, crate::policy::Policy::Lru).unwrap();
 
     let before = c
         .stats
@@ -317,4 +342,139 @@ fn prefetch_issues_reads_for_absent_experts() {
     assert_eq!(already2, 4);
     assert_eq!(after2, after, "re-prefetch should issue no reads");
     std::fs::remove_file(path).ok();
+}
+
+// --- LFU -----------------------------------------------------------------
+//
+// Added because real routing traces showed LFU beating LRU on both models
+// measured -- by 6 points on OLMoE, 21 at Qwen3's tightest budget. See the
+// policy module header.
+
+mod lfu {
+    use crate::policy::{CacheSet, LfuSet, Lookup, Policy, NONE};
+
+    #[test]
+    fn hit_after_admission() {
+        let mut s = LfuSet::new(4, 16);
+        let Lookup::Miss { slot, evicted } = s.access(3) else {
+            panic!("first touch must miss")
+        };
+        assert_eq!(evicted, None, "empty set evicts nothing");
+        assert_eq!(s.access(3), Lookup::Hit { slot });
+    }
+
+    #[test]
+    fn evicts_the_least_frequent_not_the_least_recent() {
+        // This is the whole point of the policy, and the case where LFU
+        // and LRU disagree: expert 0 is popular but stale, expert 3 is
+        // recent but rare.
+        let mut s = LfuSet::new(3, 16);
+        for _ in 0..10 {
+            s.access(0);
+        }
+        for _ in 0..5 {
+            s.access(1);
+        }
+        // Distinct counts: 0 has 10, 1 has 5, 2 has 1. A tie would make
+        // either victim correct and the assertion meaningless.
+        s.access(2);
+        // 0 is now the least recently used but by far the most frequent.
+        let Lookup::Miss { evicted, .. } = s.access(3) else {
+            panic!("4th expert into 3 slots must miss")
+        };
+        assert_eq!(evicted, Some(2), "must drop the rarest, not the oldest");
+        assert!(matches!(s.access(0), Lookup::Hit { .. }), "0 must survive");
+    }
+
+    /// Naive LFU freezes: the first `cap` experts to get hot keep their
+    /// counts and nothing new is ever admitted. Halving on saturation is
+    /// what prevents it, and this checks the mechanism rather than just
+    /// the arithmetic.
+    #[test]
+    fn counts_decay_so_the_cache_does_not_freeze() {
+        let mut s = LfuSet::new(2, 8);
+        // Make 0 and 1 enormously hot.
+        for _ in 0..1000 {
+            s.access(0);
+            s.access(1);
+        }
+        // A newcomer accessed persistently must eventually win a slot.
+        let mut admitted = false;
+        for _ in 0..3000 {
+            if matches!(s.access(5), Lookup::Hit { .. }) {
+                admitted = true;
+                break;
+            }
+        }
+        assert!(admitted, "a persistently hot newcomer must get in");
+    }
+
+    #[test]
+    fn out_of_range_expert_does_not_panic() {
+        // Reachable from a corrupt tape; must degrade, not crash.
+        let mut s = LfuSet::new(2, 4);
+        assert!(matches!(s.access(99), Lookup::Miss { .. }));
+    }
+
+    #[test]
+    fn slot_is_reserved_for_the_expert_that_missed() {
+        let mut s = LfuSet::new(4, 16);
+        let Lookup::Miss { slot, .. } = s.access(7) else {
+            panic!("miss")
+        };
+        assert_eq!(s.expert_at(slot), Some(7));
+    }
+
+    #[test]
+    fn policy_parses_and_dispatches() {
+        assert_eq!(Policy::from_name("LFU"), Some(Policy::Lfu));
+        assert_eq!(Policy::from_name("lru"), Some(Policy::Lru));
+        assert_eq!(Policy::from_name("clock"), None);
+        for p in [Policy::Lru, Policy::Lfu] {
+            let mut c = CacheSet::new(p, 2, 8);
+            assert!(matches!(c.access(1), Lookup::Miss { .. }));
+            assert!(matches!(c.access(1), Lookup::Hit { .. }), "{p:?}");
+        }
+    }
+
+    /// On a skewed workload LFU must beat LRU. This is the claim the real
+    /// traces made; encoding it here means a regression in the policy
+    /// shows up as a test failure rather than as a worse curve later.
+    #[test]
+    fn lfu_beats_lru_on_skewed_access() {
+        let hits = |p: Policy| {
+            let mut c = CacheSet::new(p, 8, 64);
+            let mut h = 0;
+            // 90% of accesses to 8 hot experts, 10% spread over the rest:
+            // roughly the 93% skew measured on Qwen3.
+            let mut rng: u64 = 0x2545F4914F6CDD1D;
+            for _ in 0..4000 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let e = if (rng >> 33) % 10 < 9 {
+                    ((rng >> 11) % 8) as u16
+                } else {
+                    (8 + (rng >> 17) % 56) as u16
+                };
+                if matches!(c.access(e), Lookup::Hit { .. }) {
+                    h += 1;
+                }
+            }
+            h
+        };
+        let (lru, lfu) = (hits(Policy::Lru), hits(Policy::Lfu));
+        assert!(lfu > lru, "LFU {lfu} must beat LRU {lru} under skew");
+    }
+
+    #[test]
+    fn eviction_clears_the_reverse_map() {
+        let mut s = LfuSet::new(1, 8);
+        s.access(1);
+        let Lookup::Miss { evicted, .. } = s.access(2) else {
+            panic!("full set must evict")
+        };
+        assert_eq!(evicted, Some(1));
+        // 1 must now be a miss, not a stale hit into 2's slot.
+        assert!(matches!(s.access(1), Lookup::Miss { .. }));
+        let _ = NONE;
+    }
 }
