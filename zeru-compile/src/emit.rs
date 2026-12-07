@@ -394,6 +394,27 @@ only the embedding may be full precision"
                 tensors: [qn, kn, INVALID_TENSOR],
                 grid: [0, 1, 1],
             });
+
+            // Qwen2 adds a learned bias to q, k and v. Three more
+            // tensors than AttnQkv's slots allow, so they ride on their
+            // own Prefetch, marked imm=2 to distinguish it from the
+            // q/k-norm carrier above and the dense `down` carrier below.
+            if a.behaviour.attn_bias {
+                let qb = self.place_norm(&format!("{}.bias", a.tensor("q", l, 0)))?;
+                let kb = self.place_norm(&format!("{}.bias", a.tensor("k", l, 0)))?;
+                let vb = self.place_norm(&format!("{}.bias", a.tensor("v", l, 0)))?;
+                ops.push(Op {
+                    kind: OpKind::Prefetch,
+                    layer: l as u16,
+                    kernel: 0,
+                    inputs: [INVALID_BUFFER; 4],
+                    outputs: [INVALID_BUFFER; 2],
+                    imm: 2,
+                    tensors: [qb, kb, vb],
+                    grid: [0, 1, 1],
+                });
+            }
+
             ops.push(Op {
                 kind: OpKind::AttnCore,
                 layer: l as u16,

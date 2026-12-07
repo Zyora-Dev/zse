@@ -58,6 +58,9 @@ pub struct Behaviour {
     pub tied_embeddings: bool,
     /// FFN activation is GeLU (tanh approximation) rather than SiLU.
     pub gelu_activation: bool,
+    /// The q/k/v projections carry an additive learned bias. Qwen2 does;
+    /// Llama, Qwen3 and OLMoE do not.
+    pub attn_bias: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -238,12 +241,13 @@ cannot compile a model whose shape is unknown"
         // refuse instead. Verified against mlx-community Qwen2.5-0.5B,
         // whose first attention block holds both `q_proj.bias` and
         // `q_proj.biases`.
-        if present("model.layers.0.self_attn.q_proj.bias") {
-            return Err(format!(
-                "{model_type}: additive q/k/v projection biases are not \
-supported yet"
-            ));
-        }
+        // Qwen2 adds a learned bias to the q/k/v projections. These are
+        // `.bias` -- a different tensor from the `.biases` that every
+        // quantised matrix carries -- and dropping them yields finite
+        // but wrong activations. Probed rather than keyed off the model
+        // type: `attention_bias` in config.json is advisory, the tensor
+        // being there is the fact.
+        let attn_bias = present("model.layers.0.self_attn.q_proj.bias");
 
         // Llama-3 style RoPE scaling rewrites the per-dimension
         // frequencies; plain theta is only correct below the original
@@ -357,6 +361,7 @@ head_dim {hd}; this model needs a non-default attention scale"
                 // the absence of the tensor is the fact that matters.
                 tied_embeddings: !present("lm_head.weight") && !present("lm_head.scales"),
                 gelu_activation: act.contains("gelu"),
+                attn_bias,
             },
             names,
         })

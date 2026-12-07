@@ -3787,3 +3787,65 @@ refusing to compile: need 18.2 GB (17.2 artifact + 1.1 scratch),
 That number was `.ceil()`ed at first, so the advice said `--free 5` when
 only 4.6 GB existed and following it printed a warning. A suggestion
 that does not work as printed is worse than none.
+
+---
+
+# Attention biases: Qwen2.5 runs (2026-12-07)
+
+```
+prompt:  "Hello, how are you"
+output:  " today? I'm just fine, thank you for your understanding."
+```
+
+**414.5 tok/s** on Qwen2.5-0.5B. The same model compiled two days ago,
+ran at 429 tok/s, and emitted noise, because `q_proj.bias` -- a
+different tensor from the `q_proj.biases` every quantised matrix carries
+-- was silently dropped. Nothing was NaN at any layer; only decoding the
+tokens revealed it.
+
+## Where the bias goes
+
+`AttnQkv` already uses all three of its tensor slots for n1/q/k, so the
+three bias vectors ride on their own `Prefetch`, marked `imm=2`. That op
+is now a general carrier: `imm=0` holds the q/k norms, `imm=1` the dense
+FFN's `down`, `imm=2` the attention biases.
+
+The matvec applies it in the epilogue, in float before the cast so the
+value is not rounded twice:
+
+```c
+if (p.has_bias) {
+    t += __half2float(
+        reinterpret_cast<const __half*>(weights + p.bias)[row]);
+}
+```
+
+`has_bias` is a flag rather than a sentinel offset, because 0 is a legal
+offset into the weights buffer.
+
+Detection is probed, not configured: `attention_bias` in config.json is
+advisory and Qwen2.5 ships it as `null` while carrying the tensors.
+
+## No cost to models without it
+
+| | before | after |
+|---|---|---|
+| Qwen3-30B | 134.3 | **137.0** |
+| OLMoE | 375.8 | **379.3** |
+| TinyLlama | 354.4 | **363.0** |
+
+Identical tokens. The branch is one predicted test per row, and these
+measurements are within run-to-run noise of each other.
+
+## Refusals now six, not seven
+
+| still refused | found in |
+|---|---|
+| sandwich norms | Gemma 2, Gemma 3 |
+| enabled sliding window | Gemma 2, Gemma 3 |
+| logit softcapping | Gemma 2 |
+| `query_pre_attn_scalar` != head_dim | Gemma-2-27B, Gemma-3-27B |
+| llama3 rope scaling | Llama-3.2-1B |
+| unquantised non-embedding tensors | mixed-precision MLX |
+
+42 tests pass.

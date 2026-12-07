@@ -695,16 +695,34 @@ fn dense_artifact_reports_zero_active_experts() {
 }
 
 /// Qwen2 carries a learned additive bias on q/k/v, distinct from the
-/// `.biases` every quantised matrix has. The tape cannot express it, and
-/// dropping it produces finite but wrong activations -- the hardest kind
-/// of failure to notice -- so it must be refused.
+/// `.biases` every quantised matrix has. Dropping it produces finite but
+/// wrong activations -- Qwen2.5 ran at 429 tok/s and emitted noise --
+/// so it is detected from the checkpoint rather than from the config,
+/// where `attention_bias` is only advisory.
 #[test]
-fn additive_attention_bias_is_refused() {
-    let e = Arch::from_config(LLAMA_CFG, &|_| true).unwrap_err();
-    assert!(e.contains("additive"), "got: {e}");
+fn additive_attention_bias_is_detected() {
+    let with = Arch::from_config(LLAMA_CFG, &|_| true).unwrap();
+    assert!(with.behaviour.attn_bias, "q_proj.bias present means biased");
 
-    // The quantisation `.biases` must NOT trip it.
-    assert!(Arch::from_config(LLAMA_CFG, &no_attn_bias).is_ok());
+    // The quantisation `.biases` must NOT be mistaken for it.
+    let without = Arch::from_config(LLAMA_CFG, &no_attn_bias).unwrap();
+    assert!(
+        !without.behaviour.attn_bias,
+        "`.biases` is every quantised matrix; `.bias` is the learned one"
+    );
+}
+
+/// The bias tensors are named by appending `.bias` to the projection,
+/// so a wrong template would miss them silently.
+#[test]
+fn bias_tensor_names_follow_the_projection() {
+    let a = Arch::from_config(LLAMA_CFG, &|_| true).unwrap();
+    for k in ["q", "k", "v"] {
+        assert_eq!(
+            format!("{}.bias", a.tensor(k, 7, 0)),
+            format!("model.layers.7.self_attn.{k}_proj.bias")
+        );
+    }
 }
 
 /// The expert index is what makes a streamed fetch one read instead of

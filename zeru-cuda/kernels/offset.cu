@@ -23,10 +23,15 @@ struct OffQ4 {
     unsigned long long w;   // byte offsets into the weights buffer
     unsigned long long s;
     unsigned long long b;
+    // Additive bias applied after the matvec, as f16, one per row.
+    // Qwen2 carries these on q/k/v; most families do not. `has_bias`
+    // rather than a sentinel offset, because 0 is a legal offset into
+    // the weights buffer.
+    unsigned long long bias;
     unsigned int rows;
     unsigned int cols;
     unsigned int group;
-    unsigned int _pad;
+    unsigned int has_bias;
 };
 
 struct OffMoe {
@@ -126,6 +131,12 @@ extern "C" __global__ void q4_matvec_off(
         const unsigned int nw = (tcount + 31) >> 5;
         float t = 0.0f;
         for (unsigned int i = 0; i < nw; ++i) t += warp_sums[i];
+        // Qwen2's learned q/k/v bias. Added in float before the cast,
+        // so it is not rounded twice.
+        if (p.has_bias) {
+            t += __half2float(
+                reinterpret_cast<const __half*>(weights + p.bias)[row]);
+        }
         out[row] = t;
     }
 }
@@ -742,6 +753,12 @@ extern "C" __global__ void q4_matvec_off_h(
         const unsigned int nw = (tcount + 31) >> 5;
         float t = 0.0f;
         for (unsigned int i = 0; i < nw; ++i) t += warp_sums[i];
+        // Qwen2's learned q/k/v bias. Added in float before the cast,
+        // so it is not rounded twice.
+        if (p.has_bias) {
+            t += __half2float(
+                reinterpret_cast<const __half*>(weights + p.bias)[row]);
+        }
         out[row] = __float2half(t);
     }
 }

@@ -20,7 +20,11 @@ fn arg<T>(v: &mut T) -> *mut core::ffi::c_void {
 #[derive(Clone, Copy, Default)]
 struct OffQ4 {
     w: u64, s: u64, b: u64,
-    rows: u32, cols: u32, group: u32, _pad: u32,
+    /// Additive f16 bias, one per row. Qwen2 only.
+    bias: u64,
+    rows: u32, cols: u32, group: u32,
+    /// Flagged rather than sentinelled: 0 is a legal weight offset.
+    has_bias: u32,
 }
 
 #[repr(C)]
@@ -61,10 +65,20 @@ fn pool_offsets(src: &OffMoe, es: &ExpertStream, layer: usize) -> OffMoe {
     o
 }
 
+/// Attach a bias offset to a projection, if the model has one.
+fn with_bias(mut p: OffQ4, bias: Option<u64>) -> OffQ4 {
+    if let Some(b) = bias {
+        p.bias = b;
+        p.has_bias = 1;
+    }
+    p
+}
+
 fn q4(t: &TensorDesc, group: u32) -> OffQ4 {
     OffQ4 {
         w: t.data_offset, s: t.scales_offset, b: t.biases_offset,
-        rows: t.rows, cols: t.cols, group, _pad: 0,
+        bias: 0,
+        rows: t.rows, cols: t.cols, group, has_bias: 0,
     }
 }
 
@@ -146,6 +160,8 @@ fn main() {
     let mut pend_v = OffQ4::default();
     let mut pend_o = OffQ4::default();
     let mut pend_qk = (0u64, 0u64);
+    // q/k/v bias offsets, when the model has them.
+    let mut pend_bias: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
     let mut pend_per_head = false;
     // Set while binding the tape, so the decode loop never has to ask
     // what kind of model this is.
@@ -171,6 +187,15 @@ fn main() {
             // Prefetch is a carrier for tensors that do not fit in the
             // three slots of the op they belong to. `imm` says which:
             // 1 = the dense FFN's `down`, 0 = the q/k norms after AttnQkv.
+            // imm=2: Qwen2's q/k/v projection biases, which do not fit
+            // in AttnQkv's three tensor slots.
+            OpKind::Prefetch if op.imm == 2 => {
+                pend_bias = (
+                    t(0).map(|x| x.data_offset),
+                    t(1).map(|x| x.data_offset),
+                    t(2).map(|x| x.data_offset),
+                );
+            }
             OpKind::Prefetch if op.imm == 1 => {
                 let dn = t(0).expect("dense down");
                 let l = layers.last_mut().expect("FfnDense before its Prefetch");
@@ -196,7 +221,10 @@ fn main() {
                     norm2: t(0).expect("norm2").data_offset,
                     q_norm: pend_qk.0, k_norm: pend_qk.1,
                     qk_norm_per_head: pend_per_head,
-                    q: pend_q, k: pend_k, v: pend_v, o: pend_o,
+                    q: with_bias(pend_q, pend_bias.0),
+                    k: with_bias(pend_k, pend_bias.1),
+                    v: with_bias(pend_v, pend_bias.2),
+                    o: pend_o,
                     router: q4(t(1).expect("router"), group),
                     moe: OffMoe::default(),
                     // The flag the artifact carries, so the runtime need
@@ -216,7 +244,10 @@ fn main() {
                     norm2: t(0).expect("norm2").data_offset,
                     q_norm: pend_qk.0, k_norm: pend_qk.1,
                     qk_norm_per_head: pend_per_head,
-                    q: pend_q, k: pend_k, v: pend_v, o: pend_o,
+                    q: with_bias(pend_q, pend_bias.0),
+                    k: with_bias(pend_k, pend_bias.1),
+                    v: with_bias(pend_v, pend_bias.2),
+                    o: pend_o,
                     // No routing: a dense layer has no router tensor.
                     router: OffQ4::default(),
                     moe: OffMoe {
