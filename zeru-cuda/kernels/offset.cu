@@ -38,6 +38,21 @@ struct OffMoe {
     unsigned int d_rows;   // rows per expert in down
 };
 
+// FFN activation. Llama-likes use SiLU; Gemma uses the tanh
+// approximation of GeLU, which is what its weights were trained against --
+// substituting exact erf-GeLU or SiLU shifts every FFN output slightly and
+// the error compounds over layers.
+__device__ __forceinline__ float ffn_act(float v, int gelu)
+{
+    if (gelu) {
+        // 0.7978845608 = sqrt(2/pi)
+        const float c = 0.7978845608028654f;
+        const float inner = c * (v + 0.044715f * v * v * v);
+        return 0.5f * v * (1.0f + tanhf(inner));
+    }
+    return v / (1.0f + __expf(-v));
+}
+
 __device__ __forceinline__ float q4_dot8_off(
     unsigned int word, const __half* xp, float s, float b)
 {
@@ -168,12 +183,70 @@ extern "C" __global__ void rmsnorm_off(
     }
 }
 
+// RMSNorm for checkpoints whose norm weights are stored centred on zero.
+//
+// Gemma trains `w` around 0 and applies `(1 + w)`; Llama trains it around
+// 1 and applies `w`. Reading Gemma's weights the Llama way multiplies the
+// activations by roughly zero, and the model emits noise rather than
+// failing -- which is why this is a separate kernel and a recorded flag
+// rather than something inferred at run time.
+extern "C" __global__ void rmsnorm_off1(
+    const __half* __restrict__ x,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    unsigned long long w_off, unsigned int d, float eps)
+{
+    const __half* weight = reinterpret_cast<const __half*>(weights + w_off);
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = __half2float(x[i]);
+        sum = fmaf(v, v, sum);
+    }
+    __shared__ float partial[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, off);
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    __shared__ float scale_sh;
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+    const float s = scale_sh;
+    for (unsigned int i = tid; i < d; i += n) {
+        out[i] = __float2half(__half2float(x[i]) * s
+                              * (1.0f + __half2float(weight[i])));
+    }
+}
+
+// Scale the embedding by sqrt(d_model), in place.
+//
+// Gemma folds this into the embedding lookup. Kept separate here so the
+// shared lookup kernel stays identical for every model.
+extern "C" __global__ void scale_embed(
+    __half* __restrict__ x, unsigned int d, float mul)
+{
+    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+         i < d; i += gridDim.x * blockDim.x) {
+        x[i] = __float2half(__half2float(x[i]) * mul);
+    }
+}
+
 extern "C" __global__ void moe_gate_up_off(
     const unsigned char* __restrict__ weights,
     const __half* __restrict__ x,
     const unsigned int* __restrict__ sel,
     __half* __restrict__ acts,
-    OffMoe p)
+    OffMoe p,
+    // 0 = SiLU, 1 = GeLU(tanh). A trailing scalar rather than a field in
+    // OffMoe, so the struct layout the other kernels share is unchanged.
+    int gelu)
 {
     const unsigned int row  = blockIdx.x;
     const unsigned int slot = blockIdx.y;
@@ -232,7 +305,7 @@ extern "C" __global__ void moe_gate_up_off(
         float tg = 0.0f, tu = 0.0f;
         for (unsigned int i = 0; i < nw; ++i) { tg += gs_sh[i]; tu += us_sh[i]; }
         acts[(size_t)slot * p.ffn_dim + row] =
-            __float2half((tg / (1.0f + __expf(-tg))) * tu);
+            __float2half(ffn_act(tg, gelu) * tu);
     }
 }
 

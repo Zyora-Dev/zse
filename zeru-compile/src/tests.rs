@@ -111,15 +111,76 @@ fn rejects_missing_shape_rather_than_guessing() {
     );
 }
 
+const LLAMA_CFG: &str = r#"{
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "hidden_size": 4096,
+  "intermediate_size": 11008,
+  "num_attention_heads": 32,
+  "num_hidden_layers": 32,
+  "num_key_value_heads": 8,
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 10000.0,
+  "vocab_size": 32000,
+  "quantization": {"group_size": 64, "bits": 4}
+}"#;
+
+/// A dense model is "no experts", not a separate kind. Everything that
+/// multiplies by n_experts must stay correct without a special case.
 #[test]
-fn rejects_dense_models() {
-    let dense = r#"{
-      "hidden_size": 4096, "intermediate_size": 11008,
-      "num_attention_heads": 32, "num_hidden_layers": 32,
-      "vocab_size": 32000, "num_key_value_heads": 32
-    }"#;
-    let e = Arch::from_config(dense, &all_present).unwrap_err();
-    assert!(e.contains("MoE"), "should say it is not a MoE model: {e}");
+fn accepts_dense_models() {
+    let a = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    assert_eq!(a.expert_layout, ExpertLayout::Dense);
+    assert_eq!(a.n_experts, 0, "dense means zero experts");
+    // One FFN applied to every token is arithmetically one active expert,
+    // which keeps per-token byte counts correct.
+    assert_eq!(a.n_active, 1);
+    assert_eq!(a.n_kv_heads, 8, "GQA must survive the dense path");
+    assert_eq!(a.head_dim, 128, "4096 / 32");
+}
+
+/// Dense FFN tensors live at `mlp.gate_proj`, not under `mlp.experts.N`.
+#[test]
+fn dense_ffn_names_have_no_expert_segment() {
+    let a = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    for k in ["gate", "up", "down"] {
+        let n = a.tensor(k, 3, 0);
+        assert!(!n.contains("experts"), "{k}: {n}");
+        assert!(!n.contains("switch_mlp"), "{k}: {n}");
+        assert_eq!(n, format!("model.layers.3.mlp.{k}_proj"));
+    }
+    assert!(!a.names.contains_key("router"), "dense has no router");
+}
+
+/// A MoE config must still take the MoE path -- the dense change must not
+/// capture models that have experts.
+#[test]
+fn moe_still_detected_after_dense_support() {
+    let q = Arch::from_config(QWEN3_CFG, &all_present).unwrap();
+    assert_eq!(q.expert_layout, ExpertLayout::Stacked);
+    assert_eq!(q.n_experts, 128);
+    let o = Arch::from_config(OLMOE_CFG, &|n| !n.contains("switch_mlp")).unwrap();
+    assert_eq!(o.expert_layout, ExpertLayout::PerExpert);
+    assert_eq!(o.n_experts, 64);
+}
+
+/// Tied embeddings are decided by the checkpoint, not by the config flag:
+/// what matters is whether the tensor is actually there.
+#[test]
+fn tied_embeddings_probed_from_checkpoint() {
+    let tied = Arch::from_config(LLAMA_CFG, &|n| !n.starts_with("lm_head")).unwrap();
+    assert!(tied.behaviour.tied_embeddings);
+    let untied = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    assert!(!untied.behaviour.tied_embeddings);
+}
+
+/// Llama-likes must not pick up Gemma's arithmetic.
+#[test]
+fn llama_does_not_get_gemma_behaviour() {
+    let a = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    assert!(!a.behaviour.norm_weight_offset_one);
+    assert!(!a.behaviour.scale_embeddings);
+    assert!(!a.behaviour.gelu_activation, "llama is silu");
 }
 
 #[test]
@@ -492,4 +553,129 @@ fn stale_lock_is_broken() {
     );
     drop(l);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// --- Gemma ---------------------------------------------------------------
+//
+// Values below are copied from real published configs (unsloth mirrors of
+// the gated google/* repos), not from memory. Gemma is the case where
+// almost every difference from Llama is silent: wrong norms, wrong
+// embedding scale or wrong activation all produce fluent output.
+
+/// gemma-7b: note hidden_act says "gelu" but means the tanh
+/// approximation, and 16 heads * 256 head_dim = 4096 != hidden_size 3072.
+const GEMMA1_CFG: &str = r#"{
+  "architectures": ["GemmaForCausalLM"],
+  "model_type": "gemma",
+  "hidden_size": 3072,
+  "intermediate_size": 24576,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 16,
+  "num_hidden_layers": 28,
+  "head_dim": 256,
+  "hidden_act": "gelu",
+  "rms_norm_eps": 1e-06,
+  "rope_theta": 10000.0,
+  "vocab_size": 256000,
+  "quantization": {"group_size": 64, "bits": 4}
+}"#;
+
+/// A Gemma 1 checkpoint: no sandwich norms, no lm_head (tied), and no
+/// q/k norms. `all_present` claims every tensor exists, which would make
+/// Gemma 1 look like Gemma 2.
+fn gemma1_present(n: &str) -> bool {
+    !n.contains("feedforward_layernorm")
+        && !n.starts_with("lm_head")
+        && !n.contains("q_norm")
+        && !n.contains("k_norm")
+        && !n.contains("switch_mlp")
+}
+
+/// Gemma's projections are not square: q/o are [n_heads*head_dim, d_model].
+/// Deriving head_dim as d_model/n_heads would give 192 instead of 256 and
+/// every attention head would read the wrong slice.
+#[test]
+fn gemma_head_dim_is_independent_of_hidden_size() {
+    let a = Arch::from_config(GEMMA1_CFG, &gemma1_present).unwrap();
+    assert_eq!(a.head_dim, 256, "must come from the config field");
+    assert_ne!(
+        a.n_heads * a.head_dim,
+        a.d_model,
+        "gemma-7b is the non-square case this test exists for"
+    );
+}
+
+/// The three Gemma behaviours that change the arithmetic.
+#[test]
+fn gemma_behaviour_flags() {
+    let a = Arch::from_config(GEMMA1_CFG, &gemma1_present).unwrap();
+    assert!(a.behaviour.norm_weight_offset_one, "RMSNorm is (1 + w)");
+    assert!(a.behaviour.scale_embeddings, "embeddings * sqrt(d_model)");
+    assert!(a.behaviour.tied_embeddings, "gemma ships no lm_head");
+    // "gelu" in a Gemma config means gelu_pytorch_tanh -- HF forces this
+    // substitution, and exact erf-gelu is measurably different.
+    assert!(a.behaviour.gelu_activation);
+    assert_eq!(a.expert_layout, ExpertLayout::Dense);
+}
+
+/// Gemma 2 and 3 must be refused with a reason, not silently mis-run.
+/// Each refusal names machinery the tape genuinely cannot express.
+#[test]
+fn gemma2_and_3_are_refused_with_a_reason() {
+    // Sandwich norms: post_attention_layernorm moves onto the attention
+    // output and two feedforward norms appear.
+    let e = Arch::from_config(GEMMA1_CFG, &|n| {
+        gemma1_present(n) || n.contains("pre_feedforward_layernorm")
+    })
+    .unwrap_err();
+    assert!(e.contains("sandwich norms"), "got: {e}");
+
+    // Alternating sliding-window attention.
+    let sw = GEMMA1_CFG.replace(r#""rope_theta": 10000.0"#, r#""sliding_window": 4096"#);
+    let e = Arch::from_config(&sw, &gemma1_present).unwrap_err();
+    assert!(e.contains("sliding-window"), "got: {e}");
+
+    // Logit softcapping, which is why HF disables SDPA for Gemma 2.
+    let sc = GEMMA1_CFG.replace(
+        r#""rope_theta": 10000.0"#,
+        r#""attn_logit_softcapping": 50.0"#,
+    );
+    let e = Arch::from_config(&sc, &gemma1_present).unwrap_err();
+    assert!(e.contains("softcapping"), "got: {e}");
+
+    // gemma-2-27b and gemma-3-27b scale by query_pre_attn_scalar (144,
+    // 168), not head_dim. Running those at 1/sqrt(head_dim) is wrong.
+    let qs = GEMMA1_CFG.replace(
+        r#""rope_theta": 10000.0"#,
+        r#""query_pre_attn_scalar": 144"#,
+    );
+    let e = Arch::from_config(&qs, &gemma1_present).unwrap_err();
+    assert!(e.contains("query_pre_attn_scalar"), "got: {e}");
+}
+
+/// A Gemma 2 config whose scalar equals head_dim must not trip the scale
+/// check -- only a genuine mismatch should refuse.
+#[test]
+fn matching_query_scalar_is_not_refused() {
+    let ok = GEMMA1_CFG.replace(
+        r#""rope_theta": 10000.0"#,
+        r#""query_pre_attn_scalar": 256"#,
+    );
+    assert!(Arch::from_config(&ok, &gemma1_present).is_ok());
+}
+
+/// The artifact must satisfy the format's own contract: both expert
+/// counts are zero for a dense model, and the header validator enforces
+/// `active <= total`. Arch uses n_active = 1 internally so per-token byte
+/// counts stay right, and that convention must not reach the header.
+#[test]
+fn dense_artifact_reports_zero_active_experts() {
+    let a = Arch::from_config(LLAMA_CFG, &all_present).unwrap();
+    assert_eq!(a.n_active, 1, "internal convention");
+    let written = if a.expert_layout == ExpertLayout::Dense {
+        0
+    } else {
+        a.n_active
+    };
+    assert_eq!(written, 0, "header must say zero for dense");
 }

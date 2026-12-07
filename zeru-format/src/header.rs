@@ -109,6 +109,23 @@ impl ModelShape {
     }
 }
 
+/// Behavioural flags carried in [`Header::flags`].
+///
+/// Each one marks a difference that produces *plausible* output when got
+/// wrong rather than an error -- the expensive kind. Gemma's norms and
+/// embedding scaling are the motivating cases: read the Llama way, the
+/// model emits fluent nonsense.
+pub mod flags {
+    /// RMSNorm uses `(1 + weight)` rather than `weight`.
+    pub const NORM_OFFSET_ONE: u32 = 1 << 0;
+    /// Token embeddings are multiplied by `sqrt(d_model)` after lookup.
+    pub const SCALE_EMBEDDINGS: u32 = 1 << 1;
+    /// No `lm_head` tensor: logits come from the embedding matrix.
+    pub const TIED_EMBEDDINGS: u32 = 1 << 2;
+    /// FFN activation is GeLU (tanh approximation), not SiLU.
+    pub const GELU_ACTIVATION: u32 = 1 << 3;
+}
+
 /// Fixed-size head of the file. `#[repr(C)]` and explicit padding so the
 /// layout is identical on every target.
 #[repr(C)]
@@ -142,8 +159,16 @@ pub struct Header {
     /// not on the cold-start path.
     pub content_digest: [u8; 32],
 
-    /// Reserved, must be zero. Lets v1 readers reject v2 files that reuse it.
-    pub _reserved: [u8; 24],
+    /// Behavioural flags: see [`flags`]. These are facts about the model
+    /// that change the arithmetic and cannot be derived from the shape,
+    /// so they travel in the artifact instead of being inferred at run
+    /// time from the model's name.
+    pub flags: u32,
+
+    /// Reserved, must be zero. Lets older readers reject files that
+    /// reuse it. Taken from the former 24-byte reserve, so the header
+    /// layout and size are unchanged.
+    pub _reserved: [u8; 20],
 }
 
 /// Why an artifact was rejected. Every path returns a reason, never a panic:
@@ -210,7 +235,7 @@ impl Header {
                 got: self.format_version,
             });
         }
-        if self._reserved != [0u8; 24] {
+        if self._reserved != [0u8; 20] {
             return Err(HeaderError::ReservedNotZero);
         }
 

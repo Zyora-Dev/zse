@@ -60,7 +60,8 @@ fn header(file_len: u64) -> Header {
             len: 512,
         },
         content_digest: [0u8; 32],
-        _reserved: [0u8; 24],
+        flags: 0,
+        _reserved: [0u8; 20],
     };
     let _ = file_len;
     h.magic = MAGIC;

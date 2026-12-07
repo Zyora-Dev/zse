@@ -226,7 +226,12 @@ impl<'a> Compiler<'a> {
         // A checkpoint that already stacks its experts needs no
         // concatenation: the tensor is placed as-is, and the row count is
         // experts * rows_per_expert, which the kernels divide out.
-        if self.arch.expert_layout == ExpertLayout::Stacked {
+        // A dense FFN is shaped exactly like one stacked expert, so it
+        // takes the same path and the kernels need no dense variant:
+        // `e_rows` simply equals the full row count.
+        if self.arch.expert_layout == ExpertLayout::Stacked
+            || self.arch.expert_layout == ExpertLayout::Dense
+        {
             let base = self.arch.tensor(proj, layer, 0);
             return self.place_quant(proj, &base, TensorRole::ExpertStack);
         }
@@ -375,6 +380,41 @@ impl<'a> Compiler<'a> {
             });
 
             let n2 = self.place_norm(&a.tensor("norm2", l, 0))?;
+
+            // Dense: one FFN over every token, so there is nothing to
+            // route. The gate/up/down tensors are placed identically, so
+            // the runtime difference is only that no expert ids are read.
+            if a.expert_layout == ExpertLayout::Dense {
+                let g = self.place_expert_stack(l, "gate")?;
+                let u = self.place_expert_stack(l, "up")?;
+                let dn = self.place_expert_stack(l, "down")?;
+                ops.push(Op {
+                    kind: OpKind::FfnDense,
+                    layer: l as u16,
+                    kernel: 0,
+                    inputs: [0, INVALID_BUFFER, INVALID_BUFFER, INVALID_BUFFER],
+                    outputs: [0, INVALID_BUFFER],
+                    // The activation, since GeLU vs SiLU changes the math
+                    // and must not be inferred at run time.
+                    imm: a.behaviour.gelu_activation as u32,
+                    tensors: [n2, g, u],
+                    grid: [0, 1, 1],
+                });
+                // A fourth tensor does not fit in one op's three slots, so
+                // `down` rides on a Prefetch the way q/k norms do.
+                ops.push(Op {
+                    kind: OpKind::Prefetch,
+                    layer: l as u16,
+                    kernel: 0,
+                    inputs: [INVALID_BUFFER; 4],
+                    outputs: [INVALID_BUFFER; 2],
+                    imm: 1,
+                    tensors: [dn, INVALID_TENSOR, INVALID_TENSOR],
+                    grid: [0, 1, 1],
+                });
+                continue;
+            }
+
             let router =
                 self.place_quant("router", &a.tensor("router", l, 0), TensorRole::QuantMatrix)?;
             ops.push(Op {
@@ -406,11 +446,17 @@ impl<'a> Compiler<'a> {
         }
 
         let fnorm = self.place_norm(&a.names["final_norm"].clone())?;
-        let head = self.place_quant(
-            "lm_head",
-            &a.names["lm_head"].clone(),
-            TensorRole::QuantTable,
-        )?;
+        // Gemma and others tie the output projection to the embedding
+        // matrix and ship no `lm_head`. Placing the embedding again under
+        // the lm_head key would duplicate it on disk -- for Gemma-2B that
+        // is an extra 500 MB -- so the same tensor is referenced twice
+        // and `place_quant` deduplicates by name.
+        let head_name = if a.behaviour.tied_embeddings {
+            a.names["embed"].clone()
+        } else {
+            a.names["lm_head"].clone()
+        };
+        let head = self.place_quant("lm_head", &head_name, TensorRole::QuantTable)?;
         ops.push(Op {
             kind: OpKind::LmHead,
             layer: 0,
@@ -461,7 +507,11 @@ impl<'a> Compiler<'a> {
             window: 0,
             quant_group: a.group_size as u32,
             n_experts: a.n_experts as u32,
-            n_experts_active: a.n_active as u32,
+            n_experts_active: if a.expert_layout == ExpertLayout::Dense {
+                0
+            } else {
+                a.n_active as u32
+            },
         };
         let kv_bytes = shape.kv_bytes_per_token(kv_elem) * max_seq as u64;
         let activation_bytes = (a.d_model * 8 + a.ffn_dim * 8 + a.vocab_size * 4) as u64;
@@ -506,7 +556,31 @@ impl<'a> Compiler<'a> {
             tokenizer: SectionRef { offset: 0, len: 0 },
             metadata: SectionRef { offset: 0, len: 0 },
             content_digest: [0u8; 32],
-            _reserved: [0u8; 24],
+            // Behavioural facts that change the arithmetic. Recorded
+            // here so the runtime never has to ask what family a model
+            // belongs to.
+            flags: {
+                use zeru_format::header::flags as f;
+                let b = &self.arch.behaviour;
+                (if b.norm_weight_offset_one {
+                    f::NORM_OFFSET_ONE
+                } else {
+                    0
+                }) | (if b.scale_embeddings {
+                    f::SCALE_EMBEDDINGS
+                } else {
+                    0
+                }) | (if b.tied_embeddings {
+                    f::TIED_EMBEDDINGS
+                } else {
+                    0
+                }) | (if b.gelu_activation {
+                    f::GELU_ACTIVATION
+                } else {
+                    0
+                })
+            },
+            _reserved: [0u8; 20],
         };
 
         let wr = |f: &mut std::fs::File, at: u64, bytes: &[u8]| -> Result<(), String> {

@@ -27,6 +27,8 @@ use std::collections::BTreeMap;
 pub enum ExpertLayout {
     PerExpert,
     Stacked,
+    /// No experts at all: one FFN per layer, applied to every token.
+    Dense,
 }
 
 /// Behavioural differences between MoE families that change the math.
@@ -43,6 +45,19 @@ pub struct Behaviour {
     pub qk_norm: bool,
     /// RoPE pairs (i, i + head_dim/2) rather than (2i, 2i+1).
     pub rope_neox: bool,
+    /// RMSNorm multiplies by `1 + weight` instead of `weight`.
+    ///
+    /// Gemma stores its norm weights centred on zero. Reading them the
+    /// Llama way scales activations by roughly zero and the model emits
+    /// noise, so this has to travel in the artifact.
+    pub norm_weight_offset_one: bool,
+    /// Multiply the token embedding by `sqrt(d_model)` after lookup.
+    pub scale_embeddings: bool,
+    /// `lm_head` is absent; the embedding matrix is reused to produce
+    /// logits.
+    pub tied_embeddings: bool,
+    /// FFN activation is GeLU (tanh approximation) rather than SiLU.
+    pub gelu_activation: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +70,9 @@ pub struct Arch {
     pub n_kv_heads: usize,
     pub head_dim: usize,
     pub ffn_dim: usize,
+    /// Zero for a dense model. Dense is represented as "no experts"
+    /// rather than a separate kind, so every shape calculation that
+    /// multiplies by `n_experts` stays correct without a branch.
     pub n_experts: usize,
     pub n_active: usize,
     pub vocab_size: usize,
@@ -133,6 +151,18 @@ fn hf_names() -> BTreeMap<&'static str, String> {
     m
 }
 
+/// A dense model has one FFN per layer instead of a stack of experts.
+///
+/// The three projections keep the keys `gate`/`up`/`down` so every
+/// downstream placement path is shared with MoE; only the templates move
+/// from `mlp.experts.{e}.*` to `mlp.*`, and `{e}` goes unused.
+fn dense_ffn_names(m: &mut BTreeMap<&'static str, String>) {
+    m.insert("gate", "model.layers.{l}.mlp.gate_proj".into());
+    m.insert("up", "model.layers.{l}.mlp.up_proj".into());
+    m.insert("down", "model.layers.{l}.mlp.down_proj".into());
+    m.remove("router");
+}
+
 /// Names for checkpoints that already stack their experts.
 fn stacked_expert_names(m: &mut BTreeMap<&'static str, String>) {
     m.insert("gate", "model.layers.{l}.mlp.switch_mlp.gate_proj".into());
@@ -159,16 +189,20 @@ cannot compile a model whose shape is unknown"
 
         let d_model = need("hidden_size")? as usize;
         let n_heads = need("num_attention_heads")? as usize;
+        // Absent expert counts mean a dense model, not a bad config.
         let n_experts = num(json, "num_experts")
             .or_else(|| num(json, "num_local_experts"))
-            .ok_or("not a MoE model: no 'num_experts' or 'num_local_experts'")?
-            as usize;
+            .unwrap_or(0.0) as usize;
 
         let mut names = hf_names();
 
         // Probe for the expert layout. Qwen3 ships experts pre-stacked as
-        // `switch_mlp`; OLMoE ships one tensor per expert.
-        let expert_layout = if present("model.layers.0.mlp.switch_mlp.gate_proj.weight") {
+        // `switch_mlp`; OLMoE ships one tensor per expert. A dense model
+        // has neither and uses `mlp.gate_proj` directly.
+        let expert_layout = if n_experts == 0 {
+            dense_ffn_names(&mut names);
+            ExpertLayout::Dense
+        } else if present("model.layers.0.mlp.switch_mlp.gate_proj.weight") {
             stacked_expert_names(&mut names);
             ExpertLayout::Stacked
         } else {
@@ -182,6 +216,87 @@ cannot compile a model whose shape is unknown"
         // norm_topk_prob defaults differ by family. OLMoE omits it and
         // means false; Qwen3 sets it true explicitly.
         let norm_topk = flag(json, "norm_topk_prob").unwrap_or(false);
+
+        // Activation: Gemma uses GeLU, Llama-likes use SiLU. Gemma spells
+        // the field `hidden_activation`; most others use `hidden_act`.
+        let act = text(json, "hidden_activation")
+            .filter(|a| a != "null")
+            .or_else(|| text(json, "hidden_act"))
+            .unwrap_or_else(|| "silu".into());
+
+        // Gemma's two scaling quirks travel together and are not
+        // expressible in config.json, so they are keyed off the model
+        // family. This is the one place a family name is load-bearing;
+        // everything else is probed. `model_type` covers gemma, gemma2
+        // and gemma3 alike.
+        let gemma_like = model_type.starts_with("gemma");
+
+        // Llama-3 style RoPE scaling rewrites the per-dimension
+        // frequencies; plain theta is only correct below the original
+        // training context. Short prompts would look fine and long ones
+        // would degrade, so refuse rather than hide it.
+        //
+        // `rope_type` is nested inside `rope_scaling`, and a null value
+        // means no scaling.
+        if let Some(rt) = text(json, "rope_type") {
+            if rt != "default" && rt != "null" {
+                return Err(format!(
+                    "rope_scaling type '{rt}' is not supported yet; \
+only default RoPE works"
+                ));
+            }
+        }
+
+        // Gemma 2 and 3 are refused rather than mis-run. Each needs
+        // machinery the tape has no way to express, and getting any of it
+        // wrong yields fluent nonsense instead of a failure:
+        //
+        //   * sandwich norms -- Gemma 2/3 add pre/post_feedforward_layernorm
+        //     and move post_attention_layernorm onto the attention OUTPUT,
+        //     so the same tensor name means a different position than in
+        //     Gemma 1 and Llama
+        //   * alternating sliding-window attention (1:1 in Gemma 2, 5:1 in
+        //     Gemma 3), with a per-layer-type RoPE theta in Gemma 3
+        //   * tanh logit softcapping on both attention and final logits
+        //     (Gemma 2), which is why HF disables SDPA for it
+        //
+        // Verified against unsloth/gemma-2-9b and unsloth/gemma-3-1b-it.
+        if gemma_like && present("model.layers.0.pre_feedforward_layernorm.weight") {
+            return Err(format!(
+                "{model_type}: sandwich norms (pre/post_feedforward_layernorm) \
+are not supported yet; Gemma 1 works, Gemma 2 and 3 do not"
+            ));
+        }
+        // A declared window is not a used one: Qwen2.5 ships
+        // `sliding_window: 32768` with `use_sliding_window: false` and is
+        // plain full attention. Refuse only when it is actually enabled.
+        let sliding_on = num(json, "sliding_window").is_some()
+            && flag(json, "use_sliding_window").unwrap_or(gemma_like);
+        if sliding_on {
+            return Err(format!(
+                "{model_type}: alternating sliding-window attention is not \
+supported yet"
+            ));
+        }
+        if num(json, "attn_logit_softcapping").is_some()
+            || num(json, "final_logit_softcapping").is_some()
+        {
+            return Err(format!(
+                "{model_type}: logit softcapping is not supported yet"
+            ));
+        }
+        // Gemma 2/3 scale attention by query_pre_attn_scalar, which is not
+        // head_dim for the 27B models (144 and 168). Running those with
+        // 1/sqrt(head_dim) is silently wrong, so refuse the mismatch.
+        if let Some(q) = num(json, "query_pre_attn_scalar") {
+            let hd = num(json, "head_dim").unwrap_or((d_model / n_heads) as f64);
+            if (q - hd).abs() > 0.5 {
+                return Err(format!(
+                    "{model_type}: query_pre_attn_scalar {q} differs from \
+head_dim {hd}; this model needs a non-default attention scale"
+                ));
+            }
+        }
 
         Ok(Arch {
             expert_layout,
@@ -202,7 +317,13 @@ cannot compile a model whose shape is unknown"
                 .ok_or("no 'moe_intermediate_size' or 'intermediate_size'")?
                 as usize,
             n_experts,
-            n_active: need("num_experts_per_tok")? as usize,
+            // Dense applies its single FFN unconditionally, which is the
+            // same arithmetic as "one active expert".
+            n_active: if n_experts == 0 {
+                1
+            } else {
+                need("num_experts_per_tok")? as usize
+            },
             vocab_size: need("vocab_size")? as usize,
             group_size: num(json, "group_size").unwrap_or(64.0) as usize,
             bits: num(json, "bits").unwrap_or(4.0) as usize,
@@ -212,6 +333,16 @@ cannot compile a model whose shape is unknown"
                 norm_topk_prob: norm_topk,
                 qk_norm,
                 rope_neox: !flag(json, "rope_traditional").unwrap_or(false),
+                // These four are the differences that silently corrupt
+                // output rather than failing loudly, so each is decided
+                // from evidence in the checkpoint or config -- never from
+                // the family name.
+                norm_weight_offset_one: gemma_like,
+                scale_embeddings: gemma_like,
+                // Probed, not assumed: `tie_word_embeddings` is advisory,
+                // the absence of the tensor is the fact that matters.
+                tied_embeddings: !present("lm_head.weight") && !present("lm_head.scales"),
+                gelu_activation: act.contains("gelu"),
             },
             names,
         })
