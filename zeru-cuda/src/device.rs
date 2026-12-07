@@ -7,6 +7,9 @@ use core::ffi::{c_char, c_void};
 pub struct Device {
     ctx: CUcontext,
     dev: CUdevice,
+    /// The ordinal this device was opened with. IPC handles are
+    /// device-local, so a client must ask the holder serving its GPU.
+    ordinal: i32,
 }
 
 impl Device {
@@ -30,7 +33,7 @@ impl Device {
         // SAFETY: dev is valid; flags 0 is the default scheduling mode.
         unsafe { check(cuCtxCreate_v2(&mut ctx, 0, dev), "cuCtxCreate")? };
 
-        Ok(Device { ctx, dev })
+        Ok(Device { ctx, dev, ordinal })
     }
 
     pub fn name(&self) -> String {
@@ -106,7 +109,7 @@ impl Device {
         let mut p: CUdeviceptr = 0;
         // SAFETY: p is a valid out-param, bytes > 0.
         unsafe { check(cuMemAlloc_v2(&mut p, bytes), "cuMemAlloc")? };
-        Ok(DeviceBuffer { ptr: p, len: bytes })
+        Ok(DeviceBuffer { ptr: p, len: bytes, ipc: false })
     }
 
     /// Allocate and upload.
@@ -140,6 +143,43 @@ impl Device {
         // page-locked allocation with no mapping or write-combining.
         unsafe { check(cuMemHostAlloc(&mut p, bytes, 0), "cuMemHostAlloc")? };
         Ok(PinnedBuffer { ptr: p, len: bytes })
+    }
+
+    /// Which device this context is on. IPC handles are device-local,
+    /// so a client must ask the holder serving its own GPU.
+    pub fn ordinal(&self) -> i32 {
+        self.ordinal
+    }
+
+    /// A shareable handle to this allocation.
+    ///
+    /// The receiving process maps it with [`Device::open_ipc`] in
+    /// microseconds instead of re-uploading. The handle is only valid
+    /// while this process keeps the allocation alive.
+    pub fn ipc_handle(&self, b: &DeviceBuffer) -> Result<CUipcMemHandle, String> {
+        let mut h = CUipcMemHandle::default();
+        // SAFETY: h is a valid out-param and b.ptr is a live allocation
+        // from cuMemAlloc, which is what IPC handles are defined over.
+        unsafe { check(cuIpcGetMemHandle(&mut h, b.ptr), "cuIpcGetMemHandle")? };
+        Ok(h)
+    }
+
+    /// Map an allocation shared by another process.
+    ///
+    /// Measured at 0.23 ms for 2.15 GB, against ~950 ms to upload
+    /// Qwen3's 17.17 GB. The mapping is only valid while the holder
+    /// keeps its allocation alive; `len` is what the holder reported and
+    /// is recorded so bounds checks still work.
+    ///
+    /// # Safety
+    /// `h` must come from a live holder on the same device, and the
+    /// caller must not outlive it.
+    pub unsafe fn open_ipc(&self, h: CUipcMemHandle, len: usize) -> Result<DeviceBuffer, String> {
+        let mut p: CUdeviceptr = 0;
+        // Flag 1 is CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS, the only
+        // defined value.
+        check(cuIpcOpenMemHandle_v2(&mut p, h, 1), "cuIpcOpenMemHandle")?;
+        Ok(DeviceBuffer { ptr: p, len, ipc: true })
     }
 
     /// Page-lock an existing mapping and get its device address.
@@ -389,7 +429,13 @@ impl Function {
     }
 }
 
-pub struct DeviceBuffer { pub ptr: CUdeviceptr, len: usize }
+pub struct DeviceBuffer {
+    pub ptr: CUdeviceptr,
+    len: usize,
+    /// True when this is a mapping of another process's allocation, so
+    /// Drop closes it rather than freeing memory it does not own.
+    ipc: bool,
+}
 
 impl DeviceBuffer {
     pub fn len(&self) -> usize { self.len }
@@ -486,8 +532,17 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        // SAFETY: ptr came from cuMemAlloc and is freed once.
-        unsafe { cuMemFree_v2(self.ptr) };
+        // An IPC mapping belongs to the holder process; freeing it here
+        // would release memory this process does not own. It is closed
+        // instead, which unmaps without freeing.
+        if self.ipc {
+            // SAFETY: ptr came from cuIpcOpenMemHandle and is closed
+            // exactly once.
+            unsafe { cuIpcCloseMemHandle(self.ptr) };
+        } else {
+            // SAFETY: ptr came from cuMemAlloc and is freed once.
+            unsafe { cuMemFree_v2(self.ptr) };
+        }
     }
 }
 

@@ -78,17 +78,17 @@ fn main() {
     // Warm up: first touch of a context pays one-time costs.
     launch_work(&comp_s);
     // SAFETY: pinned is page-locked and not written during the copy.
-    unsafe { copy_async(&dst, &pinned, bytes, &copy_s).unwrap() };
+    unsafe { copy_async(&dst, &pinned, bytes, &copy_s, 0).unwrap() };
     d.sync().unwrap();
 
     let t_kernel = ms(&|| launch_work(&comp_s));
     let t_pinned = ms(&|| {
         // SAFETY: as above.
-        unsafe { copy_async(&dst, &pinned, bytes, &copy_s).unwrap() };
+        unsafe { copy_async(&dst, &pinned, bytes, &copy_s, 0).unwrap() };
     });
     let t_both = ms(&|| {
         // SAFETY: as above.
-        unsafe { copy_async(&dst, &pinned, bytes, &copy_s).unwrap() };
+        unsafe { copy_async(&dst, &pinned, bytes, &copy_s, 0).unwrap() };
         launch_work(&comp_s);
     });
     // The control: a pageable source cannot DMA directly, so the driver

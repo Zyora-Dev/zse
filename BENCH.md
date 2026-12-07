@@ -3599,3 +3599,63 @@ again to populate the cache.
 Correctness is not in question: output is byte-identical to the
 resident model at every budget, on every model, verified by three
 independent instruments.
+
+---
+
+# Weights persist in VRAM across restarts: 968 ms -> 174 ms (2026-12-07)
+
+Zeru's first stated goal was fast cold start. On Metal it opens a 3.89
+GB artifact in 2.4 ms. On CUDA it was spending ~950 ms uploading 17.17
+GB on every start, because the weights had to cross PCIe each time.
+
+A holder process now keeps them in VRAM and hands out a 64-byte CUDA IPC
+handle:
+
+| | ms |
+|---|---|
+| without holder | 816 / 968 / 968 |
+| **with holder** | **180 / 175 / 174** |
+
+**5.6x.** The mechanism is as fast as advertised: mapping 2.15 GB took
+**0.23 ms** in isolation, so what remains is parsing and buffer setup,
+not weight movement.
+
+Memory is genuinely shared, not duplicated: holder 16796 MiB + client
+1024 MiB = 17.8 GB total on the card, against 34 GB if each held a copy.
+
+## It costs 8% of throughput
+
+| | tok/s |
+|---|---|
+| no holder | 135.1 / 135.2 / 134.9 |
+| with holder | 123.4 / 123.3 / 124.9 |
+
+Consistent across interleaved runs, so it is real. It is **not** the
+holder competing for the GPU: a non-IPC client measured **136.9 tok/s
+with the holder idle and resident**. The cost is in reading through an
+IPC mapping itself.
+
+That is a genuine trade, not a bug: 794 ms saved once against ~8% of
+every token after. Worth it for a process that restarts often, wrong for
+one that runs for hours -- which is why `ZERU_WEIGHTD=1` is opt-in and
+absence of a holder silently falls back to uploading.
+
+## Safety
+
+The artifact path is the key, compared after canonicalisation. A client
+asking for a model the holder is not serving gets `ERR holding a
+different artifact` and uploads instead -- verified by pointing an OLMoE
+run at a Qwen3 holder, which fell back and produced identical output.
+
+The store's content-keyed filenames already encode quantization and
+format version, so matching paths mean matching bytes.
+
+A mapped buffer must be **closed, not freed**: the memory belongs to the
+holder, and `cuMemFree` on it would release another process's
+allocation. `DeviceBuffer` carries a flag so `Drop` does the right one.
+
+## Two stale call sites
+
+`test_overlap` and `test_dma_cost` still used the four-argument
+`copy_async` from before the source-offset parameter was added. They are
+standing regression tests, so they were fixed rather than deleted.

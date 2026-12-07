@@ -63,6 +63,20 @@ extern "C" {
     // startup and reused, rather than per transfer -- pinning is a slow
     // syscall that also constrains the OS's paging.
     pub fn cuMemHostAlloc(pp: *mut *mut c_void, bytes: usize, flags: c_uint) -> CUresult;
+
+    // --- IPC: share a device allocation between processes ---
+    //
+    // Uploading Qwen3's 17.17 GB costs ~950 ms on every start. A holder
+    // process keeps the weights in VRAM and hands out a 64-byte handle;
+    // mapping it was measured at 0.23 ms for 2.15 GB, so the upload
+    // disappears rather than shrinking.
+    //
+    // The handle is opaque and process-independent, which is why it can
+    // travel over a unix socket.
+    pub fn cuIpcGetMemHandle(handle: *mut CUipcMemHandle, dptr: CUdeviceptr) -> CUresult;
+    pub fn cuIpcOpenMemHandle_v2(
+        dptr: *mut CUdeviceptr, handle: CUipcMemHandle, flags: c_uint) -> CUresult;
+    pub fn cuIpcCloseMemHandle(dptr: CUdeviceptr) -> CUresult;
     /// Device address for a DEVICEMAP host allocation, so a kernel can
     /// read host memory directly over PCIe.
     pub fn cuMemHostGetDevicePointer_v2(
@@ -114,6 +128,18 @@ extern "C" {
     pub fn cuGraphLaunch(exec: CUgraphExec, stream: CUstream) -> CUresult;
     pub fn cuGraphDestroy(graph: CUgraph) -> CUresult;
     pub fn cuGraphExecDestroy(exec: CUgraphExec) -> CUresult;
+}
+
+/// Opaque, process-independent handle to a device allocation.
+/// 64 bytes in the driver ABI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUipcMemHandle(pub [u8; 64]);
+
+impl Default for CUipcMemHandle {
+    fn default() -> Self {
+        CUipcMemHandle([0u8; 64])
+    }
 }
 
 pub type CUgraph = *mut c_void;

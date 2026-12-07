@@ -45,14 +45,14 @@ fn main() {
     for (bytes, name) in sizes {
         // Warm up: the first copy of a size pays one-time setup.
         // SAFETY: src is pinned and untouched during the copy; bytes fits.
-        unsafe { copy_async(&dst, &src, bytes, &stream).unwrap() };
+        unsafe { copy_async(&dst, &src, bytes, &stream, 0).unwrap() };
         d.sync().unwrap();
 
         let n = 500;
         let t = std::time::Instant::now();
         for _ in 0..n {
             // SAFETY: as above.
-            unsafe { copy_async(&dst, &src, bytes, &stream).unwrap() };
+            unsafe { copy_async(&dst, &src, bytes, &stream, 0).unwrap() };
         }
         d.sync().unwrap();
         let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
@@ -66,12 +66,12 @@ fn main() {
     // takes is submission, not bandwidth.
     let n = 2000;
     // SAFETY: 16 bytes is within both buffers.
-    unsafe { copy_async(&dst, &src, 16, &stream).unwrap() };
+    unsafe { copy_async(&dst, &src, 16, &stream, 0).unwrap() };
     d.sync().unwrap();
     let t = std::time::Instant::now();
     for _ in 0..n {
         // SAFETY: as above.
-        unsafe { copy_async(&dst, &src, 16, &stream).unwrap() };
+        unsafe { copy_async(&dst, &src, 16, &stream, 0).unwrap() };
     }
     d.sync().unwrap();
     let fixed = t.elapsed().as_secs_f64() * 1e6 / n as f64;

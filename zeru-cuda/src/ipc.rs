@@ -1,0 +1,136 @@
+//! Sharing weights between processes, so a restart does not re-upload.
+//!
+//! Uploading Qwen3's 17.17 GB costs ~950 ms on every start. A holder
+//! process keeps them in VRAM and hands out a 64-byte CUDA IPC handle;
+//! mapping it was measured at **0.23 ms for 2.15 GB**, so the upload
+//! disappears rather than shrinking.
+//!
+//! The protocol is deliberately small, because it is a local trust
+//! boundary and not a network one:
+//!
+//! ```text
+//! client -> "GET <artifact-path>\n"
+//! holder -> "OK <len> <device>\n" followed by 64 raw handle bytes
+//!        -> "ERR <reason>\n"
+//! ```
+//!
+//! The artifact path is the key: a holder serves exactly the file it
+//! loaded, so a client that asks for a different one gets an error
+//! rather than another model's weights. The content-keyed filename the
+//! store produces already encodes quantization and format version, so
+//! matching paths means matching bytes.
+//!
+//! The handle is only valid while the holder lives. A client that maps
+//! it and outlives the holder would be reading freed memory, so the
+//! holder is expected to run as long as any engine using it -- the same
+//! contract a page cache has with the kernel.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+
+use crate::driver::CUipcMemHandle;
+
+/// Default socket path. One per device, since a handle is device-local.
+pub fn socket_path(device: i32) -> String {
+    format!("/tmp/zeru-weights-{device}.sock")
+}
+
+/// What a holder is serving.
+pub struct Served {
+    pub artifact: String,
+    pub len: usize,
+    pub device: i32,
+    pub handle: CUipcMemHandle,
+}
+
+/// Serve one allocation until the process is killed.
+///
+/// Blocks. Each connection is handled inline: the work is a 64-byte
+/// write, so a thread per client would cost more than it saves.
+pub fn serve(s: &Served) -> Result<(), String> {
+    let path = socket_path(s.device);
+    // A stale socket from a crashed holder would block binding. Removing
+    // it is safe: if a holder were live it would still hold the file and
+    // the bind below would be the only one listening.
+    let _ = std::fs::remove_file(&path);
+    let l = UnixListener::bind(&path).map_err(|e| format!("bind {path}: {e}"))?;
+    eprintln!("holding {} ({:.2} GB) on device {}", s.artifact, s.len as f64 / 1e9, s.device);
+    eprintln!("socket: {path}");
+
+    for c in l.incoming() {
+        match c {
+            Ok(mut stream) => {
+                if let Err(e) = handle_one(&mut stream, s) {
+                    eprintln!("client: {e}");
+                }
+            }
+            Err(e) => eprintln!("accept: {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn handle_one(stream: &mut UnixStream, s: &Served) -> Result<(), String> {
+    let mut line = String::new();
+    BufReader::new(&*stream)
+        .read_line(&mut line)
+        .map_err(|e| format!("read: {e}"))?;
+    let line = line.trim();
+
+    let Some(want) = line.strip_prefix("GET ") else {
+        let _ = writeln!(stream, "ERR expected GET");
+        return Err(format!("bad request: {line:?}"));
+    };
+
+    // Serve only the artifact this holder actually loaded. Paths are
+    // compared after canonicalisation so a relative and an absolute
+    // reference to the same file match.
+    let same = canon(want) == canon(&s.artifact);
+    if !same {
+        let _ = writeln!(stream, "ERR holding a different artifact");
+        return Err(format!("asked for {want}, holding {}", s.artifact));
+    }
+
+    writeln!(stream, "OK {} {}", s.len, s.device).map_err(|e| format!("write: {e}"))?;
+    stream
+        .write_all(&s.handle.0)
+        .map_err(|e| format!("write handle: {e}"))?;
+    Ok(())
+}
+
+fn canon(p: &str) -> String {
+    Path::new(p)
+        .canonicalize()
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| p.to_string())
+}
+
+/// Ask a holder for an artifact's weights.
+///
+/// Returns `None` when no holder is running or it holds something else,
+/// so the caller falls back to uploading. That fallback is what keeps
+/// the holder optional rather than a dependency.
+pub fn request(artifact: &str, device: i32) -> Option<(CUipcMemHandle, usize)> {
+    let path = socket_path(device);
+    let mut s = UnixStream::connect(&path).ok()?;
+    writeln!(s, "GET {artifact}").ok()?;
+
+    // One reader for both parts: a second BufReader over the same socket
+    // would discard whatever the first buffered past the newline, and
+    // what follows the newline is the handle.
+    let mut r = BufReader::new(s);
+    let mut head = String::new();
+    r.read_line(&mut head).ok()?;
+    let head = head.trim().to_string();
+    let mut parts = head.split_whitespace();
+    if parts.next()? != "OK" {
+        eprintln!("  weight holder: {head}");
+        return None;
+    }
+    let len: usize = parts.next()?.parse().ok()?;
+
+    let mut h = CUipcMemHandle::default();
+    r.read_exact(&mut h.0).ok()?;
+    Some((h, len))
+}
