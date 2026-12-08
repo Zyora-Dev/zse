@@ -426,7 +426,16 @@ only default RoPE works"
                 need("num_experts_per_tok")? as usize
             },
             vocab_size: need("vocab_size")? as usize,
-            group_size: num(json, "group_size").unwrap_or(64.0) as usize,
+            // From the checkpoint when it is already quantised,
+            // otherwise chosen. ZERU_GROUP overrides both, which is
+            // how the accuracy/size tradeoff gets measured rather than
+            // assumed: a smaller group costs more scale and bias
+            // storage and quantises more tightly.
+            group_size: std::env::var("ZERU_GROUP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .or_else(|| num(json, "group_size").map(|v| v as usize))
+                .unwrap_or(64),
             bits: num(json, "bits").unwrap_or(4.0) as usize,
             rms_eps: num(json, "rms_norm_eps").unwrap_or(1e-5) as f32,
             rope_theta: num(json, "rope_theta").unwrap_or(10000.0) as f32,

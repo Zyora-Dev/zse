@@ -5754,3 +5754,53 @@ asks `st.info(name)` for an exact match and was never affected.
 | qwen2 | dense | Qwen2.5-0.5B |
 | qwen3_moe | MoE | Qwen3-30B-A3B |
 | olmoe | MoE | OLMoE-1B-7B |
+
+## Group size is a real dial, measured
+
+Group size already flowed from the artifact into the kernels -- nothing
+hardcoded 64 -- but nothing ever varied it, so it had never been run.
+`ZERU_GROUP` now selects it at compile time, and it works end to end:
+
+```
+group sweep, our quantiser against the raw weights (Qwen2.5-0.5B)
+  group    rel RMS  bytes/weight  vs group 64
+     32      8.07%         0.625      -14.0%
+     64      9.38%         0.562        0.0%
+    128     10.69%         0.531      +13.9%
+    224     11.79%         0.518      +25.6%
+```
+
+On the GPU, group 32 against group 64:
+
+```
+  artifact      0.312 GB      0.281 GB     (+11%)
+  throughput    1542.9        1552.5 tok/s (same)
+  "The capital of France is"
+    g32  ' Paris, and the capital of the United States is Washington'
+    g64  ' located in which region?\nA. Provence-Alpes-Roumagne'
+```
+
+`run` and `serve` agree token for token at group 32. The smaller group
+answers the question; the larger one deflects into a quiz. One prompt
+is not an evaluation, but 14% less quantisation error for 11% more
+bytes and no throughput cost is a trade worth having available.
+
+That makes the planner's missing input real: it can already see VRAM,
+RAM and disk, and now there is something to choose with it.
+
+### Three bugs found on the way
+
+- **`dequantise` indexed past its scales.** `cols / group` truncates,
+  so a group that does not divide the row leaves the last partial
+  group without a scale. `quantise` already refused that; `dequantise`
+  did not, and a `Quantised` built from a checkpoint's own scales --
+  which is how qcompare reads MLX -- never goes through `quantise`.
+- **MLX's scales are fixed at one group.** A `[896, 14]` scales tensor
+  for an 896-column row IS group 64. Sweeping the comparison across
+  groups read those group-64 scales as group-32 and ran off the end.
+  The head-to-head table is pinned to 64; the sweep varies only ours.
+- **The store's cache probe ignored `ZERU_GROUP`.** `Arch::from_config`
+  read it and the probe key did not, so a group-32 request returned
+  the group-64 artifact already in the store -- silently, because the
+  file is valid and its name says g64. Two paths computing the same
+  thing have to read the same inputs.

@@ -37,7 +37,16 @@ pub fn quant_from_config(cfg: &str) -> (usize, usize) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(d)
     };
-    (num("bits", 4), num("group_size", 64))
+    // ZERU_GROUP overrides, exactly as Arch::from_config does. Both
+    // paths must agree: this one builds the cache-probe key, so a
+    // disagreement means a group-32 request returns the group-64
+    // artifact already in the store -- silently, because the file is
+    // valid and the name says g64.
+    let group = std::env::var("ZERU_GROUP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| num("group_size", 64));
+    (num("bits", 4), group)
 }
 
 /// `model_type` from config.json, which is what `Arch` names itself after.

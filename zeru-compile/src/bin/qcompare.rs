@@ -71,6 +71,18 @@ fn main() {
     );
     let raw = SafeTensors::open_dir(raw_dir).expect("raw checkpoint");
     let mlx = SafeTensors::open_dir(mlx_dir).expect("mlx checkpoint");
+    // Sweep group sizes when asked, so the accuracy/size tradeoff is
+    // measured on real weights rather than taken from the textbook
+    // noise floor.
+    let groups: Vec<usize> = std::env::var("ZERU_GROUPS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![64]);
+    // The head-to-head table stays at group 64, because that is the
+    // group MLX shipped its scales at: a [896, 14] scales tensor for
+    // an 896-column row IS group 64, and dequantising it at any other
+    // group reads past the array. The sweep below varies the group for
+    // OUR quantiser only, where we produce the scales ourselves.
     let s = Scheme {
         bits: 4,
         group_size: 64,
@@ -139,5 +151,72 @@ fn main() {
         );
     } else {
         println!("no comparable tensors found");
+    }
+
+    // Ours only. MLX ships its scales at one fixed group -- a [896,
+    // 14] scales tensor for an 896-column row IS group 64 -- so
+    // dequantising it at any other group reads past the array. Here we
+    // produce the scales ourselves, so the group is free to vary.
+    if groups.len() > 1 {
+        println!();
+        println!("group sweep, our quantiser against the raw weights");
+        println!(
+            "{:>7}  {:>9}  {:>12}  {:>10}",
+            "group", "rel RMS", "bytes/weight", "vs group 64"
+        );
+        // Measure group 64 first so every row can be compared to it,
+        // whatever order the groups were given in.
+        let mut base = 0.0f64;
+        let mut rows: Vec<(usize, f64, f64)> = Vec::new();
+        for (i, &g) in groups.iter().enumerate() {
+            let sc = Scheme {
+                bits: 4,
+                group_size: g,
+            };
+            let (mut acc, mut cnt) = (0.0f64, 0usize);
+            let mut names: Vec<String> = raw.names().cloned().collect();
+            names.sort();
+            for key in names {
+                if !key.ends_with(".weight") || !key.contains("layers.0.") {
+                    continue;
+                }
+                let Some(info) = raw.info(&key) else { continue };
+                if info.shape.len() != 2 || info.shape[1] % g != 0 {
+                    continue;
+                }
+                let (rows, cols) = (info.shape[0], info.shape[1]);
+                let Some(orig) = read_f32(&raw, &key) else {
+                    continue;
+                };
+                let Ok(q) = quantise(&orig, rows, cols, sc) else {
+                    continue;
+                };
+                acc += rel_rms(&orig, &dequantise(&q, sc));
+                cnt += 1;
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let err = acc / cnt as f64 * 100.0;
+            if base == 0.0 && (g == 64 || i == groups.len() - 1) {
+                base = err;
+            }
+            // 0.5 bytes of nibble per weight, plus one f16 scale and
+            // one f16 bias for every `g` weights.
+            let bytes = 0.5 + 4.0 / g as f64;
+            rows.push((g, err, bytes));
+            let _ = i;
+        }
+        let base = rows
+            .iter()
+            .find(|(g, _, _)| *g == 64)
+            .map(|(_, e, _)| *e)
+            .unwrap_or(base);
+        for (g, err, bytes) in rows {
+            println!(
+                "{g:>7}  {err:>8.2}%  {bytes:>12.3}  {:>9.1}%",
+                (err / base - 1.0) * 100.0
+            );
+        }
     }
 }

@@ -138,6 +138,15 @@ pub fn quantise(data: &[f32], rows: usize, cols: usize, s: Scheme) -> Result<Qua
 
 /// Dequantise, for checking a round trip.
 pub fn dequantise(q: &Quantised, s: Scheme) -> Vec<f32> {
+    // `quantise` refuses a group that does not divide the row, but a
+    // Quantised can also be built from a checkpoint's own scales --
+    // which is how qcompare reads MLX's output. `cols / group`
+    // truncates there too, so the last partial group has no scale and
+    // the index runs past the array: Qwen2.5's 896 columns against a
+    // group of 256 covers 768 and then panics.
+    if s.group_size == 0 || q.cols % s.group_size != 0 {
+        return Vec::new();
+    }
     let groups = q.cols / s.group_size;
     let words = q.cols / 8;
     let mut out = vec![0.0f32; q.rows * q.cols];
@@ -424,5 +433,45 @@ mod tests {
         // to the whole tensor, which then fails a shape check loudly.
         assert_eq!(go("x#bad"), ("x".to_string(), None));
         assert_eq!(go("x#1:z.weight"), ("x.weight".to_string(), None));
+    }
+
+    /// A group that does not divide the row is refused, not truncated.
+    ///
+    /// `cols / group` rounds down, so a partial last group gets no
+    /// scale and every reader indexes past the scales array. Qwen2.5
+    /// has 896 columns: a group of 256 covers 768 of them and then
+    /// panics in dequantise.
+    #[test]
+    fn an_indivisible_group_is_refused() {
+        let data = vec![0.5f32; 2 * 896];
+        for g in [32, 64, 128] {
+            let s = Scheme {
+                bits: 4,
+                group_size: g,
+            };
+            assert!(quantise(&data, 2, 896, s).is_ok(), "group {g} divides 896");
+        }
+        let s = Scheme {
+            bits: 4,
+            group_size: 256,
+        };
+        let err = match quantise(&data, 2, 896, s) {
+            Err(e) => e,
+            Ok(_) => panic!("896 is not a multiple of 256"),
+        };
+        assert!(err.contains("not a multiple of group"), "got: {err}");
+
+        // dequantise is the other door into the same arithmetic: a
+        // Quantised built from a checkpoint's own scales never went
+        // through quantise. It returns empty rather than indexing off
+        // the end.
+        let q = Quantised {
+            weight: vec![0u32; 2 * 896 / 8],
+            scales: vec![0u16; 2 * 3],
+            biases: vec![0u16; 2 * 3],
+            rows: 2,
+            cols: 896,
+        };
+        assert!(dequantise(&q, s).is_empty(), "896 % 256 != 0");
     }
 }
