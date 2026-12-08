@@ -64,6 +64,30 @@ pub fn build(dir: &str) -> Result<Vec<u8>, String> {
         vocab[v as usize] = k;
     }
 
+    // The post-processor's leading special tokens: Gemma and Llama
+    // prepend a BOS to every sequence, Qwen prepends nothing. Reading
+    // this matters -- Gemma without its BOS produces fluent-looking
+    // degenerate text, which reads as a broken model.
+    let mut prefix: Vec<u32> = Vec::new();
+    if let Some(pp) = slice_between(&text, "\"post_processor\"", '{', '}') {
+        if let Some(single) = slice_between(pp, "\"single\"", '[', ']') {
+            // Take SpecialToken entries until the first Sequence: those
+            // come before the text, anything after it does not.
+            for item in split_objects(single) {
+                if item.contains("\"Sequence\"") {
+                    break;
+                }
+                if let Some(st) = slice_between(item, "\"SpecialToken\"", '{', '}') {
+                    if let Some(id) = string_field(st, "id") {
+                        if let Some(&tid) = ids.get(&id) {
+                            prefix.push(tid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // merges: ["a b", ...] in rank order, or [["a","b"], ...].
     let merges = array_of_merges(model);
     let mut merge_ids: Vec<(u32, u32)> = Vec::with_capacity(merges.len());
@@ -82,6 +106,13 @@ pub fn build(dir: &str) -> Result<Vec<u8>, String> {
     if let Some(arr) = slice_between(&text, "\"added_tokens\"", '[', ']') {
         for item in split_objects(arr) {
             if let (Some(id), Some(c)) = (u32_field(item, "id"), string_field(item, "content")) {
+                // `"special": false` marks an added token that is
+                // ordinary text. Gemma spells one "</s>" at id 213,
+                // and treating it as a control token makes it a stop
+                // token -- every reply then comes back empty.
+                if item.contains("\"special\": false") || item.contains("\"special\":false") {
+                    continue;
+                }
                 special.push((id, c));
             }
         }
@@ -91,6 +122,10 @@ pub fn build(dir: &str) -> Result<Vec<u8>, String> {
     out.extend_from_slice(TOK_MAGIC);
     out.extend_from_slice(&TOK_VERSION.to_le_bytes());
     out.extend_from_slice(&family.to_le_bytes());
+    out.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+    for id in &prefix {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
     out.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
     out.extend_from_slice(&(merge_ids.len() as u32).to_le_bytes());
     out.extend_from_slice(&(special.len() as u32).to_le_bytes());

@@ -192,18 +192,51 @@ pub fn json_bool(body: &str, key: &str) -> bool {
 /// ChatML form that Qwen uses and most instruct models accept. A model
 /// with a different template produces worse output, not wrong output,
 /// and `/v1/completions` is there for callers who want exact control.
-pub fn chat_prompt(body: &str) -> String {
+pub fn chat_prompt(body: &str, style: Chat) -> String {
     let mut out = String::new();
     let mut i = 0usize;
     while let Some(k) = body[i..].find("\"role\"") {
         let start = i + k;
         let role = json_str(&body[start..], "role").unwrap_or_default();
         let content = json_str(&body[start..], "content").unwrap_or_default();
-        out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+        match style {
+            Chat::Gemma => {
+                // Gemma has no system turn and calls the assistant
+                // "model".
+                let r = if role == "assistant" { "model" } else { "user" };
+                out.push_str(&format!(
+                    "<start_of_turn>{r}\n{content}<end_of_turn>\n"
+                ));
+            }
+            Chat::Llama => {
+                out.push_str(&format!("<|{role}|>\n{content}</s>\n"));
+            }
+            Chat::ChatMl => {
+                out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+            }
+        }
         i = start + 6;
     }
-    out.push_str("<|im_start|>assistant\n");
+    out.push_str(match style {
+        Chat::Gemma => "<start_of_turn>model\n",
+        Chat::Llama => "<|assistant|>\n",
+        Chat::ChatMl => "<|im_start|>assistant\n",
+    });
     out
+}
+
+/// Which chat template a model was tuned on.
+///
+/// Zeru does not carry the Jinja template, so the format is chosen by
+/// what the model's own vocabulary holds: a model with
+/// `<start_of_turn>` was tuned on Gemma's format, and wrapping its
+/// turns in ChatML instead produces fluent text that ignores the
+/// question.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Chat {
+    ChatMl,
+    Gemma,
+    Llama,
 }
 
 /// What the loop needs from the HTTP layer.
@@ -219,6 +252,8 @@ pub struct Serving {
     pub decode_bytes: Box<dyn Fn(&[u32]) -> Vec<u8> + Send + Sync>,
     /// Ids that end a generation.
     pub stop: Vec<u32>,
+    /// Which chat template to write for /v1/chat/completions.
+    pub chat: Chat,
 }
 
 /// Accept connections until the process is killed.
@@ -258,7 +293,7 @@ fn handle(stream: &mut TcpStream, req: &Http, s: &Serving) {
         ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
             let chat = req.path.ends_with("chat/completions");
             let text = if chat {
-                chat_prompt(&req.body)
+                chat_prompt(&req.body, s.chat)
             } else {
                 json_str(&req.body, "prompt").unwrap_or_default()
             };
@@ -272,6 +307,12 @@ fn handle(stream: &mut TcpStream, req: &Http, s: &Serving) {
                 return;
             }
             let ids = (s.encode)(&text);
+            // ZERU_TRACE_HTTP prints what the engine actually receives.
+            // Encoding is the one step between a request and the model
+            // that cannot be read off either end.
+            if std::env::var("ZERU_TRACE_HTTP").is_ok() {
+                eprintln!("prompt {text:?}\n  ids {ids:?}\n  stop {:?}", s.stop);
+            }
             let max_tokens = json_usize(&req.body, "max_tokens").unwrap_or(128);
             let streaming = json_bool(&req.body, "stream");
 

@@ -88,6 +88,23 @@ struct Layer {
     router: OffQ4,
     moe: OffMoe,
     norm_topk: u32,
+    /// Gemma 2/3's pre- and post-feedforward norms. Zero elsewhere.
+    pre_ffn: u64,
+    post_ffn: u64,
+}
+
+/// f16 bits to f32, for the trace only.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    if exp == 0 {
+        return f32::from_bits(sign) + (man as f32) * 5.960_464_5e-8;
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (man << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
 }
 
 #[repr(C)]
@@ -143,10 +160,18 @@ fn main() {
     let art = Artifact::open(path, &d).expect("open artifact");
     let h = *art.header();
     let shape = h.shape;
-    if h.shape.n_experts == 0 && h.flags & zeru_format::header::flags::SANDWICH_NORMS != 0 {
-        eprintln!("serve does not implement Gemma's sandwich norms yet; use `run`");
-        std::process::exit(1);
-    }
+    let sandwich = h.flags & zeru_format::header::flags::SANDWICH_NORMS != 0;
+    let norm_offset_one = h.flags & zeru_format::header::flags::NORM_OFFSET_ONE != 0;
+    let scale_embeddings = h.flags & zeru_format::header::flags::SCALE_EMBEDDINGS != 0;
+    // bf16 has 8 exponent and 7 mantissa bits: round-to-nearest-even on
+    // the top 16 bits of the f32, because the reference computes the
+    // scalar in f32 and casts it to the weight dtype.
+    let embed_scale = {
+        let v = (h.shape.d_model as f32).sqrt();
+        let b = v.to_bits();
+        let lsb = (b >> 16) & 1;
+        f32::from_bits((b + 0x7fff + lsb) & 0xffff_0000)
+    };
 
     let n_layers = shape.n_layers as usize;
     let dm = shape.d_model as usize;
@@ -174,6 +199,13 @@ fn main() {
     let mut pqk_on = false;
     let (mut embed, mut final_norm, mut head) = (OffQ4::default(), 0u64, OffQ4::default());
     let mut embed_f16 = false;
+    // Gemma 2/3's pre- and post-feedforward norms.
+    let mut pffn = (0u64, 0u64);
+    let mut dense_gelu = false;
+    // ZERU_TRACE_LAYERS prints the residual's RMS after each layer, so
+    // a divergence from `run` can be located at the layer that causes
+    // it rather than inferred from the tokens that come out.
+    let trace_layers = std::env::var("ZERU_TRACE_LAYERS").is_ok();
 
     for op in art.ops() {
         let t = |i: usize| art.tensor(op.tensors[i]);
@@ -202,6 +234,13 @@ fn main() {
                 );
                 pqk_on = t(0).is_some();
                 pqk_head = t(0).map(|x| x.rows as usize == hd).unwrap_or(false);
+            }
+            // imm=3: Gemma 2/3's feedforward norms.
+            OpKind::Prefetch if op.imm == 3 => {
+                pffn = (
+                    t(0).map(|x| x.data_offset).unwrap_or(0),
+                    t(1).map(|x| x.data_offset).unwrap_or(0),
+                );
             }
             OpKind::Prefetch if op.imm == 2 => {
                 pbias = (
@@ -248,7 +287,15 @@ fn main() {
                     router,
                     moe,
                     norm_topk: if op.kind == OpKind::MoeRoute { op.imm } else { 0 },
+                    pre_ffn: pffn.0,
+                    post_ffn: pffn.1,
                 });
+                // GeLU vs SiLU, carried in the artifact. Gemma is
+                // GeLU; running SiLU instead gives tokens that are
+                // individually plausible and collectively degenerate.
+                if op.kind == OpKind::FfnDense {
+                    dense_gelu = op.imm == 1;
+                }
             }
             OpKind::Prefetch if op.imm == 1 => {
                 let dn = t(0).expect("dense down");
@@ -294,6 +341,9 @@ fn main() {
     let f_gu = moff.function("moe_gate_up_batch").unwrap();
     let f_dn = moff.function("moe_down_batch").unwrap();
     let f_rd = moff.function("moe_reduce_batch").unwrap();
+    let f_norm_accum = moff.function("norm_then_accum_batch").unwrap();
+    let f_scale_embed = moff.function("scale_embed_batch").unwrap();
+    let f_softcap = moff.function("softcap_logits").unwrap();
     let f_rope = mdec.function("rope_batch").unwrap();
     let f_router = mdec.function("router_topk_batch").unwrap();
     let f_argmax = mdec.function("argmax_batch").unwrap();
@@ -402,6 +452,7 @@ fn main() {
         // rather than sharing one across threads.
         let sec_bytes = art.section(tok_sec).to_vec();
         let stop = stop_ids(&sec_bytes);
+        let style = chat_style(&sec_bytes);
         let txc = tx.clone();
         std::thread::spawn(move || {
             let t = Tokenizer::from_bytes(&sec_bytes).expect("tokenizer");
@@ -414,6 +465,7 @@ fn main() {
                 decode: Box::new(move |x: &[u32]| t2.decode(x)),
                 decode_bytes: Box::new(move |x: &[u32]| t3.decode_bytes(x)),
                 stop,
+                chat: style,
             };
             if let Err(e) = http::listen(&format!("0.0.0.0:{p}"), s) {
                 eprintln!("http: {e}");
@@ -424,6 +476,13 @@ fn main() {
     // Without --port the engine runs a fixed workload, so queue it.
     if !serve_forever {
         let ids: Vec<u32> = match (&prompt_text, &tokenizer) {
+            // All digits and commas: raw token ids, the same form
+            // `run` takes. Comparing the two paths needs byte-identical
+            // input, and two tokenisers of the same text are one more
+            // thing that can differ.
+            (Some(t), _) if t.chars().all(|c| c.is_ascii_digit() || c == ',') => {
+                t.split(',').filter_map(|x| x.trim().parse().ok()).collect()
+            }
             (Some(t), Some(tk)) => tk.encode(t),
             // No tokenizer or no prompt: the original benchmark input.
             _ => vec![1, 2, 3, 4],
@@ -581,15 +640,33 @@ fn main() {
 
             
 
+            // Gemma multiplies the embedding by sqrt(d_model), with
+            // the constant rounded to bf16 first because that is what
+            // the reference does: sqrt(2304) is 48.0 exactly, but
+            // sqrt(3072) becomes 55.5 rather than 55.4256.
+            if scale_embeddings {
+                let (mut dv, mut mul) = (dm as u32, embed_scale);
+                f_scale_embed
+                    .launch((dv.div_ceil(256), nb, 1), (256, 1, 1), 0, &mut [
+                        x.ptr_arg(), arg(&mut dv), arg(&mut mul), arg(&mut nb),
+                    ])
+                    .unwrap();
+            }
+
             for (li, l) in layers.iter().enumerate() {
                 
 
                 let mut n1 = l.norm1;
+                // Gemma stores norm weights as (w - 1), so the kernel
+                // must use (1 + w). Passing zero here normalises every
+                // layer by the wrong weight, which is garbage from the
+                // first token rather than a slow drift.
+                let mut off1 = norm_offset_one as i32;
                 f_norm
                     .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
                         x.ptr_arg(), art.weights().ptr_arg(), xn.ptr_arg(),
                         arg(&mut n1), arg(&mut dmu), arg(&mut eps),
-                        arg(&mut nb), arg(&mut zero_i32),
+                        arg(&mut nb), arg(&mut off1),
                     ])
                     .unwrap();
 
@@ -720,13 +797,37 @@ fn main() {
 
                 let mut n2 = l.norm2;
                 let mut one = 1.0f32;
-                f_accum
-                    .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
-                        x.ptr_arg(), proj.ptr_arg(), art.weights().ptr_arg(),
-                        xn.ptr_arg(), arg(&mut n2), arg(&mut one),
-                        arg(&mut dmu), arg(&mut eps), arg(&mut nb), arg(&mut zero_i32),
-                    ])
-                    .unwrap();
+                if sandwich {
+                    // Gemma 2/3: norm2 normalises the attention OUTPUT,
+                    // which is then added to the residual. The MLP
+                    // input comes from a separate pre-feedforward norm,
+                    // so these two steps cannot be fused the way the
+                    // ordinary path below fuses them.
+                    let mut off1 = norm_offset_one as i32;
+                    f_norm_accum
+                        .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
+                            x.ptr_arg(), proj.ptr_arg(), art.weights().ptr_arg(),
+                            arg(&mut n2), arg(&mut dmu), arg(&mut eps),
+                            arg(&mut off1), arg(&mut nb),
+                        ])
+                        .unwrap();
+                    let mut pre = l.pre_ffn;
+                    f_norm
+                        .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
+                            x.ptr_arg(), art.weights().ptr_arg(), xn.ptr_arg(),
+                            arg(&mut pre), arg(&mut dmu), arg(&mut eps),
+                            arg(&mut nb), arg(&mut off1),
+                        ])
+                        .unwrap();
+                } else {
+                    f_accum
+                        .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
+                            x.ptr_arg(), proj.ptr_arg(), art.weights().ptr_arg(),
+                            xn.ptr_arg(), arg(&mut n2), arg(&mut one),
+                            arg(&mut dmu), arg(&mut eps), arg(&mut nb), arg(&mut zero_i32),
+                        ])
+                        .unwrap();
+                }
 
                 
 
@@ -753,7 +854,7 @@ fn main() {
                 
 
                 let mut om = l.moe;
-                let mut gelu = 0i32;
+                let mut gelu = dense_gelu as i32;
                 f_gu.launch((ffn as u32, ktop, nb), (64, 1, 1), 0, &mut [
                     art.weights().ptr_arg(), xn.ptr_arg(), sel.ptr_arg(),
                     acts.ptr_arg(), arg(&mut om), arg(&mut gelu), arg(&mut nb),
@@ -764,19 +865,52 @@ fn main() {
                     parts.ptr_arg(), arg(&mut om), arg(&mut nb),
                 ])
                 .unwrap();
-                f_rd.launch(((dm as u32).div_ceil(256), nb, 1), (256, 1, 1), 0, &mut [
-                    parts.ptr_arg(), selw.ptr_arg(), x.ptr_arg(),
-                    arg(&mut dmu), arg(&mut ktop), arg(&mut nb),
-                ])
-                .unwrap();
+                if sandwich {
+                    // Gemma norms the FFN OUTPUT before adding it to
+                    // the residual, the same shape as the attention
+                    // side. moe_reduce sums the partials straight into
+                    // the residual, so the norm replaces it here rather
+                    // than following it.
+                    let mut post = l.post_ffn;
+                    let mut off1 = norm_offset_one as i32;
+                    f_norm_accum
+                        .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
+                            x.ptr_arg(), parts.ptr_arg(), art.weights().ptr_arg(),
+                            arg(&mut post), arg(&mut dmu), arg(&mut eps),
+                            arg(&mut off1), arg(&mut nb),
+                        ])
+                        .unwrap();
+                } else {
+                    f_rd.launch(((dm as u32).div_ceil(256), nb, 1), (256, 1, 1), 0, &mut [
+                        parts.ptr_arg(), selw.ptr_arg(), x.ptr_arg(),
+                        arg(&mut dmu), arg(&mut ktop), arg(&mut nb),
+                    ])
+                    .unwrap();
+                }
+
+                if trace_layers && steps == 0 {
+                    d.sync().unwrap();
+                    let hv: Vec<u16> = x.download(dm.min(256)).unwrap();
+                    let r: f32 = (hv
+                        .iter()
+                        .map(|&v| {
+                            let f = half_to_f32(v);
+                            f * f
+                        })
+                        .sum::<f32>()
+                        / hv.len() as f32)
+                        .sqrt();
+                    eprintln!("    L{li} residual rms: {r:.6}");
+                }
             }
 
             let mut fno = final_norm;
+            let mut foff1 = norm_offset_one as i32;
             f_norm
                 .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
                     x.ptr_arg(), art.weights().ptr_arg(), xn.ptr_arg(),
                     arg(&mut fno), arg(&mut dmu), arg(&mut eps),
-                    arg(&mut nb), arg(&mut zero_i32),
+                    arg(&mut nb), arg(&mut foff1),
                 ])
                 .unwrap();
             let mut ph = head;
@@ -787,6 +921,20 @@ fn main() {
             ])
             .unwrap();
             half_to_float(&d, &mdec, &logits_h, &logits, (n * vocab) as u32);
+
+            // Gemma 2 caps the final logits. Skipping it leaves the
+            // distribution sharper than the model was trained to
+            // produce, which argmax can still read as a plausible
+            // token -- so it is wrong quietly.
+            if h.shape.final_softcap != 0.0 {
+                let mut nv = (n * vocab) as u32;
+                let mut cap = h.shape.final_softcap;
+                f_softcap
+                    .launch((nv.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                        logits.ptr_arg(), arg(&mut nv), arg(&mut cap),
+                    ])
+                    .unwrap();
+            }
             
             f_argmax
                 .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
@@ -950,22 +1098,33 @@ fn half_bits_to_f32(h: u16) -> f32 {
 /// Read from the tokenizer rather than hardcoded, since the spelling
 /// differs by family -- `<|im_end|>` on Qwen, `<end_of_turn>` on Gemma,
 /// `</s>` elsewhere.
+/// Which chat template this model was tuned on, read from the
+/// vocabulary rather than guessed from the model's name.
+fn chat_style(sec: &[u8]) -> http::Chat {
+    let Ok(t) = Tokenizer::from_bytes(sec) else {
+        return http::Chat::ChatMl;
+    };
+    if t.special_id("<start_of_turn>").is_some() {
+        http::Chat::Gemma
+    } else if t.special_id("<|im_start|>").is_some() {
+        http::Chat::ChatMl
+    } else if t.special_id("<|assistant|>").is_some() {
+        http::Chat::Llama
+    } else {
+        http::Chat::ChatMl
+    }
+}
+
 fn stop_ids(sec: &[u8]) -> Vec<u32> {
     let Ok(t) = Tokenizer::from_bytes(sec) else {
         return Vec::new();
     };
+    // Looked up directly, not probed through `encode`: encode prepends
+    // the post-processor's BOS, so every name would come back as two
+    // ids and every stop token would be silently dropped -- which
+    // leaves generation running to the length limit.
     ["<|im_end|>", "<|endoftext|>", "<end_of_turn>", "</s>", "<eos>"]
         .iter()
-        .flat_map(|name| {
-            let ids = t.encode(name);
-            // Only accept a name the vocabulary holds as ONE token; a
-            // multi-token match means the model has no such special
-            // token and we would be stopping on ordinary text.
-            if ids.len() == 1 {
-                ids
-            } else {
-                Vec::new()
-            }
-        })
+        .filter_map(|name| t.special_id(name))
         .collect()
 }

@@ -54,6 +54,9 @@ pub enum Family {
 pub struct Tokenizer {
     /// Which representation `vocab` uses.
     family: Family,
+    /// Ids the tokenizer's post-processor puts before every sequence.
+    /// Gemma and Llama prepend a BOS; Qwen prepends nothing.
+    prefix: Vec<u32>,
     /// Token id -> its bytes, in the byte-level alphabet.
     vocab: Vec<Vec<u8>>,
     /// Those bytes -> id.
@@ -105,13 +108,25 @@ impl Tokenizer {
             1 => Family::SentencePiece,
             f => return Err(format!("unknown tokenizer family {f}")),
         };
+        let n_prefix = u32_at(12) as usize;
+        let mut o = 16usize;
+        let mut prefix = Vec::with_capacity(n_prefix);
+        for i in 0..n_prefix {
+            if o + 4 > b.len() {
+                return Err(format!("prefix truncated at {i}"));
+            }
+            prefix.push(u32_at(o));
+            o += 4;
+        }
+        if o + 12 > b.len() {
+            return Err("header truncated before counts".into());
+        }
         let (n_vocab, n_merges, n_special) = (
-            u32_at(12) as usize,
-            u32_at(16) as usize,
-            u32_at(20) as usize,
+            u32_at(o) as usize,
+            u32_at(o + 4) as usize,
+            u32_at(o + 8) as usize,
         );
-
-        let mut o = 24usize;
+        o += 12;
         let mut vocab = Vec::with_capacity(n_vocab);
         let mut ids = HashMap::with_capacity(n_vocab);
         for i in 0..n_vocab {
@@ -157,6 +172,7 @@ impl Tokenizer {
 
         Ok(Tokenizer {
             family,
+            prefix,
             vocab,
             ids,
             ranks,
@@ -170,34 +186,84 @@ impl Tokenizer {
 
     /// Encode text to token ids.
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        let map = byte_to_unicode();
-        let mut out = Vec::new();
-        // SentencePiece normalises before splitting: a space becomes
-        // U+2581, and one is prepended so the first word is treated
-        // like any other word that follows a space.
-        let owned;
-        let bytes = if self.family == Family::SentencePiece {
-            owned = sp_normalise(text);
-            owned.as_bytes()
-        } else {
-            text.as_bytes()
-        };
-        let mut i = 0usize;
+        // The post-processor's prefix, usually a BOS. Gemma without it
+        // produces fluent-looking degenerate text, so this is not a
+        // detail that can be skipped.
+        let mut out = self.prefix.clone();
 
-        while i < bytes.len() {
-            // Special tokens are matched literally, before splitting.
-            if let Some((id, lit)) = self
-                .special
-                .iter()
-                .find(|(_, lit)| bytes[i..].starts_with(lit))
-            {
-                out.push(*id);
-                i += lit.len();
+        // Special tokens are matched on the raw text, before any
+        // normalisation. SentencePiece prepends U+2581 to a segment,
+        // and "\u{2581}<end_of_turn>" is not in any vocabulary -- so
+        // normalising first turns a single id into seven pieces and
+        // the chat template stops working.
+        let raw = text.as_bytes();
+        let mut i = 0usize;
+        let mut seg = 0usize; // start of the pending text run
+                              // SentencePiece prepends U+2581 only at the very start of the
+                              // text, matching the reference normaliser.
+        let mut at_start = true;
+
+        while i <= raw.len() {
+            let hit = if i < raw.len() {
+                self.special
+                    .iter()
+                    .find(|(_, lit)| raw[i..].starts_with(lit))
+                    .map(|(id, lit)| (*id, lit.len()))
+            } else {
+                None
+            };
+            if hit.is_none() && i < raw.len() {
+                i += 1;
                 continue;
             }
-            // One pre-token: the GPT-2 split, approximated by the
-            // categories it actually distinguishes.
-            let j = next_boundary(bytes, i);
+            // Flush the text between the last special token and here.
+            if i > seg {
+                self.encode_run(&raw[seg..i], at_start, &mut out);
+                at_start = false;
+            }
+            match hit {
+                Some((id, len)) => {
+                    out.push(id);
+                    at_start = false;
+                    i += len;
+                    seg = i;
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// The id of a special token, by its literal spelling.
+    ///
+    /// Probing with `encode` does not answer this: encode prepends the
+    /// post-processor's BOS, so a name the vocabulary holds as one
+    /// token comes back as two ids and reads as "not present".
+    pub fn special_id(&self, name: &str) -> Option<u32> {
+        // Only the declared special tokens. Falling back to the plain
+        // vocabulary looks harmless and is not: Gemma spells an
+        // ordinary text token "</s>" at id 213, so a fallback lookup
+        // turns a common piece of text into a stop token and every
+        // reply comes back empty.
+        self.special
+            .iter()
+            .find(|(_, lit)| lit.as_slice() == name.as_bytes())
+            .map(|(id, _)| *id)
+    }
+
+    /// Encode one run of ordinary text, with no special tokens in it.
+    fn encode_run(&self, raw: &[u8], at_start: bool, out: &mut Vec<u32>) {
+        let map = byte_to_unicode();
+        let owned;
+        let bytes = if self.family == Family::SentencePiece {
+            owned = sp_normalise(&String::from_utf8_lossy(raw), at_start);
+            owned.into_bytes()
+        } else {
+            raw.to_vec()
+        };
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let j = next_boundary(&bytes, i);
             // A byte-level vocabulary stores each byte as its own
             // printable character; a SentencePiece one stores real
             // UTF-8, so the slice goes through unchanged.
@@ -206,10 +272,9 @@ impl Tokenizer {
             } else {
                 bytes[i..j].iter().map(|&b| map[b as usize]).collect()
             };
-            self.bpe(&piece, &mut out);
+            self.bpe(&piece, out);
             i = j;
         }
-        out
     }
 
     /// Merge one pre-token and append its ids.
@@ -352,9 +417,11 @@ impl Tokenizer {
 
 /// Apply SentencePiece's normaliser: prepend U+2581, and write every
 /// space as U+2581.
-fn sp_normalise(text: &str) -> String {
+fn sp_normalise(text: &str, at_start: bool) -> String {
     let mut out = String::with_capacity(text.len() + 3);
-    out.push('\u{2581}');
+    if at_start {
+        out.push('\u{2581}');
+    }
     for c in text.chars() {
         if c == ' ' {
             out.push('\u{2581}');

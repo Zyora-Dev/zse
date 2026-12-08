@@ -1805,6 +1805,58 @@ extern "C" __global__ void norm_then_accum(
     }
 }
 
+// `norm_then_accum` across a batch: one block per sequence.
+//
+// Gemma's sandwich norms normalise a sub-layer's OUTPUT and add that
+// into the residual, rather than normalising the input on the way in.
+// Both of its uses -- after attention and after the FFN -- have this
+// shape, so one batched kernel serves both.
+extern "C" __global__ void norm_then_accum_batch(
+    __half* __restrict__ residual,
+    const float* __restrict__ src,
+    const unsigned char* __restrict__ weights,
+    unsigned long long w_off,
+    unsigned int d,
+    float eps,
+    int offset_one,
+    unsigned int batch)
+{
+    const unsigned int seq = blockIdx.x;
+    if (seq >= batch) return;
+    const __half* weight = reinterpret_cast<const __half*>(weights + w_off);
+    __half* res = residual + (size_t)seq * d;
+    const float* in = src + (size_t)seq * d;
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < d; i += n) {
+        const float v = in[i];
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, off);
+    __shared__ float partial[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    __shared__ float scale_sh;
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)d + eps);
+    }
+    __syncthreads();
+    const float sc = scale_sh;
+
+    for (unsigned int i = tid; i < d; i += n) {
+        const float w = offset_one ? (1.0f + __half2float(weight[i]))
+                                   : __half2float(weight[i]);
+        res[i] = __float2half(__half2float(res[i]) + in[i] * sc * w);
+    }
+}
+
 extern "C" __global__ void moe_reduce_rmsnorm(
     __half* __restrict__ residual,
     const float* __restrict__ partials,

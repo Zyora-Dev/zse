@@ -980,6 +980,18 @@ fn main() {
                     probe(&acts, 16, "acts");
                     probe(&x, 16, "x");
                 }
+                // The residual after this layer, in the same form
+                // `serve` prints, so the two can be compared number
+                // for number at the layer where they first differ.
+                if trace_layers && step + 1 == tokens.len() {
+                    d.sync().unwrap();
+                    let hv: Vec<u16> = x.download(dm.min(256)).unwrap();
+                    let r: f32 = (hv.iter().map(|&v| {
+                        let f = half_to_f32(v);
+                        f * f
+                    }).sum::<f32>() / hv.len() as f32).sqrt();
+                    eprintln!("    L{li} residual rms: {r:.6}");
+                }
             }
 
             let mut fno = final_norm;

@@ -371,6 +371,7 @@ fn streaming_a_split_character() {
     b.extend_from_slice(TOK_MAGIC);
     b.extend_from_slice(&TOK_VERSION.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes()); // ByteLevel
+    b.extend_from_slice(&0u32.to_le_bytes()); // no prefix
     b.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes()); // merges
     b.extend_from_slice(&0u32.to_le_bytes()); // specials
@@ -440,6 +441,7 @@ fn sentencepiece_decodes_by_its_own_rules() {
     b.extend_from_slice(TOK_MAGIC);
     b.extend_from_slice(&TOK_VERSION.to_le_bytes());
     b.extend_from_slice(&1u32.to_le_bytes()); // SentencePiece
+    b.extend_from_slice(&0u32.to_le_bytes()); // no prefix
     b.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
@@ -461,5 +463,62 @@ fn sentencepiece_decodes_by_its_own_rules() {
     assert!(
         wrong.decode(&[0, 1, 2, 3]).contains('\u{2581}'),
         "byte-level rules leave U+2581 in the text"
+    );
+}
+
+/// The post-processor's prefix must reach every encode.
+///
+/// Gemma and Llama prepend a BOS to every sequence. Dropping it does
+/// not produce an obvious failure: the ids are all valid and decode
+/// cleanly, and the model runs at full speed. It simply generates
+/// degenerate text, which reads as a broken model or a broken
+/// quantiser rather than a missing token.
+#[test]
+fn encode_carries_the_post_processor_prefix() {
+    use crate::tokenizer::{Tokenizer, TOK_MAGIC, TOK_VERSION};
+
+    // bpe always starts from single characters and merges upward, so
+    // the toy carries the characters and the merges that build the
+    // word, exactly as a real vocabulary does.
+    let vocab: Vec<Vec<u8>> = vec![
+        b"<bos>".to_vec(),                // 0
+        "\u{2581}".as_bytes().to_vec(),   // 1
+        b"h".to_vec(),                    // 2
+        b"i".to_vec(),                    // 3
+        "\u{2581}h".as_bytes().to_vec(),  // 4 = 1 + 2
+        "\u{2581}hi".as_bytes().to_vec(), // 5 = 4 + 3
+    ];
+    let merges: [(u32, u32); 2] = [(1, 2), (4, 3)];
+    let build = |prefix: &[u32]| {
+        let mut b = Vec::new();
+        b.extend_from_slice(TOK_MAGIC);
+        b.extend_from_slice(&TOK_VERSION.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes()); // SentencePiece
+        b.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+        for id in prefix {
+            b.extend_from_slice(&id.to_le_bytes());
+        }
+        b.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(merges.len() as u32).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for v in &vocab {
+            b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            b.extend_from_slice(v);
+        }
+        for (l, r) in &merges {
+            b.extend_from_slice(&l.to_le_bytes());
+            b.extend_from_slice(&r.to_le_bytes());
+        }
+        Tokenizer::from_bytes(&b).expect("tokenizer")
+    };
+
+    let with = build(&[0]);
+    let without = build(&[]);
+    assert_eq!(with.encode("hi"), vec![0, 5], "BOS leads the sequence");
+    assert_eq!(without.encode("hi"), vec![5], "no prefix, no BOS");
+    assert_eq!(
+        with.encode("hi").len(),
+        without.encode("hi").len() + 1,
+        "the prefix is the only difference"
     );
 }

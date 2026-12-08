@@ -4956,3 +4956,87 @@ One diagnostic cost worth recording. A stale v1 artifact reported
 `serving HTTP needs a tokenizer in the artifact`, because the loader
 discarded the parse error with `.ok()`. The section was there; it was a
 version mismatch. It now says `tokenizer v1, this build speaks v2`.
+
+## Gemma 2 serves: four bugs between a correct engine and a correct reply
+
+`serve` refused Gemma with "use `run`". Removing that refusal needed a
+batched `norm_then_accum` and the pre/post-feedforward norm offsets --
+and then exposed three more, each of which produced output that looked
+like a broken model.
+
+**The pre-attention norm ignored `(1+w)`.** Gemma stores norm weights
+as `w - 1`. `serve` passed a hardcoded zero for `offset_one` at the
+pre-attention and final norms, so all 26 layers normalised by the wrong
+weight. Garbage from the first token.
+
+**The dense FFN ran SiLU.** `run` reads GeLU-vs-SiLU from the tape;
+`serve` hardcoded `gelu = 0`. Output became individually plausible
+tokens and collectively degenerate text.
+
+**The encoder dropped the BOS.** Gemma's post-processor prepends
+`<bos>`, which our encoder did not. The ids were all valid and decoded
+cleanly; the model simply generated badly. The artifact now carries the
+post-processor's prefix (ZTOK v3).
+
+**`</s>` became a stop token.** Gemma declares `</s>` at id 213 with
+`"special": false` -- an added token that is ordinary text. The
+compiler stored every added token as special, so a common piece of text
+ended every generation and chat replies came back empty.
+
+Two more came out of the same work:
+
+- Special tokens were matched *after* SentencePiece normalisation, so
+  `<end_of_turn>` became `▁<end_of_turn>`, which is in no
+  vocabulary: one id turned into seven pieces and the chat template
+  stopped working. Specials are now matched on the raw text, and the
+  normaliser's U+2581 is prepended per segment rather than once.
+- `stop_ids` probed for special tokens by calling `encode` and
+  accepting a single id. Once encode prepended the BOS, every name came
+  back as two ids, so every stop token was dropped. It now looks them
+  up directly.
+
+### How it was found
+
+Three fixes in a row were made by reading code, and each changed the
+output without landing it -- the same pattern that wasted time on
+`serve` before. What ended it was a measurement: the same per-layer
+residual RMS printed from both binaries, on byte-identical token ids.
+
+```
+            run        serve
+  L0     1.265737    1.265695
+  L1     0.861573    0.861385
+  L2     1.303185    1.303227
+```
+
+Agreement to four decimals is f16 rounding, which said the layer
+arithmetic was already right and moved the search to the tokenizer,
+where the remaining three bugs were.
+
+Comparing against `run` on the *same text* had been misleading, because
+`run` takes token ids and the HTTP path takes a string: the two were
+running different prompts. `serve --prompt` now accepts raw ids for
+exactly this reason.
+
+### Where it lands
+
+```
+run  , ids 2,714,6037,576,6081,603 -> 476,664,664,664,664,664,...
+serve, same ids                    -> 476,664,664,664,664,664,...
+```
+
+Byte-identical. This prompt is degenerate on gemma-2-2b at 4-bit in
+both paths, which is the model, not the engine -- `run` was the
+reference all along. Under Gemma's own chat template the same artifact
+answers in grammatical English:
+
+```
+'You are the best answer to the question, "What is the question?'
+```
+
+Weak, but varied and responsive: a 2B model at 4-bit, not a broken
+kernel.
+
+The chat template is now chosen from the model's own vocabulary --
+`<start_of_turn>` means Gemma's format, `<|im_start|>` means ChatML --
+rather than written as ChatML for every model.
