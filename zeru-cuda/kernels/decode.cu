@@ -259,6 +259,241 @@ extern "C" __global__ void argmax_batch(
     if (tid == 0) out[seq] = si[0];
 }
 
+// Sample one token per sequence: temperature, then top-k, then top-p.
+//
+// One block per sequence, so the whole thing stays in shared memory and
+// the host never sees the distribution. Three properties are worth
+// stating because they are what make this safe to turn on by default:
+//
+//   - temperature <= 0 takes the argmax path, bit for bit. Greedy
+//     decoding is not "temperature 0.0001"; it is a different branch,
+//     so every output measured before sampling existed is unchanged.
+//   - the softmax subtracts the max before exponentiating, so a logit
+//     of 30 (Gemma's cap) does not overflow to inf.
+//   - the random draw is compared against a running sum in the SAME
+//     order every time, so one seed gives one answer.
+//
+// top_k is applied by finding the k-th largest value and treating it
+// as a floor; top_p by walking the sorted mass. Sorting a 256k
+// vocabulary per token would cost more than the matvec, so top-p uses
+// an iterative threshold search instead: 24 bisection steps on the
+// logit value, each a block-wide reduction, which is enough to land
+// the cumulative mass within a few 1e-7 of the target.
+extern "C" __global__ void sample_batch(
+    const float* __restrict__ logits, unsigned int n,
+    unsigned int* __restrict__ out, unsigned int batch,
+    float temperature, unsigned int top_k, float top_p,
+    const float* __restrict__ uniform)
+{
+    const unsigned int seq = blockIdx.x;
+    if (seq >= batch) return;
+    const float* ls = logits + (size_t)seq * n;
+    const unsigned int tid = threadIdx.x, t = blockDim.x;
+
+    __shared__ float sv[1024];
+    __shared__ unsigned int si[1024];
+    __shared__ float shared_max;
+    __shared__ float shared_min;
+    // Every bisection step below branches on a block-wide reduction.
+    // Reading sv[0] directly is not enough: only thread 0 is
+    // guaranteed to see the final value, so the other threads can take
+    // the other branch, compute a different midpoint, and reduce a
+    // mixture of two thresholds. The result is a cut that depends on
+    // scheduling -- which looks exactly like the parameter being
+    // ignored. Broadcasting through one cell keeps the block in step.
+    __shared__ float shared_reduced;
+    __shared__ float shared_sum;
+    __shared__ float shared_cut;
+
+    // --- the maximum, which both branches need -------------------------
+    float best = -INFINITY;
+    unsigned int arg = 0;
+    for (unsigned int i = tid; i < n; i += t) {
+        if (ls[i] > best) { best = ls[i]; arg = i; }
+    }
+    sv[tid] = best; si[tid] = arg;
+    __syncthreads();
+    for (unsigned int s = t >> 1; s > 0; s >>= 1) {
+        if (tid < s && sv[tid + s] > sv[tid]) {
+            sv[tid] = sv[tid + s];
+            si[tid] = si[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) { shared_max = sv[0]; }
+    __syncthreads();
+
+    // Greedy: the exact argmax path, taken before any sampling work,
+    // so nothing measured before sampling existed moves.
+    if (temperature <= 0.0f) {
+        if (tid == 0) out[seq] = si[0];
+        return;
+    }
+
+    // The minimum, which brackets both bisections below. Starting them
+    // at -1e30 instead makes every midpoint fall below every logit, so
+    // the search never reaches the scale the data actually lives on
+    // and the floor admits the whole vocabulary.
+    float lowest = INFINITY;
+    for (unsigned int i = tid; i < n; i += t)
+        if (ls[i] < lowest) lowest = ls[i];
+    sv[tid] = lowest;
+    __syncthreads();
+    for (unsigned int s = t >> 1; s > 0; s >>= 1) {
+        if (tid < s && sv[tid + s] < sv[tid]) sv[tid] = sv[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) shared_min = sv[0];
+    __syncthreads();
+    const float minv = shared_min;
+
+    const float maxv = shared_max;
+    const float inv_t = 1.0f / temperature;
+
+    // --- a floor on the logit, from top_k ------------------------------
+    // Bisect on the logit VALUE, bracketed by the data's own range, so
+    // no sort of a 150k vocabulary is needed. The set can exceed
+    // top_k when logits tie: a value threshold cannot split equal
+    // values, and admitting the whole tie is the honest behaviour.
+    // The data's own minimum, not -INFINITY: this value also brackets
+    // the top_p bisection below, and a midpoint of (-inf + maxv)/2 is
+    // -inf, so the search would never move off its start.
+    float floor_logit = minv;
+    if (top_k > 0 && top_k < n) {
+        // A higher threshold admits fewer entries, so count(x) is
+        // monotonically decreasing in x. Find the highest threshold
+        // whose surviving set still has at least top_k members, and
+        // keep that set.
+        //
+        // `keep` holds the best threshold found so far, so the loop
+        // never ends on a bound it did not actually evaluate --
+        // converging on a bare bisection endpoint is how this first
+        // shipped admitting the whole vocabulary.
+        float lo = minv, hi = maxv, keep = minv;
+        for (int it = 0; it < 24; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            unsigned int cnt = 0;
+            for (unsigned int i = tid; i < n; i += t)
+                if (ls[i] >= mid) ++cnt;
+            sv[tid] = (float)cnt;
+            __syncthreads();
+            for (unsigned int s = t >> 1; s > 0; s >>= 1) {
+                if (tid < s) sv[tid] += sv[tid + s];
+                __syncthreads();
+            }
+            if (tid == 0) shared_reduced = sv[0];
+            __syncthreads();
+            const unsigned int total = (unsigned int)shared_reduced;
+            __syncthreads();
+            if (total >= top_k) {
+                // Still enough candidates: this threshold is viable,
+                // and a higher one may also be.
+                keep = mid;
+                lo = mid;
+            } else {
+                // Too few: the threshold is too high.
+                hi = mid;
+            }
+        }
+        floor_logit = keep;
+    }
+
+    // --- the normalising sum over the surviving set --------------------
+    float part = 0.0f;
+    for (unsigned int i = tid; i < n; i += t) {
+        if (ls[i] >= floor_logit)
+            part += __expf((ls[i] - maxv) * inv_t);
+    }
+    sv[tid] = part;
+    __syncthreads();
+    for (unsigned int s = t >> 1; s > 0; s >>= 1) {
+        if (tid < s) sv[tid] += sv[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) shared_sum = sv[0];
+    __syncthreads();
+    const float total_sum = shared_sum;
+
+    // --- a second floor, from top_p ------------------------------------
+    // Bisect again, this time until the mass above the cut first
+    // reaches top_p. Keeping the smallest set that covers p is what
+    // nucleus sampling asks for.
+    float cut = floor_logit;
+    if (top_p > 0.0f && top_p < 1.0f && total_sum > 0.0f) {
+        // Mass above a threshold also decreases as the threshold
+        // rises. Keep the highest threshold whose set still covers
+        // top_p -- the smallest nucleus that reaches p. `keep` records
+        // an evaluated threshold for the same reason as above.
+        float lo = floor_logit, hi = maxv, keep = floor_logit;
+        for (int it = 0; it < 24; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            float m = 0.0f;
+            for (unsigned int i = tid; i < n; i += t)
+                if (ls[i] >= mid) m += __expf((ls[i] - maxv) * inv_t);
+            sv[tid] = m;
+            __syncthreads();
+            for (unsigned int s = t >> 1; s > 0; s >>= 1) {
+                if (tid < s) sv[tid] += sv[tid + s];
+                __syncthreads();
+            }
+            if (tid == 0) shared_reduced = sv[0];
+            __syncthreads();
+            const float mass = shared_reduced / total_sum;
+            __syncthreads();
+            if (mass >= top_p) {
+                keep = mid;
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        cut = keep;
+        // The single most likely token always survives, whatever p is.
+        if (cut > maxv) cut = maxv;
+    }
+    if (tid == 0) shared_cut = cut;
+    __syncthreads();
+    const float use_cut = shared_cut;
+
+    // --- the mass of the final set -------------------------------------
+    part = 0.0f;
+    for (unsigned int i = tid; i < n; i += t) {
+        if (ls[i] >= use_cut)
+            part += __expf((ls[i] - maxv) * inv_t);
+    }
+    sv[tid] = part;
+    __syncthreads();
+    for (unsigned int s = t >> 1; s > 0; s >>= 1) {
+        if (tid < s) sv[tid] += sv[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) shared_sum = sv[0];
+    __syncthreads();
+    const float norm = shared_sum;
+    if (norm <= 0.0f) {
+        // Every candidate underflowed. Greedy is the right answer and
+        // the only safe one.
+        if (tid == 0) out[seq] = si[0];
+        return;
+    }
+
+    // --- the draw ------------------------------------------------------
+    // Walked by one thread over a fixed order, so a seed reproduces.
+    // The scan is serial but runs once per token over the surviving
+    // set, against a matvec that reads the whole weight matrix.
+    if (tid == 0) {
+        const float target = uniform[seq] * norm;
+        float acc = 0.0f;
+        unsigned int chosen = si[0];
+        for (unsigned int i = 0; i < n; ++i) {
+            if (ls[i] < use_cut) continue;
+            acc += __expf((ls[i] - maxv) * inv_t);
+            if (acc >= target) { chosen = i; break; }
+        }
+        out[seq] = chosen;
+    }
+}
+
 extern "C" __global__ void rope_inplace(
     __half* __restrict__ x, unsigned int n_heads, unsigned int head_dim,
     const unsigned int* __restrict__ pos_ptr, float theta)

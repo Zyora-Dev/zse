@@ -93,6 +93,16 @@ struct Layer {
     post_ffn: u64,
 }
 
+/// Do every sequence in the batch want the same sampling settings?
+///
+/// The usual answer is yes -- one client, or several using the
+/// defaults -- and that case gets a single launch. A mixed batch falls
+/// back to one launch per sequence rather than applying one request's
+/// temperature to another's logits.
+fn all_same(v: &[zeru_cuda::http::Sampling]) -> bool {
+    v.windows(2).all(|w| w[0] == w[1])
+}
+
 /// f16 bits to f32, for the trace only.
 fn half_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
@@ -347,6 +357,7 @@ fn main() {
     let f_rope = mdec.function("rope_batch").unwrap();
     let f_router = mdec.function("router_topk_batch").unwrap();
     let f_argmax = mdec.function("argmax_batch").unwrap();
+    let f_sample = mdec.function("sample_batch").unwrap();
 
     // --- buffers, all width-strided -------------------------------------
     let b = width;
@@ -382,6 +393,10 @@ fn main() {
     let logits_h = d.alloc(b * vocab * 2).unwrap();
     let logits = d.alloc(b * vocab * 4).unwrap();
     let out_tok = d.alloc(b * 4).unwrap();
+    // One uniform draw per sequence per step. Generated on the host so
+    // a seed reproduces exactly, which a device-side RNG keyed by
+    // launch order would not.
+    let d_uniform = d.alloc(b * 4).unwrap();
     let d_tokens = d.alloc(b * 4).unwrap();
     let d_pos = d.alloc(b * 4).unwrap();
     let d_lens = d.alloc(b * 4).unwrap();
@@ -493,6 +508,10 @@ fn main() {
                 max_tokens: per_seq,
                 stop: Vec::new(),
                 reply: None,
+                // The benchmark path stays greedy, so its numbers stay
+                // comparable with every measurement taken before
+                // sampling existed.
+                sampling: zeru_cuda::http::Sampling::default(),
             });
         }
     }
@@ -526,6 +545,14 @@ fn main() {
     let mut pending: std::collections::VecDeque<Request> =
         std::collections::VecDeque::new();
     let mut reply: std::collections::HashMap<u64, std::sync::mpsc::Sender<zeru_cuda::http::Event>> =
+        std::collections::HashMap::new();
+    // Sampling is per request, and a batch mixes requests. Keyed by
+    // sequence id like every other per-sequence map, because a slot is
+    // reused the moment its sequence retires.
+    let mut sampling: std::collections::HashMap<u64, zeru_cuda::http::Sampling> =
+        std::collections::HashMap::new();
+    // One u64 of state per sequence, advanced per token.
+    let mut rng_state: std::collections::HashMap<u64, u64> =
         std::collections::HashMap::new();
     let mut stop_at: std::collections::HashMap<u64, Vec<u32>> =
         std::collections::HashMap::new();
@@ -562,6 +589,18 @@ fn main() {
                         reply.insert(id, tx);
                     }
                     stop_at.insert(id, r.stop);
+                    // A seeded request reproduces; an unseeded one is
+                    // mixed with the id and the clock so two
+                    // concurrent requests never share a stream.
+                    let seed = r.sampling.seed.unwrap_or_else(|| {
+                        let t = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        t ^ id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    });
+                    rng_state.insert(id, seed | 1);
+                    sampling.insert(id, r.sampling);
                 }
                 // Out of pages: leave it queued for the next step.
                 // That is back-pressure, not an error.
@@ -936,11 +975,71 @@ fn main() {
                     .unwrap();
             }
             
-            f_argmax
-                .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
-                    logits.ptr_arg(), arg(&mut vs), out_tok.ptr_arg(), arg(&mut nb),
-                ])
-                .unwrap();
+            // A batch mixes requests, so it can mix greedy and
+            // sampled ones. The kernel decides per block from the
+            // temperature it is given -- but temperature is a scalar
+            // argument, so sequences that disagree are launched in
+            // separate passes rather than silently given one
+            // another's settings.
+            let ids_now: Vec<u64> = sched.seqs().iter().map(|q| q.id).collect();
+            let settings: Vec<zeru_cuda::http::Sampling> = ids_now
+                .iter()
+                .map(|q| sampling.get(q).copied().unwrap_or_default())
+                .collect();
+            let uniform = all_same(&settings);
+
+            if uniform && settings.first().map(|c| c.temperature) == Some(0.0) {
+                // The whole batch is greedy: the original kernel, so
+                // the common path keeps its exact behaviour.
+                f_argmax
+                    .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
+                        logits.ptr_arg(), arg(&mut vs), out_tok.ptr_arg(), arg(&mut nb),
+                    ])
+                    .unwrap();
+            } else {
+                // Advance each sequence's stream by one draw. xorshift64*,
+                // which is tiny, has a long period, and reproduces from a
+                // seed -- the properties sampling actually needs.
+                let mut draws: Vec<f32> = Vec::with_capacity(n);
+                for q in &ids_now {
+                    let st = rng_state.entry(*q).or_insert(0x2545_f491_4f6c_dd1d);
+                    let mut z = *st;
+                    z ^= z >> 12;
+                    z ^= z << 25;
+                    z ^= z >> 27;
+                    *st = z;
+                    let bits = z.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40; // 24 bits
+                    draws.push(bits as f32 / 16_777_216.0);
+                }
+                d.copy_in(&d_uniform, &draws).unwrap();
+
+                if uniform {
+                    let c = settings[0];
+                    let (mut tmp, mut tk, mut tp) = (c.temperature, c.top_k, c.top_p);
+                    f_sample
+                        .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
+                            logits.ptr_arg(), arg(&mut vs), out_tok.ptr_arg(),
+                            arg(&mut nb), arg(&mut tmp), arg(&mut tk), arg(&mut tp),
+                            d_uniform.ptr_arg(),
+                        ])
+                        .unwrap();
+                } else {
+                    // Mixed settings: one launch per sequence, each
+                    // writing its own slot. Rare, and correct.
+                    for (i, c) in settings.iter().enumerate() {
+                        let (mut tmp, mut tk, mut tp) = (c.temperature, c.top_k, c.top_p);
+                        let mut one = 1u32;
+                        f_sample
+                            .launch((1, 1, 1), (1024, 1, 1), 0, &mut [
+                                logits.sub_arg(i * vocab * 4), arg(&mut vs),
+                                out_tok.sub_arg(i * 4), arg(&mut one),
+                                arg(&mut tmp), arg(&mut tk), arg(&mut tp),
+                                d_uniform.sub_arg(i * 4),
+                            ])
+                            .unwrap();
+                    }
+                }
+            }
         }
 
         let toks: Vec<u32> = out_tok.download(n).unwrap();
@@ -987,6 +1086,8 @@ fn main() {
                 let _ = tx.send(zeru_cuda::http::Event::Done);
             }
             stop_at.remove(&id);
+            sampling.remove(&id);
+            rng_state.remove(&id);
             produced.push((id, toks));
         }
     }

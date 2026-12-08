@@ -30,6 +30,55 @@ pub struct Request {
     pub stop: Vec<u32>,
     /// Where the generated tokens go. None for fire-and-forget.
     pub reply: Option<Sender<Event>>,
+    /// How to pick a token from the logits.
+    pub sampling: Sampling,
+}
+
+/// How a token is drawn from the distribution.
+///
+/// The default is greedy, which is what this engine did before
+/// sampling existed: `temperature: 0.0` takes a separate kernel branch
+/// rather than a very small divisor, so existing outputs are unchanged
+/// bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    /// None draws fresh randomness per token; Some makes a run
+    /// reproducible.
+    pub seed: Option<u64>,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Sampling {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: None,
+        }
+    }
+}
+
+impl Sampling {
+    /// Read the OpenAI sampling fields from a request body.
+    pub fn from_body(body: &str) -> Sampling {
+        let d = Sampling::default();
+        Sampling {
+            // OpenAI's range is 0..2, and the kernel treats anything
+            // <= 0 as greedy, so clamping only rejects values that
+            // would be meaningless anyway.
+            temperature: json_f32(body, "temperature")
+                .map(|t| t.clamp(0.0, 2.0))
+                .unwrap_or(d.temperature),
+            top_k: json_usize(body, "top_k").unwrap_or(0) as u32,
+            top_p: json_f32(body, "top_p")
+                .map(|p| p.clamp(0.0, 1.0))
+                .unwrap_or(d.top_p),
+            seed: json_usize(body, "seed").map(|s| s as u64),
+        }
+    }
 }
 
 /// One thing the engine has to say about a sequence.
@@ -172,6 +221,20 @@ pub fn json_usize(body: &str, key: &str) -> Option<usize> {
     let c = rest.find(':')? + 1;
     let tail = rest[c..].trim_start();
     let end = tail.find(|ch: char| !ch.is_ascii_digit())?;
+    tail[..end].parse().ok()
+}
+
+/// A JSON number as f32. `json_usize` stops at the decimal point, so
+/// "temperature": 0.8 would read as 0 and silently mean greedy.
+pub fn json_f32(body: &str, key: &str) -> Option<f32> {
+    let pat = format!("\"{key}\"");
+    let k = body.find(&pat)?;
+    let rest = &body[k + pat.len()..];
+    let c = rest.find(':')? + 1;
+    let tail = rest[c..].trim_start();
+    let end = tail
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.' && ch != '-' && ch != 'e' && ch != 'E')
+        .unwrap_or(tail.len());
     tail[..end].parse().ok()
 }
 
@@ -323,6 +386,7 @@ fn handle(stream: &mut TcpStream, req: &Http, s: &Serving) {
                     max_tokens,
                     stop: s.stop.clone(),
                     reply: Some(tx),
+                    sampling: Sampling::from_body(&req.body),
                 })
                 .is_err()
             {
@@ -464,5 +528,61 @@ Connection: close\r\n\r\n"
             "application/json",
             "{\"error\":{\"message\":\"no such endpoint\",\"type\":\"invalid_request_error\"}}",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fractional temperature must not read as zero.
+    ///
+    /// `json_usize` stops at the first non-digit, so it returns 0 for
+    /// "0.8" -- and 0 means greedy. A client asking for temperature
+    /// 0.8 would get deterministic output with no error, which is the
+    /// worst kind of wrong: silent, and indistinguishable from the
+    /// model simply being confident.
+    #[test]
+    fn fractional_sampling_parameters_survive() {
+        let b = r#"{"prompt":"x","max_tokens":10,"temperature":0.8,"top_p":0.95}"#;
+        assert_eq!(json_f32(b, "temperature"), Some(0.8));
+        assert_eq!(json_f32(b, "top_p"), Some(0.95));
+        // The integer parser is why this test exists.
+        assert_eq!(json_usize(b, "temperature"), Some(0));
+    }
+
+    /// Defaults are greedy, so an unadorned request behaves exactly as
+    /// it did before sampling existed.
+    #[test]
+    fn the_default_is_greedy() {
+        let d = Sampling::default();
+        assert_eq!(d.temperature, 0.0, "0.0 takes the argmax branch");
+        assert_eq!(d.top_k, 0, "0 means unrestricted");
+        assert_eq!(d.top_p, 1.0, "1.0 means the whole distribution");
+        assert_eq!(d.seed, None);
+        assert_eq!(Sampling::from_body(r#"{"prompt":"x"}"#), d);
+    }
+
+    /// Out-of-range values are clamped rather than passed through.
+    #[test]
+    fn sampling_parameters_are_clamped() {
+        let hot = Sampling::from_body(r#"{"temperature":99.0,"top_p":5.0}"#);
+        assert_eq!(hot.temperature, 2.0, "OpenAI's ceiling");
+        assert_eq!(hot.top_p, 1.0);
+        let cold = Sampling::from_body(r#"{"temperature":-3.0,"top_p":-1.0}"#);
+        assert_eq!(cold.temperature, 0.0, "negative means greedy, not inverted");
+        assert_eq!(cold.top_p, 0.0);
+    }
+
+    /// Every field is read, and one key does not capture another's
+    /// value: "top_k" and "top_p" differ by one character.
+    #[test]
+    fn every_field_is_read_independently() {
+        let b = r#"{"temperature":1.5,"top_k":40,"top_p":0.92,"seed":1234}"#;
+        let s = Sampling::from_body(b);
+        assert_eq!(s.temperature, 1.5);
+        assert_eq!(s.top_k, 40);
+        assert_eq!(s.top_p, 0.92);
+        assert_eq!(s.seed, Some(1234));
     }
 }

@@ -5079,3 +5079,91 @@ throughout -- they build their own sections with the current writer, so
 writer and parser agreed and the version word never mattered. Only
 running real artifacts written by an older binary exposed it, which is
 the case a self-consistent test suite structurally cannot reach.
+
+## Sampling: temperature, top-k, top-p
+
+`serve` loaded `argmax_batch` and nothing else, and the HTTP layer
+silently ignored `temperature`, `top_p`, `top_k` and `seed`. A client
+asking for temperature 0.8 got greedy decoding and no error -- the
+worst kind of wrong, since it is indistinguishable from a confident
+model.
+
+`sample_batch` is one block per sequence: softmax with the max
+subtracted (so Gemma's capped logits of 30 do not overflow), a top-k
+floor, a top-p nucleus, then a draw against a running sum.
+
+Greedy is a **separate branch**, taken before any sampling work, so it
+is bit-for-bit the old kernel:
+
+```
+run   785,6722,315,9625,374 -> 7218,311,279,6722,315,32961,389,862,...
+serve same ids              -> 7218,311,279,6722,315,32961,389,862,...
+```
+
+What the parameters do, measured:
+
+```
+greedy           ' moving to the capital of Belgium on their 10'
+T=0.0            ' moving to the capital of Belgium on their 10'
+T=1.0 top_k=1    ' moving to the capital of Belgium on their 10'
+T=2.0 top_k=1    ' moving to the capital of Belgium on their 10'
+T=1.5 top_p=.001 ' moving to the capital of Belgium on their 10'
+T=1.0 top_p=0.5  ' the capital of France.\nDoes it follow that the Big'
+T=1.0 top_p=0.9  ' in the form of a lowercase French word starting with $'
+T=1.0 top_p=1.0  ' in the form of a pyramid when the surface of the'
+seed 42 (twice)  identical, character for character
+```
+
+`top_k=1` is greedy at any temperature, which is the property that
+says the cut is real: one candidate leaves nothing to sample.
+
+### Cost
+
+```
+greedy            185 ms per 64-token request
+T=1.0             371 ms
+T=1.0 top_k=50    274 ms
+T=1.0 top_p=0.9   278 ms
+both              337 ms
+```
+
+1.5--2x greedy. Plain `T=1.0` is the worst case because no cut narrows
+the set, so the serial scan walks all 151936 entries. Narrowing first
+costs less than not narrowing.
+
+### Three bugs, and what finding them cost
+
+Sorting a 151936-entry vocabulary per token would cost more than the
+matvec, so both cuts bisect on the logit *value* instead. Three
+mistakes in that, each of which looked exactly like "the parameter is
+ignored":
+
+1. **Inverted bisection.** `count(x)` falls as `x` rises; the loop
+   moved the bound the wrong way and converged on the permissive end.
+2. **A bracket outside the data.** `lo` started at `-1e30`, so every
+   midpoint sat below every logit: 24 halvings of a 1e30 range never
+   reach the scale the data lives on. Bracketing by the batch's own
+   minimum fixed it -- and the same `-INFINITY` start was still
+   feeding the top-p bracket after the top-k fix, which is why top-p
+   went on doing nothing for another round.
+3. **A read of `sv[0]` without a broadcast.** Only thread 0 is
+   guaranteed to see a completed reduction. The other threads branched
+   on a partial sum, computed a different midpoint, and the next
+   reduction mixed two thresholds -- a cut that depended on scheduling.
+
+The first two were found by lifting the bisection into eight lines of
+Python and printing the survivor count:
+
+```
+  top_k=1   floor=-5.96e22  survivors=124
+  top_k=50  floor=-5.96e22  survivors=124
+```
+
+124 of 124 at every k, on the host, with no GPU involved. Reading the
+kernel had already produced two wrong diagnoses; the toy answered in
+one run.
+
+A value-based cut cannot split ties, so a tied group is admitted
+whole: `top_k=5` over twenty logits equal at 0.0 keeps 24, not 5. That
+is a property of the method, not a defect, and it is in the kernel's
+comment.
