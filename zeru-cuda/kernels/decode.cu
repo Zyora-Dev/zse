@@ -279,7 +279,16 @@ extern "C" __global__ void argmax_batch(
 // an iterative threshold search instead: 24 bisection steps on the
 // logit value, each a block-wide reduction, which is enough to land
 // the cumulative mass within a few 1e-7 of the target.
-extern "C" __global__ void sample_batch(
+// Sampling with per-slot parameters read from device memory.
+//
+// `sample_batch` takes temperature, top_k and top_p as scalar
+// arguments, which a captured graph bakes in -- so a graph built for
+// one request would silently apply that request's settings to the
+// next. Reading them per slot from a device buffer makes the whole
+// step capturable: the host writes the buffer, the graph reads it.
+//
+// Layout per slot: [temperature, top_k (as float), top_p].
+__device__ void sample_body(
     const float* __restrict__ logits, unsigned int n,
     unsigned int* __restrict__ out, unsigned int batch,
     float temperature, unsigned int top_k, float top_p,
@@ -493,6 +502,34 @@ extern "C" __global__ void sample_batch(
         out[seq] = chosen;
     }
 }
+
+// Scalar-argument form, for uncaptured launches.
+extern "C" __global__ void sample_batch(
+    const float* __restrict__ logits, unsigned int n,
+    unsigned int* __restrict__ out, unsigned int batch,
+    float temperature, unsigned int top_k, float top_p,
+    const float* __restrict__ uniform)
+{
+    sample_body(logits, n, out, batch, temperature, top_k, top_p, uniform);
+}
+
+// Device-parameter form, for a captured graph. Each slot reads its own
+// settings, so one graph serves every request.
+extern "C" __global__ void sample_batch_dev(
+    const float* __restrict__ logits, unsigned int n,
+    unsigned int* __restrict__ out, unsigned int batch,
+    const float* __restrict__ params,
+    const float* __restrict__ uniform)
+{
+    const unsigned int seq = blockIdx.x;
+    if (seq >= batch) return;
+    const float t = params[seq * 3 + 0];
+    const unsigned int k = (unsigned int)params[seq * 3 + 1];
+    const float p = params[seq * 3 + 2];
+    // One block per slot either way; sample_body indexes by blockIdx.x.
+    sample_body(logits, n, out, batch, t, k, p, uniform);
+}
+
 
 extern "C" __global__ void rope_inplace(
     __half* __restrict__ x, unsigned int n_heads, unsigned int head_dim,
@@ -853,6 +890,39 @@ extern "C" __global__ void argmax_kernel(
 //
 // Closes the loop on device: without this the host would have to download
 // the token and upload it again each step, which defeats graph replay.
+// Advance every slot on device, so a captured graph needs no host
+// round trip between tokens.
+//
+// This is what makes CUDA graphs pay. A graph bakes in argument
+// VALUES, so anything the host rewrites per step -- the token to feed,
+// the position, the length -- has to live in device memory and be
+// updated by a kernel instead. `advance_step` does that for one
+// sequence; this does it for a batch, and also picks prompt token
+// versus prediction per slot, which is the choice the host loop used
+// to make.
+//
+// `prompt_len[i]` is how many prompt tokens slot i has; `prompt[i*
+// stride + k]` is its k-th. A slot past its prompt feeds `next_tok`,
+// the sampler's output for that slot.
+extern "C" __global__ void advance_batch(
+    const unsigned int* __restrict__ next_tok,
+    unsigned int* __restrict__ token,
+    unsigned int* __restrict__ pos,
+    unsigned int* __restrict__ seq_len,
+    const unsigned int* __restrict__ prompt,
+    const unsigned int* __restrict__ prompt_len,
+    unsigned int stride,
+    unsigned int batch)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch) return;
+    const unsigned int np = pos[i] + 1;
+    pos[i] = np;
+    seq_len[i] = np + 1;
+    token[i] = (np < prompt_len[i]) ? prompt[(size_t)i * stride + np]
+                                    : next_tok[i];
+}
+
 extern "C" __global__ void advance_step(
     const unsigned int* __restrict__ next_tok,
     unsigned int* __restrict__ token,

@@ -358,6 +358,8 @@ fn main() {
     let f_router = mdec.function("router_topk_batch").unwrap();
     let f_argmax = mdec.function("argmax_batch").unwrap();
     let f_sample = mdec.function("sample_batch").unwrap();
+    let f_sample_dev = mdec.function("sample_batch_dev").unwrap();
+    let f_advance = mdec.function("advance_batch").unwrap();
 
     // --- buffers, all width-strided -------------------------------------
     let b = width;
@@ -424,6 +426,14 @@ fn main() {
     // a seed reproduces exactly, which a device-side RNG keyed by
     // launch order would not.
     let d_uniform = d.alloc(b * 4).unwrap();
+    // Per-slot sampling settings, read by the captured sampler:
+    // [temperature, top_k, top_p] x batch.
+    let d_params = d.alloc(b * 3 * 4).unwrap();
+    // Each slot's prompt, so `advance_batch` can choose prompt token
+    // versus prediction on device rather than the host doing it.
+    let prompt_stride = 2048usize;
+    let d_prompt = d.alloc(b * prompt_stride * 4).unwrap();
+    let d_prompt_len = d.alloc(b * 4).unwrap();
     let d_tokens = d.alloc(b * 4).unwrap();
     let d_pos = d.alloc(b * 4).unwrap();
     let d_lens = d.alloc(b * 4).unwrap();
@@ -581,6 +591,7 @@ fn main() {
 
     let t0 = std::time::Instant::now();
     let mut steps = 0usize;
+    let mut dl_us = 0.0f64;
     let total_seqs = b * 2; // admit twice the width, so slots recycle
     drop(tx); // the loop ends when every sender is gone
 
@@ -1019,22 +1030,24 @@ fn main() {
                     .unwrap();
             }
             
-            // A batch mixes requests, so it can mix greedy and
-            // sampled ones. The kernel decides per block from the
-            // temperature it is given -- but temperature is a scalar
-            // argument, so sequences that disagree are launched in
-            // separate passes rather than silently given one
-            // another's settings.
+            // Per-slot sampling settings in device memory.
+            //
+            // The kernel used to take temperature, top_k and top_p as
+            // scalar arguments, which forced a separate launch per
+            // sequence whenever a batch mixed settings -- and makes
+            // the step uncapturable, since a graph bakes scalar
+            // argument values in. Reading them per slot costs one
+            // small async upload and removes both problems.
             let mut nb = n as u32;
             let ids_now: Vec<u64> = sched.seqs().iter().map(|q| q.id).collect();
             let settings: Vec<zeru_cuda::http::Sampling> = ids_now
                 .iter()
                 .map(|q| sampling.get(q).copied().unwrap_or_default())
                 .collect();
-            let uniform = all_same(&settings);
+            let all_greedy = settings.iter().all(|c| c.temperature <= 0.0);
 
-            if uniform && settings.first().map(|c| c.temperature) == Some(0.0) {
-                // The whole batch is greedy: the original kernel, so
+            if all_greedy {
+                // Nothing to sample: the original argmax kernel, so
                 // the common path keeps its exact behaviour.
                 f_argmax
                     .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
@@ -1042,9 +1055,17 @@ fn main() {
                     ])
                     .unwrap();
             } else {
-                // Advance each sequence's stream by one draw. xorshift64*,
-                // which is tiny, has a long period, and reproduces from a
-                // seed -- the properties sampling actually needs.
+                let mut pv = vec![0.0f32; b * 3];
+                for (i, c) in settings.iter().enumerate() {
+                    pv[i * 3] = c.temperature;
+                    pv[i * 3 + 1] = c.top_k as f32;
+                    pv[i * 3 + 2] = c.top_p;
+                }
+                d.copy_in(&d_params, &pv).unwrap();
+
+                // Advance each sequence's stream by one draw.
+                // xorshift64*: tiny, long period, reproducible from a
+                // seed -- what sampling actually needs.
                 let mut draws: Vec<f32> = Vec::with_capacity(n);
                 for q in &ids_now {
                     let st = rng_state.entry(*q).or_insert(0x2545_f491_4f6c_dd1d);
@@ -1053,44 +1074,35 @@ fn main() {
                     z ^= z << 25;
                     z ^= z >> 27;
                     *st = z;
-                    let bits = z.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40; // 24 bits
+                    let bits = z.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40;
                     draws.push(bits as f32 / 16_777_216.0);
                 }
                 d.copy_in(&d_uniform, &draws).unwrap();
 
-                if uniform {
-                    let c = settings[0];
-                    let (mut tmp, mut tk, mut tp) = (c.temperature, c.top_k, c.top_p);
-                    f_sample
-                        .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
-                            logits.ptr_arg(), arg(&mut vs), out_tok.ptr_arg(),
-                            arg(&mut nb), arg(&mut tmp), arg(&mut tk), arg(&mut tp),
-                            d_uniform.ptr_arg(),
-                        ])
-                        .unwrap();
-                } else {
-                    // Mixed settings: one launch per sequence, each
-                    // writing its own slot. Rare, and correct.
-                    for (i, c) in settings.iter().enumerate() {
-                        let (mut tmp, mut tk, mut tp) = (c.temperature, c.top_k, c.top_p);
-                        let mut one = 1u32;
-                        f_sample
-                            .launch((1, 1, 1), (1024, 1, 1), 0, &mut [
-                                logits.sub_arg(i * vocab * 4), arg(&mut vs),
-                                out_tok.sub_arg(i * 4), arg(&mut one),
-                                arg(&mut tmp), arg(&mut tk), arg(&mut tp),
-                                d_uniform.sub_arg(i * 4),
-                            ])
-                            .unwrap();
-                    }
-                }
+                f_sample_dev
+                    .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
+                        logits.ptr_arg(), arg(&mut vs), out_tok.ptr_arg(),
+                        arg(&mut nb), d_params.ptr_arg(), d_uniform.ptr_arg(),
+                    ])
+                    .unwrap();
             }
         }
 
         lat.push(t_step.elapsed().as_secs_f64() * 1e6);
         steps += 1;
 
+        // How much of the step is the host waiting for the device?
+        // `download` is the only synchronisation point in the loop, so
+        // its duration is the stall a fully captured graph would
+        // remove. Measured before building one, because the last
+        // attempt assumed the answer and was wrong.
+        let t_dl = std::time::Instant::now();
         let toks: Vec<u32> = out_tok.download(n).unwrap();
+        dl_us += t_dl.elapsed().as_secs_f64() * 1e6;
+        // NOTE: this download is where the host waits for the whole
+        // step's kernels to finish, so its duration is GPU execution,
+        // not overhead. A graph removes submission cost, which is
+        // already overlapped -- it cannot remove this.
         let ids: Vec<u64> = sched.seqs().iter().map(|s| s.id).collect();
         // A sequence still writing its prompt feeds the next prompt
         // token and discards what it sampled; one that is done feeds
@@ -1142,6 +1154,11 @@ fn main() {
     let p = |q: f64| lat[((lat.len().saturating_sub(1)) as f64 * q) as usize];
 
     println!();
+    println!(
+        "  host wait   {:.0} us/step ({:.0}% of the step)",
+        dl_us / steps.max(1) as f64,
+        100.0 * dl_us / (dt * 1e6)
+    );
     println!("  sequences   {}", sched.stats.admitted);
     println!("  steps       {steps}");
     println!("  mean width  {:.2} of {b}", sched.stats.mean_width());
