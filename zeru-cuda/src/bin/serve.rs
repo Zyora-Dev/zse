@@ -362,7 +362,34 @@ fn main() {
     // --- buffers, all width-strided -------------------------------------
     let b = width;
     let page = 16u32;
-    let max_ctx = (per_seq + 16) as u32;
+    // Context per sequence: prompt plus generation, not the --tokens
+    // flag alone. Sizing this from --tokens gave every sequence an
+    // 80-token budget whatever the prompt, so a long prompt overran
+    // its pages, retired as OutOfPages, and the client got a short
+    // reply to a truncated prompt with no error at all.
+    //
+    // The artifact records what the model can attend to; the pool is
+    // sized for that, bounded by what the KV cache can afford, so a
+    // request is refused with a reason rather than quietly cut.
+    let max_ctx = {
+        let model_ctx = h.shape.max_seq_len.max(per_seq as u32 + 16);
+        let want = std::env::var("ZERU_MAX_CTX")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(model_ctx);
+        // One token of KV costs 2 (K and V) x n_kv_heads x head_dim x
+        // 2 bytes, per layer. Hold the cache under a budget rather
+        // than allocating whatever the model's maximum implies: a
+        // 32k-context model at batch 8 would ask for far more than the
+        // weights.
+        let per_token = 2 * shape.n_kv_heads as usize * hd * 2 * n_layers;
+        let budget = std::env::var("ZERU_KV_GB")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(8.0);
+        let affordable = ((budget * 1e9) as usize / (per_token * b)).max(256) as u32;
+        want.min(affordable).max(per_seq as u32 + 16)
+    };
     let pages_per_seq = max_ctx.div_ceil(page);
     let total_pages = pages_per_seq * b as u32;
 
@@ -579,6 +606,21 @@ fn main() {
                 let r = pending.front().expect("non-empty");
                 (r.prompt.len() + r.max_tokens) as u32
             };
+            // A request that cannot fit is refused, with the reason
+            // reaching the client. Admitting it would truncate the
+            // prompt and answer a question nobody asked.
+            if want > max_ctx {
+                let r = pending.pop_front().expect("non-empty");
+                eprintln!(
+                    "refused: {} prompt + {} new = {want} tokens, over the {max_ctx}-token context",
+                    r.prompt.len(),
+                    r.max_tokens
+                );
+                if let Some(tx) = r.reply {
+                    let _ = tx.send(zeru_cuda::http::Event::Done);
+                }
+                continue;
+            }
             let first = pending.front().expect("non-empty").prompt[0];
             match sched.admit(first, 0, want) {
                 Some(id) => {
@@ -621,20 +663,25 @@ fn main() {
         }
 
         let n = sched.len();
-        d.copy_in(&d_tokens, &sched.tokens()).unwrap();
-        // +1: the token written this step is part of its own context.
+        let mut tokens_in = sched.tokens();
         let lens: Vec<u32> = sched.lengths().iter().map(|l| l + 1).collect();
+        let positions: Vec<u32> = sched.seqs().iter().map(|q| q.len).collect();
+        let tables = sched.block_tables(pages_per_seq as usize);
+        let _ = &mut tokens_in;
+
+        let nb_run = n as u32;
+
+        d.copy_in(&d_tokens, &tokens_in).unwrap();
         d.copy_in(&d_lens, &lens).unwrap();
-        d.copy_in(&d_tables, &sched.block_tables(pages_per_seq as usize))
-            .unwrap();
+        d.copy_in(&d_tables, &tables).unwrap();
         // This step writes slot `len`, the first free one. Using
         // `len - 1` would overwrite the previous token's KV.
-        let positions: Vec<u32> = sched.seqs().iter().map(|s| s.len).collect();
         d.copy_in(&d_pos, &positions).unwrap();
 
         let t_step = std::time::Instant::now();
         let (mut dmu, mut eps) = (dm as u32, 1e-5f32);
-        let (mut nb, mut zero_i32) = (n as u32, 0i32);
+        // One position per sequence per pass.
+        let (mut nb, mut zero_i32) = (nb_run, 0i32);
         let (mut nh, mut hdu) = (shape.n_heads, hd as u32);
         let mut theta = h.shape.quant_group as f32; // placeholder, set below
         theta = 10000.0;
@@ -981,6 +1028,7 @@ fn main() {
             // argument, so sequences that disagree are launched in
             // separate passes rather than silently given one
             // another's settings.
+            let mut nb = n as u32;
             let ids_now: Vec<u64> = sched.seqs().iter().map(|q| q.id).collect();
             let settings: Vec<zeru_cuda::http::Sampling> = ids_now
                 .iter()

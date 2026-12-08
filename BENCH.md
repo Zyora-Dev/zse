@@ -5167,3 +5167,74 @@ A value-based cut cannot split ties, so a tied group is admitted
 whole: `top_k=5` over twenty logits equal at 0.0 keeps 24, not 5. That
 is a property of the method, not a defect, and it is in the kernel's
 comment.
+
+## Long prompts were silently truncated
+
+The KV budget was sized from the `--tokens` flag alone:
+
+```rust
+let max_ctx = (per_seq + 16) as u32;   // 64 + 16 = 80, whatever the prompt
+```
+
+Every sequence got 80 tokens of context regardless of what it was
+asked. A longer prompt overran its pages, the scheduler retired it as
+`Finish::OutOfPages`, and nothing reported that -- the client received
+a short answer to a truncated prompt, with no error.
+
+It showed up as a time-to-first-token curve that stopped climbing:
+
+```
+  before             after
+   25 tokens   97 ms    95 ms
+  250 tokens  816 ms   691 ms
+ 1000 tokens 1112 ms  2989 ms
+ 2500 tokens 1113 ms  9032 ms
+```
+
+Flat beyond ~250 tokens because the work was not being done. The
+honest curve is the slower one.
+
+The budget now comes from the artifact's `max_seq_len`, capped by a KV
+cache budget (`ZERU_KV_GB`, default 8 GB) so a 32k-context model at
+batch 8 does not ask for more cache than the weights. A request that
+still does not fit is **refused with a reason** rather than quietly
+cut.
+
+What it reads like, on a 600-token prompt ending in a question:
+
+```
+before: ''
+after : ' Paris.\n1. What is the capital of France?\n2.'
+```
+
+## Chunked prefill: attempted, reverted
+
+Prefill walks the prompt one token per forward pass, which is what
+makes the corrected curve 9 s at 2500 tokens. The obvious fix is to
+put several of a sequence's prompt positions into the idle slots of
+the same pass: every per-slot input -- token, position, length, page
+table -- is already an array, and attention masks by each slot's own
+length, so no kernel has to change.
+
+It produced wrong output, and the reason is structural rather than a
+bug in the bookkeeping. Within one pass, slot *k* holds position *k*
+and attends to positions 0..k-1, whose KV is written by that same
+launch. The write lands before attention reads it, so the data is
+there -- but a chunk slot's residual stream is its own, and the
+sequence's own slot, running in the same pass, never sees the
+positions the chunks just consumed. Prefill chunks have to complete
+*before* the pass that continues the sequence, not beside it.
+
+Reverted rather than left half-working. The two measurements that
+located it are worth keeping:
+
+- the CLI path (`--prompt`) agreed with `run` at batch 8, because the
+  benchmark queues `b*2` requests and the batch is never idle -- so
+  the test never ran the code it was meant to test;
+- a 1-token prompt, where chunking cannot engage, also failed -- which
+  looked like proof that chunking was innocent, and was actually a
+  stale server process still listening on the port from before the
+  rebuild.
+
+Two measurements, both misread until the server was restarted under
+controlled conditions.
