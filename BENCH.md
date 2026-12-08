@@ -6235,3 +6235,46 @@ own failure from the system's: the sampling probe with a stale
 artifact path, the concurrency run with twenty writers sharing one
 redirect, and now a test stage with no compiler. Each reported
 something false in the direction that required no action.
+
+## What runs without a GPU
+
+Half of the CLI is plain Rust and runs anywhere; the engine is not.
+Tested on a Mac with no CUDA:
+
+```
+  zeru get arnir0/Tiny-LLM     works   26 MB fetched
+  zeru build model-tiny-llm    works   0.02 GB in 0.1 s
+  zeru ls / show               works
+  zeru chat / serve            needs an NVIDIA GPU
+```
+
+The compiler, the quantiser, the tokeniser and the store have no GPU
+dependency at all. `serve` lives in `zeru-cuda` and binds the CUDA
+driver, so on a machine without one there is nothing to run the model.
+
+An artifact built on the Mac was copied to the A100 and served there:
+
+```
+  header: VALID (version 3)
+  shape: 1 layers, d_model 192, 0/0 experts, vocab 32000
+  generate: 278,7483,391,338,278,7483,391
+```
+
+So the quantiser is portable and the engine is not, which is worth
+stating plainly rather than leaving a user to discover it from
+
+```
+  zeru: cannot start the engine: No such file or directory (os error 2)
+```
+
+That was the message. It named neither the missing file nor the
+reason. It now says which commands work without a GPU, which do not,
+how to build the engine on a CUDA host, and that the artifact just
+built is portable.
+
+Also fixes a build break: removing `Storage` from zeru-metal's
+re-exports to silence an unused-import warning broke five binaries
+that construct buffers with it. The warning was about the import in
+`artifact.rs`; the fix had been applied to the export in `lib.rs`. It
+went unnoticed because zeru-metal does not build on the Linux host
+where the rest of the day was verified.

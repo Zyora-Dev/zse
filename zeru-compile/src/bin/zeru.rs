@@ -402,8 +402,7 @@ fn cmd_chat(args: &[String]) {
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("zeru: cannot start the engine: {e}");
-            std::process::exit(1);
+            no_engine(e);
         }
     };
 
@@ -569,6 +568,28 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+/// Why there is no `serve` beside us, and what to do about it.
+///
+/// `zeru`, `zeruc` and the quantiser are plain Rust and build
+/// anywhere. The engine is not: `serve` lives in `zeru-cuda` and
+/// needs the CUDA driver, so on a machine without one the compile and
+/// store half of this CLI works and inference does not. Saying "No
+/// such file or directory" leaves a user to guess which file.
+fn no_engine(e: std::io::Error) -> ! {
+    eprintln!("zeru: the inference engine is not built here ({e})");
+    eprintln!();
+    eprintln!("  `get`, `build`, `ls` and `show` need no GPU and work.");
+    eprintln!("  `chat` and `serve` need `serve`, which is in zeru-cuda");
+    eprintln!("  and needs an NVIDIA GPU with the CUDA driver.");
+    eprintln!();
+    eprintln!("  on a CUDA host:");
+    eprintln!("    cp Cargo-linux.toml Cargo.toml && cargo build --release");
+    eprintln!();
+    eprintln!("  the artifact you built here is portable -- copy it to a");
+    eprintln!("  CUDA host's store and serve it there.");
+    std::process::exit(1)
+}
+
 /// A sibling binary, so `zeru` works from a target directory without
 /// anything being on PATH.
 fn sibling(name: &str) -> PathBuf {
@@ -585,7 +606,11 @@ fn exec(mut c: Command) {
     match c.status() {
         Ok(s) => std::process::exit(s.code().unwrap_or(0)),
         Err(e) => {
-            eprintln!("zeru: cannot run {:?}: {e}", c.get_program());
+            let prog = c.get_program().to_string_lossy().into_owned();
+            if prog.ends_with("serve") || prog.ends_with("run") {
+                no_engine(e);
+            }
+            eprintln!("zeru: cannot run {prog}: {e}");
             eprintln!("  build the workspace first: cargo build --release");
             std::process::exit(1);
         }
