@@ -5478,3 +5478,50 @@ what `advance_step` did for the single-sequence path in December and
 what `advance_batch` is written for, but wiring it means the scheduler
 stops being the source of truth for position and length, and that is a
 larger change than it looks.
+
+## CUDA graphs, fourth attempt: it works
+
+```
+         graphs     plain
+batch 1   473.7     397.0   +19.3%
+batch 8  1342.6    1259.2    +6.6%
+batch 32 1600.9    1576.2    +1.6%
+```
+
+Output is byte-identical to `run` at every width, and every sampling
+property still holds.
+
+The gain is largest where the step is most dominated by fixed cost --
+batch 1 -- and shrinks as real work per step grows, which is what a
+launch-overhead fix should look like.
+
+### What three attempts got wrong
+
+The device buffers were never the problem. They are fixed allocations
+made once, and a graph may bake in their *addresses*: only the
+contents change per step. The mistake was putting the *copies* inside
+the captured span. `copy_in` is a synchronous `cuMemcpyHtoD`, which a
+capturing stream refuses -- so the span either aborted or recorded
+nothing, and replays read whatever the capture step had left behind.
+
+Moving every upload above the span fixed it in one change. The
+sampling parameters and per-slot advance kernels built for attempts
+two and three turned out not to be required for this -- though the
+device-parameter sampler stands on its own, since a mixed-settings
+batch now samples in one launch rather than one per sequence.
+
+### Two bugs the tests caught after it started working
+
+Both would have shipped as "sampling is ignored":
+
+- **A graph captures the branch that was taken, not the branch.** The
+  span picks `argmax` for an all-greedy batch and the sampler
+  otherwise; keyed on width alone, the first step's choice replayed
+  forever. The key is now width and sampling mode.
+- **The uniform draws and per-slot parameters were still uploaded
+  inside the span**, so the sampler read the capture step's randomness
+  on every later token. Every temperature produced identical text.
+
+Both were found by the same probe that checks `top_k=1` is greedy and
+that a seed reproduces -- a test that asserts a *property* rather than
+an output, which is what made it survive the change.

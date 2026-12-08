@@ -589,6 +589,19 @@ fn main() {
     let mut stop_at: std::collections::HashMap<u64, Vec<u32>> =
         std::collections::HashMap::new();
 
+    // One graph per batch width.
+    //
+    // The device buffers are fixed allocations made once, so a graph
+    // may bake in their ADDRESSES: only the contents change per step,
+    // and the host writes those with an ordinary copy before the
+    // replay. Earlier attempts put the copies inside the captured
+    // span, where a synchronous cuMemcpyHtoD is illegal -- which is
+    // why replays saw stale state.
+    let capture = d.stream_nonblocking().expect("capture stream");
+    let mut graphs: std::collections::HashMap<u32, zeru_cuda::device::Graph> =
+        std::collections::HashMap::new();
+    let use_graphs = std::env::var("ZERU_NO_GRAPHS").is_err();
+
     let t0 = std::time::Instant::now();
     let mut steps = 0usize;
     let mut dl_us = 0.0f64;
@@ -699,10 +712,65 @@ fn main() {
         let mut vs = vocab as u32;
         let mut tbl_stride = pages_per_seq;
 
+        // Sampling inputs, written before the span for the same
+        // reason as the rest: a copy issued inside a captured region
+        // does not run on replay, so the sampler would read the
+        // capture step's draws on every later token -- which looks
+        // exactly like sampling being ignored.
+        {
+            let mut pv = vec![0.0f32; b * 3];
+            let mut draws = vec![0.0f32; b];
+            for (i, q) in sched.seqs().iter().enumerate() {
+                let c = sampling.get(&q.id).copied().unwrap_or_default();
+                pv[i * 3] = c.temperature;
+                pv[i * 3 + 1] = c.top_k as f32;
+                pv[i * 3 + 2] = c.top_p;
+                // xorshift64*: tiny, long period, reproducible.
+                let st = rng_state.entry(q.id).or_insert(0x2545_f491_4f6c_dd1d);
+                let mut z = *st;
+                z ^= z >> 12;
+                z ^= z << 25;
+                z ^= z >> 27;
+                *st = z;
+                let bits = z.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40;
+                draws[i] = bits as f32 / 16_777_216.0;
+            }
+            d.copy_in(&d_params, &pv).unwrap();
+            d.copy_in(&d_uniform, &draws).unwrap();
+        }
+
+        // Everything above this point is host work writing fixed
+        // device buffers. Everything below is the same sequence of
+        // launches every step at a given width -- so that span, and
+        // only that span, is what a graph captures.
+        // Keyed on width AND sampling mode. The span contains a
+        // branch -- argmax for an all-greedy batch, the sampler
+        // otherwise -- and a graph captures the branch that was taken,
+        // not the branch itself. One key per width alone replayed the
+        // first step's choice forever, which made every temperature
+        // produce identical output.
+        let any_sampled = sched
+            .seqs()
+            .iter()
+            .any(|q| sampling.get(&q.id).map(|c| c.temperature > 0.0).unwrap_or(false));
+        let graph_key = nb_run * 2 + any_sampled as u32;
+        let capturing = use_graphs && !graphs.contains_key(&graph_key);
+        let replaying = use_graphs && !capturing;
+        if capturing {
+            capture.begin_capture().expect("begin capture");
+        }
+        let cap_raw = if capturing {
+            capture.raw()
+        } else {
+            core::ptr::null_mut()
+        };
+
         // SAFETY (all launches): each argument list matches its kernel's
         // parameter list in count, order and type, and every buffer is
         // sized for `width` sequences.
         unsafe {
+          zeru_cuda::device::with_capture_stream(cap_raw, || {
+          if !replaying {
             let mut eb = embed;
             if embed_f16 {
                 // A full-precision table, which is what untied
@@ -1055,30 +1123,6 @@ fn main() {
                     ])
                     .unwrap();
             } else {
-                let mut pv = vec![0.0f32; b * 3];
-                for (i, c) in settings.iter().enumerate() {
-                    pv[i * 3] = c.temperature;
-                    pv[i * 3 + 1] = c.top_k as f32;
-                    pv[i * 3 + 2] = c.top_p;
-                }
-                d.copy_in(&d_params, &pv).unwrap();
-
-                // Advance each sequence's stream by one draw.
-                // xorshift64*: tiny, long period, reproducible from a
-                // seed -- what sampling actually needs.
-                let mut draws: Vec<f32> = Vec::with_capacity(n);
-                for q in &ids_now {
-                    let st = rng_state.entry(*q).or_insert(0x2545_f491_4f6c_dd1d);
-                    let mut z = *st;
-                    z ^= z >> 12;
-                    z ^= z << 25;
-                    z ^= z >> 27;
-                    *st = z;
-                    let bits = z.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40;
-                    draws.push(bits as f32 / 16_777_216.0);
-                }
-                d.copy_in(&d_uniform, &draws).unwrap();
-
                 f_sample_dev
                     .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
                         logits.ptr_arg(), arg(&mut vs), out_tok.ptr_arg(),
@@ -1086,6 +1130,20 @@ fn main() {
                     ])
                     .unwrap();
             }
+          }
+          });
+        }
+
+        // Build on the first step at this width; replay on the rest.
+        // The replay reads the same buffers the host just wrote.
+        if capturing {
+            let g = capture.end_capture().expect("end capture");
+            g.launch().expect("first replay");
+            graphs.insert(graph_key, g);
+            capture.sync().expect("graph sync");
+        } else if replaying {
+            graphs[&graph_key].launch().expect("replay");
+            capture.sync().expect("graph sync");
         }
 
         lat.push(t_step.elapsed().as_secs_f64() * 1e6);
