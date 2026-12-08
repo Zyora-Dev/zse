@@ -227,10 +227,17 @@ impl Batch {
         self.stats.width_sum += self.seqs.len() as u64;
 
         for (s, &t) in self.seqs.iter_mut().zip(tokens) {
+            // A sequence still writing its prompt is being fed the
+            // prompt, not its own output, so a stop token IN the
+            // prompt must not end it. Gemma's chat template contains
+            // <end_of_turn> between the user turn and the model turn:
+            // testing it here ended every chat request at the template
+            // boundary and returned an empty reply.
+            let reading_prompt = s.prefilling();
             s.next_token = t;
             s.len += 1;
 
-            if stop(t) {
+            if stop(t) && !reading_prompt {
                 s.finished = Some(Finish::Stopped);
             } else if s.len >= s.max_len {
                 s.finished = Some(Finish::Length);
@@ -507,5 +514,30 @@ mod tests {
             "one position per pass, one per prompt token"
         );
         assert_eq!(b.consume_prompt(id), None, "and it stays consumed");
+    }
+
+    /// A stop token inside the prompt must not end the sequence.
+    ///
+    /// Gemma's chat template puts <end_of_turn> between the user turn
+    /// and the model turn, so the prompt contains a stop token by
+    /// construction. Testing every fed token ended the request at that
+    /// boundary and the client got an empty reply.
+    #[test]
+    fn a_stop_token_in_the_prompt_does_not_stop_it() {
+        const STOP: u32 = 107;
+        let prompt = [2u32, 106, 1841, STOP, 106, 2516];
+        let mut b = Batch::new(16, 16, 4);
+        let id = b.admit_prompt(&prompt, 0, 64).expect("admitted");
+
+        while let Some(t) = b.consume_prompt(id) {
+            b.advance(&[t], &|x| x == STOP);
+            assert!(
+                b.seqs()[0].finished.is_none(),
+                "the prompt's own stop token must not end it"
+            );
+        }
+        // Once the prompt is written, a sampled stop DOES end it.
+        b.advance(&[STOP], &|x| x == STOP);
+        assert_eq!(b.seqs()[0].finished, Some(Finish::Stopped));
     }
 }

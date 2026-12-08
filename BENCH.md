@@ -5331,3 +5331,84 @@ which is the hard part. A fully captured step, sampling included, or
 an event in place of the host sync could still pay -- but neither is
 true today, and shipping a 40% regression because the theory was
 appealing would not be.
+
+## The attention kernel read past every head
+
+`ATTN_DIMS_PER_THREAD` was 4, and the accumulator loops ran to that
+constant rather than to `dpt = head_dim / 32`. Two things were wrong
+at once:
+
+- **head_dim 256 was truncated.** 32 threads x 4 dims = 128, so Gemma 2
+  (head_dim 256) had the upper half of every head silently dropped. It
+  is the only model above 128 -- Qwen 64, TinyLlama 64, OLMoE 128,
+  Qwen3 128 -- which is exactly why Gemma alone produced degenerate
+  text while the others looked fine.
+- **head_dim 64 was overrun.** `dpt` is 2 there, but the loop ran to 4,
+  reading and writing two dimensions past the end of every head. Every
+  model was affected, just less visibly.
+
+The constant is now 8 (enough for head_dim 256) and every loop runs to
+the runtime `dpt`. A head wider than the accumulator returns early
+rather than truncating, because output that is obviously wrong beats
+output that reads as a bad model.
+
+What changed:
+
+```
+gemma2     before: 476,664,664,664,664...   (degenerate)
+           after : ':\n\nA.  London\nB.  Paris\nC.  Berlin\n'
+           chat  : 'The capital of France is **Paris**. [flag]'
+
+qwen25-raw before: ' moving to the capital of Belgium on their 100'
+           after : ' located in which province?\nA. Normandy\n'
+
+tinyllama  after : 'Paris. Paris is the capital of France.'
+qwen25     after : ' Paris. It is the most important city in the world.'
+olmoe      after : ' Paris.\n\nThe Louvre is a world-famous art museum'
+```
+
+A stop token inside the prompt also ended the sequence: `advance`
+tested every fed token, and during prefill those are prompt tokens.
+Gemma's chat template contains `<end_of_turn>` by construction, so
+every chat request terminated at the template boundary and returned an
+empty reply.
+
+## Our quantiser against MLX's, measured
+
+Judging the two by sample completions had said ours was worse
+("Belgium" against "Paris"). That comparison was void: both were
+running through the broken attention above. Dequantising each against
+the same raw BF16 weights answers it properly.
+
+```
+relative RMS error against the raw BF16 weights
+tensor                              ours      mlx
+mlp.down_proj.weight               9.54%    9.68%
+mlp.gate_proj.weight               9.12%    9.26%
+mlp.up_proj.weight                 9.19%    9.32%
+self_attn.k_proj.weight            8.99%    9.19%
+self_attn.o_proj.weight            9.33%    9.46%
+self_attn.q_proj.weight            9.85%    9.96%
+self_attn.v_proj.weight            9.67%    9.80%
+-----------------------------------------------------
+mean over 7 tensors                9.38%    9.53%
+```
+
+Ours is lower on every tensor.
+
+And ~9% is not a defect to fix: 4 bits is 16 levels across a group's
+range, so for roughly Gaussian weights the quantisation noise floor is
+step/sqrt(12) ~ 9.0% of sigma at group 64. Measured 9.38% is within 4%
+of that floor. Getting materially below it needs more bits or a
+different grid, not a better affine quantiser.
+
+On the same prompts, after the attention fix:
+
+```
+                     ours                      mlx
+"Water boils at"     ' 100 degrees Celsius'    ' 205 degrees Fahrenheit'
+"2 plus 2 equals"    ' 4.'                     ' 3 plus what number?'
+```
+
+Both are 0.5B models at 4-bit and neither is reliable, but the earlier
+claim that ours was the weaker one does not survive measurement.

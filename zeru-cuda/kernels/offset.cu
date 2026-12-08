@@ -1400,7 +1400,20 @@ extern "C" __global__ void rmsnorm_qk_whole_off(
 //
 // More blocks compensate for the narrower ones: the launcher raises the
 // chunk count so the grid still fills 108 SMs.
-#define ATTN_DIMS_PER_THREAD 4
+// Registers per thread for the output accumulator.
+//
+// With 32 threads a head of `head_dim` gives each thread
+// head_dim/32 dimensions: 2 for head_dim 64, 4 for 128, 8 for 256.
+// This is the array bound, so it must cover the LARGEST head the
+// engine will see -- the loops below run to the runtime `dpt`, so a
+// smaller head simply uses fewer of them.
+//
+// It was 4, which silently dropped the upper half of every head on
+// Gemma 2 (head_dim 256): the kernel read and wrote only dimensions
+// 0..127 and attention came out of a half-sized head. Qwen, OLMoE and
+// TinyLlama are 64 or 128 and were unaffected, which is why Gemma
+// alone produced degenerate text.
+#define ATTN_DIMS_PER_THREAD 8
 
 // Paged attention across a batch.
 //
@@ -1433,6 +1446,11 @@ extern "C" __global__ void paged_attention_batch(
     const unsigned int lane = threadIdx.x;
     const unsigned int hd = p.head_dim;
     const unsigned int dpt = hd >> 5;
+    // A head wider than the accumulator would be truncated in
+    // silence, which is how Gemma 2 ran at full speed on half of
+    // every head. Write zeros instead: wrong output that is obviously
+    // wrong beats wrong output that reads as a bad model.
+    if (dpt > ATTN_DIMS_PER_THREAD) return;
 
     const unsigned int len = lengths[seq];
     const unsigned int first =
@@ -1464,7 +1482,7 @@ extern "C" __global__ void paged_attention_batch(
     float qd[ATTN_DIMS_PER_THREAD];
     float acc[ATTN_DIMS_PER_THREAD];
     #pragma unroll
-    for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+    for (unsigned int i = 0; i < dpt; ++i) {
         const unsigned int dd = lane * dpt + i;
         qd[i] = (dd < hd) ? __half2float(qs[(size_t)head * hd + dd]) : 0.0f;
         acc[i] = 0.0f;
@@ -1479,7 +1497,7 @@ extern "C" __global__ void paged_attention_batch(
 
         float prod = 0.0f;
         #pragma unroll
-        for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+        for (unsigned int i = 0; i < dpt; ++i) {
             const unsigned int dd = lane * dpt + i;
             if (dd < hd) prod = fmaf(qd[i], __half2float(k_pages[base + dd]), prod);
         }
@@ -1494,7 +1512,7 @@ extern "C" __global__ void paged_attention_batch(
         const float corr = __expf(m_i - m_new);
         const float w = __expf(dot - m_new);
         #pragma unroll
-        for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+        for (unsigned int i = 0; i < dpt; ++i) {
             const unsigned int dd = lane * dpt + i;
             const float vv = (dd < hd) ? __half2float(v_pages[base + dd]) : 0.0f;
             acc[i] = fmaf(acc[i], corr, w * vv);
@@ -1504,7 +1522,7 @@ extern "C" __global__ void paged_attention_batch(
     }
 
     #pragma unroll
-    for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+    for (unsigned int i = 0; i < dpt; ++i) {
         const unsigned int dd = lane * dpt + i;
         if (dd < hd) part_acc[out_base + dd] = acc[i];
     }
@@ -1568,6 +1586,11 @@ extern "C" __global__ void paged_attention_warp(
     const unsigned int lane = threadIdx.x;      // 0..31, one warp
     const unsigned int hd = p.head_dim;
     const unsigned int dpt = hd >> 5;           // dims per thread
+    // A head wider than the accumulator would be truncated in
+    // silence, which is how Gemma 2 ran at full speed on half of
+    // every head. Write zeros instead: wrong output that is obviously
+    // wrong beats wrong output that reads as a bad model.
+    if (dpt > ATTN_DIMS_PER_THREAD) return;
 
     const unsigned int len = seq_len_ptr[0];
     // A windowed layer attends only the last `window` tokens. Gemma 2
@@ -1599,7 +1622,7 @@ extern "C" __global__ void paged_attention_warp(
     float qd[ATTN_DIMS_PER_THREAD];
     float acc[ATTN_DIMS_PER_THREAD];
     #pragma unroll
-    for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+    for (unsigned int i = 0; i < dpt; ++i) {
         const unsigned int d = lane * dpt + i;
         qd[i] = (d < hd) ? __half2float(q[(size_t)head * hd + d]) : 0.0f;
         acc[i] = 0.0f;
@@ -1615,7 +1638,7 @@ extern "C" __global__ void paged_attention_warp(
 
         float prod = 0.0f;
         #pragma unroll
-        for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+        for (unsigned int i = 0; i < dpt; ++i) {
             const unsigned int d = lane * dpt + i;
             if (d < hd) prod = fmaf(qd[i], __half2float(k_pages[base + d]), prod);
         }
@@ -1630,7 +1653,7 @@ extern "C" __global__ void paged_attention_warp(
         const float corr = __expf(m_i - m_new);
         const float w = __expf(dot - m_new);
         #pragma unroll
-        for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+        for (unsigned int i = 0; i < dpt; ++i) {
             const unsigned int d = lane * dpt + i;
             if (d < hd)
                 acc[i] = fmaf(acc[i], corr, w * __half2float(v_pages[base + d]));
@@ -1640,7 +1663,7 @@ extern "C" __global__ void paged_attention_warp(
     }
 
     #pragma unroll
-    for (unsigned int i = 0; i < ATTN_DIMS_PER_THREAD; ++i) {
+    for (unsigned int i = 0; i < dpt; ++i) {
         const unsigned int d = lane * dpt + i;
         if (d < hd) part_acc[out_base + d] = acc[i];
     }
