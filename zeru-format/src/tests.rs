@@ -522,3 +522,53 @@ fn encode_carries_the_post_processor_prefix() {
         "the prefix is the only difference"
     );
 }
+
+/// An older tokenizer section must be refused, not misread.
+///
+/// ZTOK v3 added a prefix count where v2 had the vocabulary count.
+/// The version word is what separates them -- and when a field is
+/// added without bumping TOK_VERSION, an old section passes the check
+/// and is parsed with the new layout: 151643 is read as a prefix
+/// length and the parse walks off the end. That happened, and the
+/// failure read "vocab truncated in token 0", which names neither the
+/// version nor the cause.
+#[test]
+fn an_older_section_is_refused_by_version_then_by_shape() {
+    use crate::tokenizer::{Tokenizer, TOK_MAGIC, TOK_VERSION};
+
+    // A v2 section: family, then vocab/merges/special counts, with no
+    // prefix word between them.
+    let mut v2 = Vec::new();
+    v2.extend_from_slice(TOK_MAGIC);
+    v2.extend_from_slice(&2u32.to_le_bytes());
+    v2.extend_from_slice(&0u32.to_le_bytes()); // ByteLevel
+    v2.extend_from_slice(&1u32.to_le_bytes()); // n_vocab
+    v2.extend_from_slice(&0u32.to_le_bytes());
+    v2.extend_from_slice(&0u32.to_le_bytes());
+    v2.extend_from_slice(&1u32.to_le_bytes());
+    v2.push(b'a');
+
+    let err = match Tokenizer::from_bytes(&v2) {
+        Err(e) => e,
+        Ok(_) => panic!("a v2 section must be refused"),
+    };
+    assert!(
+        err.contains("v2") && err.contains(&format!("v{TOK_VERSION}")),
+        "the error names both versions, got: {err}"
+    );
+
+    // And if a future field is ever added without bumping the version,
+    // the shape check catches it: a vocab count in the prefix slot is
+    // far beyond any real post-processor.
+    let mut forged = v2.clone();
+    forged[4..8].copy_from_slice(&TOK_VERSION.to_le_bytes()); // claim current
+    forged[12..16].copy_from_slice(&151_643u32.to_le_bytes()); // a vocab size
+    let err = match Tokenizer::from_bytes(&forged) {
+        Err(e) => e,
+        Ok(_) => panic!("a vocab-sized prefix count must be refused"),
+    };
+    assert!(
+        err.contains("implausible"),
+        "a vocab-sized prefix count is rejected, got: {err}"
+    );
+}

@@ -5040,3 +5040,42 @@ kernel.
 The chat template is now chosen from the model's own vocabulary --
 `<start_of_turn>` means Gemma's format, `<|im_start|>` means ChatML --
 rather than written as ChatML for every model.
+
+## A version field that was not bumped
+
+The regression matrix caught what it was built to catch. After the
+Gemma work, four of five models refused to serve:
+
+```
+model-qwen25-raw     vocab truncated in token 0
+model-tinyllama-raw  vocab truncated in token 1
+model-qwen25         vocab truncated in token 0
+model-olmoe          vocab truncated in token 0
+model-gemma2         (worked -- it alone had been recompiled)
+```
+
+ZTOK v3 added a prefix count in the word where v2 kept the vocabulary
+count. The version check exists for exactly this, but `TOK_VERSION` was
+still 2: the bump had been written in an edit that aborted on an
+earlier assertion, and nothing downstream noticed. So a v2 section
+passed the version check and was parsed with the v3 layout, reading
+151643 as a prefix length and walking off the end of the section.
+
+Two fixes. `TOK_VERSION` is 3, so an older section is now refused by
+name:
+
+```
+tokenizer v1, this build speaks v3
+```
+
+And the parser rejects an implausible prefix count outright. A
+post-processor prepends a few tokens; a vocabulary-sized number in that
+slot means an older layout being misread, whatever the version word
+claims. That turns a silent misparse into a message that names the
+cause even if someone forgets the bump again.
+
+Worth noting what did and did not find this. Every unit test passed
+throughout -- they build their own sections with the current writer, so
+writer and parser agreed and the version word never mattered. Only
+running real artifacts written by an older binary exposed it, which is
+the case a self-consistent test suite structurally cannot reach.

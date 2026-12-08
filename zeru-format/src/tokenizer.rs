@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 
 pub const TOK_MAGIC: &[u8; 4] = b"ZTOK";
-pub const TOK_VERSION: u32 = 2;
+pub const TOK_VERSION: u32 = 3;
 
 /// How a vocabulary represents bytes.
 ///
@@ -109,6 +109,18 @@ impl Tokenizer {
             f => return Err(format!("unknown tokenizer family {f}")),
         };
         let n_prefix = u32_at(12) as usize;
+        // A post-processor prepends a handful of tokens at most. A
+        // huge count here means this is an older layout whose vocab
+        // size sits in this word, and the version check above did not
+        // catch it -- which is what happens when a field is added and
+        // TOK_VERSION is not bumped with it. Refusing here turns a
+        // silent misparse into a message that names the cause.
+        if n_prefix > 64 {
+            return Err(format!(
+                "prefix count {n_prefix} is implausible; this looks like \
+                 an older tokenizer section misread as v{TOK_VERSION}"
+            ));
+        }
         let mut o = 16usize;
         let mut prefix = Vec::with_capacity(n_prefix);
         for i in 0..n_prefix {
