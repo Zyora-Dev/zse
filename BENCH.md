@@ -5630,3 +5630,68 @@ The distinction that matters: a number that belongs to the MODEL must
 come from the artifact, because getting it wrong produces fluent
 nonsense. A number that belongs to the ENGINE can have a default,
 because getting it wrong produces a visible refusal or a slow run.
+
+## Mistral-7B: an architecture we never designed for
+
+```
+Mistral-7B-v0.1, raw BF16 from HuggingFace
+  14 GB -> 4.26 GB in 67.9 s      (our quantiser, no MLX)
+  195.5 tok/s at batch 8
+```
+
+```
+"The capital of France is"     'a city of romance, fashion, and art.'
+"Water boils at"               '100 degrees Celsius, right?'
+"The three primary colors are" 'red, yellow, and blue.'
+```
+
+`run` and `serve` agree token for token. The tokenizer prepended its
+BOS correctly, which is the SentencePiece path added earlier today
+meeting a model it had never seen.
+
+Nothing was written for Mistral. It worked because the compiler probes
+the checkpoint rather than matching a name: `model_type` is
+load-bearing in exactly one place -- Gemma's two scaling quirks, which
+are not expressible in config.json -- and everything else is read from
+what the tensors actually are. Whether q/k/v carry a learned bias,
+whether q/k norms exist and are per-head or full-width, dense versus
+MoE, GeLU versus SiLU, tied embeddings: each is a question asked of
+the checkpoint.
+
+## Phi-3: refused, cleanly, for a real reason
+
+```
+model: phi3 (32 layers, d_model 3072, 1/0 experts, vocab 32064)
+  attention: 32 heads / 32 kv, head_dim 96
+build failed: missing 'model.layers.0.self_attn.q_proj.weight'
+```
+
+Phi-3 fuses its projections: one `qkv_proj [9216, 3072]` where Llama
+ships three `[3072, 3072]`, one `gate_up_proj [16384, 3072]` where it
+ships two. Both are contiguous row partitions, so the halves are
+reachable -- but a fused tensor is not a rename, and the name map that
+handles three other layouts cannot express a split.
+
+The reader now takes a `#start:end` suffix. Eleven other sites resolve
+a shape through `.info()` and need the same awareness before a fused
+checkpoint compiles, so this is recorded as a known half-day rather
+than shipped half-wired.
+
+Worth noting what the refusal got right on the way past: it parsed the
+config, read the tokenizer, reported `head_dim 96` correctly -- which
+exercises the dims-per-thread fix from earlier today -- and then named
+the exact missing tensor instead of panicking.
+
+### Architectures proven end-to-end
+
+| architecture | type | model |
+|---|---|---|
+| llama | dense | TinyLlama-1.1B |
+| mistral | dense | Mistral-7B-v0.1 |
+| gemma2 | dense | gemma-2-2b |
+| qwen2 | dense | Qwen2.5-0.5B |
+| qwen3_moe | MoE | Qwen3-30B-A3B |
+| olmoe | MoE | OLMoE-1B-7B |
+
+Dense and MoE, MHA and GQA, head_dim 64/96/128/256, tied and untied
+embeddings, both tokenizer families.
