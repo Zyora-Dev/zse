@@ -6278,3 +6278,45 @@ that construct buffers with it. The warning was about the import in
 `artifact.rs`; the fix had been applied to the export in `lib.rs`. It
 went unnoticed because zeru-metal does not build on the Linux host
 where the rest of the day was verified.
+
+## Metal runs a v3 artifact, and disagrees with CUDA
+
+Three changes were enough to get a dense model through the Metal
+backend, which had only ever been given MoE:
+
+**No `FfnDense` arm.** Metal built a layer on `MoeRoute` alone, so a
+dense model produced zero layers and tripped
+`tape layer count disagrees with header`. The arm is the MoE one minus
+the router.
+
+**`n_experts` of zero meant a zero-length buffer.** The router logits
+buffer is sized by expert count. Dense is treated as one expert
+selected with weight 1, which is the same arithmetic and keeps one
+code path -- the same thing CUDA does.
+
+**The router overwrote the dense selection.** With `sel = [0]` and
+`selw = [1.0]` written at startup, the router kernel still ran,
+dispatched over zero experts, and left a weight of zero behind. Every
+FFN output was scaled to nothing, which came out as a string of zero
+tokens rather than a crash. Skipping routing where there is nothing to
+route fixed it.
+
+```
+  before: 0,0,0,0,0,0,0
+  after : 11687,29892,28387,16981,384,1627,542    294.5 tok/s
+```
+
+So Metal executes a current artifact. It does not yet agree with CUDA
+on what the answer is:
+
+```
+  one token, same artifact, same prompt
+    metal: 14812,6468
+    cuda:  1556,310
+```
+
+They differ at the FIRST token, so this is the forward pass and not
+accumulated drift. Finding where is the next piece of work, and the
+comparison is exactly the ground truth that found every engine bug on
+the CUDA side -- a second backend makes it available for the kernels
+themselves rather than only for `run` against `serve`.

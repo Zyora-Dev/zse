@@ -73,7 +73,17 @@ fn main() {
     let qdim = shape.n_heads as usize * hd;
     let kvdim = shape.n_kv_heads as usize * hd;
     let ffn = shape.ffn_dim as usize;
-    let na = shape.n_experts_active as usize;
+    // A dense model has no experts. Treating it as ONE expert selected
+    // with weight 1 is the same arithmetic, and lets the MoE kernels
+    // run unmodified -- one code path to keep correct rather than two.
+    // CUDA does the same.
+    let is_dense = shape.n_experts == 0;
+    let na = if is_dense {
+        1
+    } else {
+        shape.n_experts_active as usize
+    };
+    let n_experts = shape.n_experts.max(1) as usize;
     let group = shape.quant_group;
     let vocab = shape.vocab_size as usize;
 
@@ -179,6 +189,39 @@ fn main() {
                     norm_topk: op.imm,
                 });
             }
+            // A dense layer: one FFN instead of a stack of experts, and
+            // no router. The compiler emits this where a MoE model
+            // emits MoeRoute, so a model without experts produced no
+            // layers at all here and tripped the count assert below.
+            //
+            // `down` arrives in the Prefetch that follows, the same way
+            // it does for MoE, so it is left zero for now.
+            OpKind::FfnDense => {
+                let (n1, q, k, o) = pending.pop().expect("AttnQkv before FfnDense");
+                let zero = || Bound {
+                    w: 0,
+                    s: 0,
+                    b: 0,
+                    rows: 0,
+                    cols: 0,
+                };
+                layers.push(LayerBind {
+                    norm1: n1,
+                    norm2: t(0).data_offset,
+                    q_norm: pending_qk.0,
+                    k_norm: pending_qk.1,
+                    q,
+                    k,
+                    v: cur_v.take().expect("AttnCore before FfnDense"),
+                    o,
+                    // No routing: a dense layer has no router tensor.
+                    router: zero(),
+                    gate: bind(t(1)),
+                    up: bind(t(2)),
+                    down: zero(),
+                    norm_topk: 0,
+                });
+            }
             OpKind::MoeExpert => {
                 let l = layers.last_mut().expect("MoeRoute before MoeExpert");
                 l.gate = bind(t(0));
@@ -248,11 +291,23 @@ fn main() {
     let proj = d.new_buffer(dm * 4, Storage::Shared).unwrap();
     let acts = d.new_buffer(na * ffn * 2, Storage::Shared).unwrap();
     let parts = d.new_buffer(na * dm * 4, Storage::Shared).unwrap();
-    let rlog = d
-        .new_buffer(shape.n_experts as usize * 4, Storage::Shared)
-        .unwrap();
-    let sel = d.new_buffer(na * 4, Storage::Shared).unwrap();
-    let selw = d.new_buffer(na * 4, Storage::Shared).unwrap();
+    let rlog = d.new_buffer(n_experts * 4, Storage::Shared).unwrap();
+    // Dense: expert 0, weight 1. Written once here rather than by a
+    // router that does not exist, so the MoE kernels below run
+    // unchanged. Without it both buffers stay zero and every FFN
+    // output is scaled by zero -- which is why this path produced a
+    // string of zero tokens rather than a crash.
+    let (sel, selw) = if is_dense {
+        (
+            d.buffer_from(&[0u32], Storage::Shared).unwrap(),
+            d.buffer_from(&[1.0f32], Storage::Shared).unwrap(),
+        )
+    } else {
+        (
+            d.new_buffer(na * 4, Storage::Shared).unwrap(),
+            d.new_buffer(na * 4, Storage::Shared).unwrap(),
+        )
+    };
     let logits = d.new_buffer(vocab * 4, Storage::Shared).unwrap();
     let ntok = d.new_buffer(4, Storage::Shared).unwrap();
 
@@ -448,22 +503,31 @@ fn main() {
             e.set_bytes(5, &eps);
             e.dispatch((1, 1, 1), (256, 1, 1));
 
-            let pr = q4(&l.router);
-            e.set_pipeline(&p_q4);
-            e.set_buffer(0, w);
-            e.set_buffer(1, &xn);
-            e.set_buffer(2, &rlog);
-            e.set_bytes(3, &pr);
-            e.dispatch((shape.n_experts as usize, 1, 1), (Q4_T, 1, 1));
+            // Routing only where there are experts to route to. A
+            // dense model has sel = [0] and selw = [1.0] written once
+            // at startup; running the router anyway dispatched over
+            // zero experts and overwrote both with whatever the
+            // kernel left behind -- a weight of zero, which scaled
+            // every FFN output to nothing and produced a string of
+            // zero tokens.
+            if !is_dense {
+                let pr = q4(&l.router);
+                e.set_pipeline(&p_q4);
+                e.set_buffer(0, w);
+                e.set_buffer(1, &xn);
+                e.set_buffer(2, &rlog);
+                e.set_bytes(3, &pr);
+                e.dispatch((shape.n_experts as usize, 1, 1), (Q4_T, 1, 1));
 
-            e.set_pipeline(&p_router);
-            e.set_buffer(0, &rlog);
-            e.set_buffer(1, &sel);
-            e.set_buffer(2, &selw);
-            e.set_bytes(3, &shape.n_experts);
-            e.set_bytes(4, &(na as u32));
-            e.set_bytes(5, &l.norm_topk);
-            e.dispatch((1, 1, 1), (64, 1, 1));
+                e.set_pipeline(&p_router);
+                e.set_buffer(0, &rlog);
+                e.set_buffer(1, &sel);
+                e.set_buffer(2, &selw);
+                e.set_bytes(3, &shape.n_experts);
+                e.set_bytes(4, &(na as u32));
+                e.set_bytes(5, &l.norm_topk);
+                e.dispatch((1, 1, 1), (64, 1, 1));
+            }
 
             let om = OffMoe {
                 gw: l.gate.w,
