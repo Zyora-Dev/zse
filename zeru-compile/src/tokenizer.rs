@@ -1,9 +1,17 @@
 //! Read a HuggingFace `tokenizer.json` into the artifact's own format.
 //!
-//! Only ByteLevel BPE is accepted, which is what Qwen2, Qwen3 and Gemma
-//! all ship. Anything else is refused rather than approximated: a
-//! tokenizer that is subtly wrong produces fluent nonsense exactly like
-//! a wrong kernel, and it would be blamed on the model.
+//! Two BPE families are accepted. Both merge identically; they differ
+//! only in how a token's bytes become text, so the family is read from
+//! the declared decoder and recorded in the artifact:
+//!
+//!   - ByteLevel -- Qwen2, Qwen3, OLMoE, Gemma. Every byte has a
+//!     printable character.
+//!   - SentencePiece -- Llama, TinyLlama, Mistral. U+2581 stands for a
+//!     space and `<0xNN>` for a byte with no token of its own.
+//!
+//! Anything else is refused rather than approximated: a tokenizer that
+//! is subtly wrong produces fluent nonsense exactly like a wrong
+//! kernel, and it would be blamed on the model.
 
 use std::collections::HashMap;
 use zeru_format::tokenizer::{TOK_MAGIC, TOK_VERSION};
@@ -23,6 +31,22 @@ pub fn build(dir: &str) -> Result<Vec<u8>, String> {
 
     // vocab: {"token": id}. Ids are dense from 0, so the table is
     // built by position.
+    // The decoder says which family this is. A ByteLevel decoder maps
+    // every byte to a printable character; a Sequence decoder is the
+    // SentencePiece chain (Replace U+2581, ByteFallback, Fuse, Strip).
+    let dec = obj(&text, "\"decoder\"").unwrap_or("");
+    let dty = string_field(dec, "type").unwrap_or_default();
+    let family: u32 = match dty.as_str() {
+        "ByteLevel" => 0,
+        "Sequence" | "Metaspace" => 1,
+        other => {
+            return Err(format!(
+                "tokenizer decoder is {other:?}; this build reads \
+                 ByteLevel and SentencePiece"
+            ))
+        }
+    };
+
     let vmap = obj(model, "\"vocab\"").ok_or("model has no vocab")?;
     let mut pairs: Vec<(String, u32)> = Vec::new();
     let mut max_id = 0u32;
@@ -66,6 +90,7 @@ pub fn build(dir: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     out.extend_from_slice(TOK_MAGIC);
     out.extend_from_slice(&TOK_VERSION.to_le_bytes());
+    out.extend_from_slice(&family.to_le_bytes());
     out.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
     out.extend_from_slice(&(merge_ids.len() as u32).to_le_bytes());
     out.extend_from_slice(&(special.len() as u32).to_le_bytes());

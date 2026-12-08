@@ -4891,3 +4891,68 @@ tokens were being published per step -- which was the feature -- and
 said nothing about whether the text was right. Comparing the two
 routes against each other is what found the bug, because they decode
 by genuinely different paths and only agree if both are correct.
+
+## A second tokenizer family, and a second architecture quantised
+
+Claiming the quantiser was done rested on one model. Five of the six
+checkpoints on the box were already MLX-quantised, so our quantiser had
+only ever run on Qwen2.5. Downloading raw TinyLlama-1.1B tested the
+other branch of the tied-embedding rule:
+
+```
+TinyLlama-1.1B-Chat, BF16, raw from HuggingFace
+  2.1 GB -> 0.71 GB in 12.6 s
+```
+
+Its embeddings are untied, so `QuantTable` correctly stays f16 (131.1
+MB = 32000 x 2048 x 2, no scales) while every matrix is quantised. The
+rule discriminates both ways.
+
+Two things had to be built before it would serve.
+
+**A batched f16 embedding lookup.** `serve` refused every
+full-precision embedding with "use `run`", because only the single
+sequence path had that kernel. Since untied embeddings are the common
+case, that refusal covered most models. `embed_lookup_f16_batch` is the
+gather the quantised batched kernel already was.
+
+**SentencePiece.** With the kernel in, TinyLlama generated this:
+
+```
+'caph<|assistant|><0x0A><0x0A>The▁word▁"Ghoul"▁comes▁from▁the▁French'
+```
+
+Every token correct, every separator showing through. Both families are
+BPE and merge identically; they differ only in how a token's bytes
+become text. The checkpoint declares which:
+
+| | decoder | byte_fallback |
+|---|---|---|
+| Qwen2.5 | `ByteLevel` | false |
+| TinyLlama | `Sequence` | true |
+
+So the compiler reads the declared decoder and records the family in
+the artifact, and the runtime decodes by that family's rules: U+2581 is
+a space, `<0xNN>` is a raw byte, and one leading space is stripped.
+After that:
+
+```
+"The capital of France is" -> ' a city that has been through many changes
+                               over the centuries, but it remains true to
+                               its roots by preserving its traditional
+                               architecture'
+"Water boils at"           -> ' 100°C.\n\n4. Add the chicken broth and let
+                               it simmer for 1'
+```
+
+Right answer, right spacing, and a multi-byte degree sign that
+round-trips.
+
+The byte-level models are unchanged across the format bump: Qwen2.5
+emits the same two continuations as before, and streaming still matches
+non-streaming on all four probes.
+
+One diagnostic cost worth recording. A stale v1 artifact reported
+`serving HTTP needs a tokenizer in the artifact`, because the loader
+discarded the parse error with `.ok()`. The section was there; it was a
+version mismatch. It now says `tokenizer v1, this build speaks v2`.

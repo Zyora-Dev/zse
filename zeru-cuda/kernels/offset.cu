@@ -929,6 +929,27 @@ extern "C" __global__ void embed_lookup_batch(
     out[(size_t)seq * p.cols + i] = __float2half(nib * sv + bv);
 }
 
+// Batched lookup for a checkpoint that leaves `embed_tokens` in full
+// precision -- which is every model with untied embeddings, since
+// quantising a table that is only ever row-copied costs accuracy on
+// each token and saves nothing at the matvec. The row is already
+// __half, so this is a gather, not a dequantise.
+extern "C" __global__ void embed_lookup_f16_batch(
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    unsigned long long w_off, unsigned int cols,
+    const unsigned int* __restrict__ tokens,
+    unsigned int batch)
+{
+    const unsigned int seq = blockIdx.y;
+    if (seq >= batch) return;
+    const unsigned int token = tokens[seq];
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    const __half* w = reinterpret_cast<const __half*>(weights + w_off);
+    out[(size_t)seq * cols + i] = w[(size_t)token * cols + i];
+}
+
 // Scale the embedding by sqrt(d_model), across a batch (Gemma).
 extern "C" __global__ void scale_embed_batch(
     __half* __restrict__ x, unsigned int d, float mul, unsigned int batch)

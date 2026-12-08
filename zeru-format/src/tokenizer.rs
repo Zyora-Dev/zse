@@ -17,6 +17,7 @@
 //!
 //! ```text
 //!   magic "ZTOK", u32 version
+//!   u32 family (0 byte-level, 1 sentencepiece)
 //!   u32 n_vocab, u32 n_merges, u32 n_special
 //!   vocab:    n_vocab   x (u32 len, bytes)        -- id order
 //!   merges:   n_merges  x (u32 left, u32 right)   -- rank order
@@ -30,10 +31,29 @@
 use std::collections::HashMap;
 
 pub const TOK_MAGIC: &[u8; 4] = b"ZTOK";
-pub const TOK_VERSION: u32 = 1;
+pub const TOK_VERSION: u32 = 2;
 
-/// A byte-level BPE tokenizer.
+/// How a vocabulary represents bytes.
+///
+/// Both families are BPE, and the merge loop is identical. They differ
+/// only in how a token's bytes become text, and getting that wrong is
+/// quiet: the model computes correctly and the reply reads as
+/// `The.word.comes.from` with the separators showing through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Family {
+    /// GPT-2's printable alphabet, every byte mapped to a character.
+    /// Qwen, OLMoE, Gemma.
+    ByteLevel,
+    /// SentencePiece: U+2581 stands for a space, and a byte with no
+    /// token appears as the literal text `<0xNN>`. Llama, TinyLlama,
+    /// Mistral.
+    SentencePiece,
+}
+
+/// A BPE tokenizer, in either of the two families above.
 pub struct Tokenizer {
+    /// Which representation `vocab` uses.
+    family: Family,
     /// Token id -> its bytes, in the byte-level alphabet.
     vocab: Vec<Vec<u8>>,
     /// Those bytes -> id.
@@ -70,7 +90,7 @@ pub fn byte_to_unicode() -> [char; 256] {
 impl Tokenizer {
     /// Parse the artifact's tokenizer section.
     pub fn from_bytes(b: &[u8]) -> Result<Tokenizer, String> {
-        if b.len() < 20 || &b[..4] != TOK_MAGIC {
+        if b.len() < 24 || &b[..4] != TOK_MAGIC {
             return Err("not a ZTOK section".into());
         }
         let u32_at = |o: usize| -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) };
@@ -80,10 +100,18 @@ impl Tokenizer {
                 "tokenizer v{ver}, this build speaks v{TOK_VERSION}"
             ));
         }
-        let (n_vocab, n_merges, n_special) =
-            (u32_at(8) as usize, u32_at(12) as usize, u32_at(16) as usize);
+        let family = match u32_at(8) {
+            0 => Family::ByteLevel,
+            1 => Family::SentencePiece,
+            f => return Err(format!("unknown tokenizer family {f}")),
+        };
+        let (n_vocab, n_merges, n_special) = (
+            u32_at(12) as usize,
+            u32_at(16) as usize,
+            u32_at(20) as usize,
+        );
 
-        let mut o = 20usize;
+        let mut o = 24usize;
         let mut vocab = Vec::with_capacity(n_vocab);
         let mut ids = HashMap::with_capacity(n_vocab);
         for i in 0..n_vocab {
@@ -128,6 +156,7 @@ impl Tokenizer {
         special.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
 
         Ok(Tokenizer {
+            family,
             vocab,
             ids,
             ranks,
@@ -143,7 +172,16 @@ impl Tokenizer {
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let map = byte_to_unicode();
         let mut out = Vec::new();
-        let bytes = text.as_bytes();
+        // SentencePiece normalises before splitting: a space becomes
+        // U+2581, and one is prepended so the first word is treated
+        // like any other word that follows a space.
+        let owned;
+        let bytes = if self.family == Family::SentencePiece {
+            owned = sp_normalise(text);
+            owned.as_bytes()
+        } else {
+            text.as_bytes()
+        };
         let mut i = 0usize;
 
         while i < bytes.len() {
@@ -160,7 +198,14 @@ impl Tokenizer {
             // One pre-token: the GPT-2 split, approximated by the
             // categories it actually distinguishes.
             let j = next_boundary(bytes, i);
-            let piece: String = bytes[i..j].iter().map(|&b| map[b as usize]).collect();
+            // A byte-level vocabulary stores each byte as its own
+            // printable character; a SentencePiece one stores real
+            // UTF-8, so the slice goes through unchanged.
+            let piece: String = if self.family == Family::SentencePiece {
+                String::from_utf8_lossy(&bytes[i..j]).into_owned()
+            } else {
+                bytes[i..j].iter().map(|&b| map[b as usize]).collect()
+            };
             self.bpe(&piece, &mut out);
             i = j;
         }
@@ -227,6 +272,9 @@ impl Tokenizer {
     /// streaming caller diffs these bytes instead, where a prefix stays
     /// a prefix.
     pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
+        if self.family == Family::SentencePiece {
+            return self.decode_bytes_sp(ids);
+        }
         let map = byte_to_unicode();
         // Reverse the byte-level alphabet once per call; 256 entries.
         let mut back = HashMap::with_capacity(256);
@@ -256,6 +304,65 @@ impl Tokenizer {
         }
         bytes
     }
+
+    /// The SentencePiece decoder, as the checkpoint declares it:
+    /// replace U+2581 with a space, turn `<0xNN>` into that byte,
+    /// fuse, then strip one leading space.
+    fn decode_bytes_sp(&self, ids: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            let Some(tok) = self.vocab.get(id as usize) else {
+                continue;
+            };
+            if self.special.iter().any(|(sid, _)| *sid == id) {
+                bytes.extend_from_slice(tok);
+                continue;
+            }
+            // Byte fallback: a token spelled `<0xNN>` is one raw byte,
+            // which is how this family encodes anything its vocabulary
+            // has no token for.
+            if tok.len() == 6 && tok.starts_with(b"<0x") && tok.ends_with(b">") {
+                if let Ok(hex) = std::str::from_utf8(&tok[3..5]) {
+                    if let Ok(b) = u8::from_str_radix(hex, 16) {
+                        bytes.push(b);
+                        continue;
+                    }
+                }
+            }
+            // U+2581 (e2 96 81) stands for a space.
+            let mut k = 0usize;
+            while k < tok.len() {
+                if tok[k..].starts_with(&[0xe2, 0x96, 0x81]) {
+                    bytes.push(b' ');
+                    k += 3;
+                } else {
+                    bytes.push(tok[k]);
+                    k += 1;
+                }
+            }
+        }
+        // Strip the single space the normaliser prepended. Only one,
+        // and only at the very start.
+        if bytes.first() == Some(&b' ') {
+            bytes.remove(0);
+        }
+        bytes
+    }
+}
+
+/// Apply SentencePiece's normaliser: prepend U+2581, and write every
+/// space as U+2581.
+fn sp_normalise(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 3);
+    out.push('\u{2581}');
+    for c in text.chars() {
+        if c == ' ' {
+            out.push('\u{2581}');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// End of the pre-token starting at `i`.
@@ -265,6 +372,19 @@ impl Tokenizer {
 /// that follows, letters group with letters, digits with digits, and
 /// everything else runs together.
 fn next_boundary(b: &[u8], i: usize) -> usize {
+    // U+2581 marks a word start in a SentencePiece vocabulary, exactly
+    // as a leading space does in a byte-level one: it binds to the
+    // word that follows.
+    if b[i..].starts_with(&[0xe2, 0x96, 0x81]) {
+        let mut j = i + 3;
+        while j < b.len()
+            && !b[j..].starts_with(&[0xe2, 0x96, 0x81])
+            && (b[j].is_ascii_alphanumeric() || b[j] >= 0x80)
+        {
+            j += 1;
+        }
+        return j;
+    }
     let class = |c: u8| -> u8 {
         if c.is_ascii_alphabetic() || c >= 0x80 {
             1

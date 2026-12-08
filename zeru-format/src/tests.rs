@@ -370,6 +370,7 @@ fn streaming_a_split_character() {
     let mut b = Vec::new();
     b.extend_from_slice(TOK_MAGIC);
     b.extend_from_slice(&TOK_VERSION.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // ByteLevel
     b.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes()); // merges
     b.extend_from_slice(&0u32.to_le_bytes()); // specials
@@ -416,4 +417,49 @@ fn streaming_a_split_character() {
         out
     };
     assert_ne!(naive, "🌟ok", "string diffing is what broke");
+}
+
+/// A SentencePiece vocabulary decodes by different rules.
+///
+/// U+2581 stands for a space and `<0xNN>` for a byte the vocabulary
+/// has no token for. Decoding such a checkpoint with the byte-level
+/// rules does not fail -- it returns text with the separators showing
+/// through, which reads as a bad model rather than a bad tokenizer.
+#[test]
+fn sentencepiece_decodes_by_its_own_rules() {
+    use crate::tokenizer::{Tokenizer, TOK_MAGIC, TOK_VERSION};
+
+    // "▁The" "▁word" "s" then a newline through byte fallback.
+    let vocab: Vec<Vec<u8>> = vec![
+        "\u{2581}The".as_bytes().to_vec(),
+        "\u{2581}word".as_bytes().to_vec(),
+        b"s".to_vec(),
+        b"<0x0A>".to_vec(),
+    ];
+    let mut b = Vec::new();
+    b.extend_from_slice(TOK_MAGIC);
+    b.extend_from_slice(&TOK_VERSION.to_le_bytes());
+    b.extend_from_slice(&1u32.to_le_bytes()); // SentencePiece
+    b.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    for v in &vocab {
+        b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        b.extend_from_slice(v);
+    }
+    let t = Tokenizer::from_bytes(&b).expect("sp tokenizer");
+
+    // U+2581 becomes a space, the leading one is stripped, and the
+    // byte-fallback token becomes a real newline.
+    assert_eq!(t.decode(&[0, 1, 2, 3]), "The words\n");
+
+    // The same ids under byte-level rules leak the separators -- the
+    // symptom this distinction exists to prevent.
+    let mut bl = b.clone();
+    bl[8..12].copy_from_slice(&0u32.to_le_bytes()); // claim ByteLevel
+    let wrong = Tokenizer::from_bytes(&bl).expect("byte-level view");
+    assert!(
+        wrong.decode(&[0, 1, 2, 3]).contains('\u{2581}'),
+        "byte-level rules leave U+2581 in the text"
+    );
 }

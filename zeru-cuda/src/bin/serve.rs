@@ -284,7 +284,7 @@ fn main() {
     let moff = d.load_module(PTX_OFF.as_bytes()).unwrap();
     let mdec = d.load_module(PTX_DEC.as_bytes()).unwrap();
     let f_embed = moff.function("embed_lookup_batch").unwrap();
-    let f_embed_f16 = moff.function("embed_lookup_f16").unwrap();
+    let f_embed_f16 = moff.function("embed_lookup_f16_batch").unwrap();
     let f_norm = moff.function("rmsnorm_batch").unwrap();
     let f_norm_heads = moff.function("rmsnorm_heads_batch").unwrap();
     let f_accum = moff.function("accum_rmsnorm_batch").unwrap();
@@ -373,7 +373,16 @@ fn main() {
     // need no Python and no checkpoint beside it.
     let tok_sec = h.tokenizer;
     let tokenizer = if tok_sec.len > 0 {
-        Tokenizer::from_bytes(art.section(tok_sec)).ok()
+        // Report why a present section would not parse. Discarding the
+        // error here reads as "no tokenizer", which sends you looking
+        // at the compiler instead of at the version mismatch.
+        match Tokenizer::from_bytes(art.section(tok_sec)) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("artifact has a tokenizer section but it did not parse: {e}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -543,21 +552,32 @@ fn main() {
         unsafe {
             let mut eb = embed;
             if embed_f16 {
-                // No batched f16 lookup yet; those checkpoints go
-                // through `run`.
-                eprintln!("serve needs a quantised embedding; use `run`");
-                std::process::exit(1);
+                // A full-precision table, which is what untied
+                // embeddings compile to: the lookup is a row copy, so
+                // quantising it would cost accuracy on every token and
+                // save nothing at the head.
+                let (mut ew, mut ec) = (embed.w, embed.cols);
+                f_embed_f16
+                    .launch((ec.div_ceil(256), nb, 1), (256, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(),
+                        x.ptr_arg(),
+                        arg(&mut ew),
+                        arg(&mut ec),
+                        d_tokens.ptr_arg(),
+                        arg(&mut nb),
+                    ])
+                    .unwrap();
+            } else {
+                f_embed
+                    .launch(((dm as u32).div_ceil(256), nb, 1), (256, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(),
+                        x.ptr_arg(),
+                        arg(&mut eb),
+                        d_tokens.ptr_arg(),
+                        arg(&mut nb),
+                    ])
+                    .unwrap();
             }
-            let _ = &f_embed_f16;
-            f_embed
-                .launch(((dm as u32).div_ceil(256), nb, 1), (256, 1, 1), 0, &mut [
-                    art.weights().ptr_arg(),
-                    x.ptr_arg(),
-                    arg(&mut eb),
-                    d_tokens.ptr_arg(),
-                    arg(&mut nb),
-                ])
-                .unwrap();
 
             
 
