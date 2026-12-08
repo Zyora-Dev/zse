@@ -70,6 +70,19 @@ fn bf16_to_f16(b: u16) -> u16 {
     sign | ((exp as u16) << 10) | m
 }
 
+/// What to write at a destination offset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    /// Copy the source tensor's bytes, converting BF16 to F16.
+    Copy,
+    /// Quantise the source and write the packed nibbles.
+    QuantWeight,
+    /// Quantise the source and write the per-group scales.
+    QuantScales,
+    /// ...and the biases.
+    QuantBiases,
+}
+
 pub struct Compiler<'a> {
     arch: &'a Arch,
     st: &'a SafeTensors,
@@ -77,8 +90,13 @@ pub struct Compiler<'a> {
     /// Name -> index, so ops can reference tensors without string lookups
     /// at runtime.
     index: HashMap<String, TensorId>,
-    /// Flat list of (source name, destination offset) to copy.
-    copies: Vec<(String, u64)>,
+    /// Flat list of (source name, destination offset, what to write).
+    ///
+    /// Most entries are a straight copy. A checkpoint that ships full
+    /// precision gets `Quantise`, which reads the source and produces
+    /// the 4-bit triple the kernels expect -- so Zeru compiles a raw
+    /// HuggingFace model without MLX in the pipeline.
+    copies: Vec<(String, u64, Part)>,
     cursor: u64,
     /// Per-(layer, expert) byte ranges, flat: layer * n_experts + e.
     /// Empty for a dense model.
@@ -135,11 +153,40 @@ impl<'a> Compiler<'a> {
         // full precision. Only the embedding is supported that way: its
         // lookup is a row copy, whereas an unquantised matmul weight
         // would need a different kernel entirely.
+        // A checkpoint that ships full precision is quantised here
+        // rather than refused: Zeru makes the 4-bit layout its kernels
+        // read, so a raw HuggingFace model compiles without MLX in the
+        // pipeline.
+        //
+        // The embedding is the exception that stays full precision:
+        // its lookup is a row copy, so quantising it buys size at the
+        // cost of accuracy on every token with no speed to show for
+        // it. `run` has the f16 lookup for exactly that case.
         let unquantised = self.st.info(&format!("{base}.scales")).is_none();
-        if unquantised && key != "embed" {
+        // The embedding alone may stay full precision: its lookup is a
+        // row copy, so quantising costs accuracy on every token and
+        // buys only size. That exception does not survive tied
+        // embeddings, where the lm_head IS this tensor and its matvec
+        // unpacks nibbles -- leaving it f16 there produced a model that
+        // ran at full speed and emitted garbage.
+        let embed_is_also_head = self.arch.behaviour.tied_embeddings;
+        let quantise_here = unquantised && (key != "embed" || embed_is_also_head);
+        if quantise_here && !matches!(wi.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
             return Err(format!(
-                "'{base}' is not quantised (no '{base}.scales'); \
-only the embedding may be full precision"
+                "'{base}.weight' is {:?}; cannot quantise it",
+                wi.dtype
+            ));
+        }
+        if quantise_here && wi.shape.len() != 2 {
+            return Err(format!(
+                "'{base}.weight' has {} dimensions; quantising needs 2",
+                wi.shape.len()
+            ));
+        }
+        if quantise_here && wi.shape[1] % self.arch.group_size != 0 {
+            return Err(format!(
+                "'{base}.weight' has {} columns, not a multiple of group {}",
+                wi.shape[1], self.arch.group_size
             ));
         }
 
@@ -155,9 +202,13 @@ only the embedding may be full precision"
         // dimension is the expert count and is dropped; a per-expert
         // tensor already has the right value. The runtime then indexes
         // expert e at row e*rows with no knowledge of the source layout.
-        let (rows, cols) = if unquantised {
-            // Full precision: shape is already [rows, cols], with no
-            // nibble packing to undo.
+        let (rows, cols) = if unquantised && !quantise_here {
+            // Full precision, kept that way: shape is already
+            // [rows, cols] with no nibble packing to undo.
+            (wi.shape[0] as u32, wi.shape[1] as u32)
+        } else if quantise_here {
+            // Quantising: the source is [rows, cols] and the packed
+            // result addresses the same columns.
             (wi.shape[0] as u32, wi.shape[1] as u32)
         } else if wi.shape.len() == 3 {
             (
@@ -173,24 +224,63 @@ only the embedding may be full precision"
 
         self.align();
         let w_off = self.cursor;
-        let w_len = self.size_of(&format!("{base}.weight"))?;
-        self.copies.push((format!("{base}.weight"), w_off));
+        let (w_len, part) = if quantise_here {
+            // 4 bits per weight, eight to a u32.
+            let n = (wi.shape[0] * wi.shape[1]) as u64;
+            (n / 2, Part::QuantWeight)
+        } else {
+            (self.size_of(&format!("{base}.weight"))?, Part::Copy)
+        };
+        self.copies.push((format!("{base}.weight"), w_off, part));
         self.cursor += w_len;
 
         // An unquantised tensor has neither scales nor biases. Zero
         // lengths are how the runtime recognises it.
-        let (s_off, s_len) = if unquantised {
+        let groups_total = (wi.shape[0] * wi.shape[1] / self.arch.group_size) as u64;
+        let (s_off, s_len) = if quantise_here {
+            self.align();
+            let o = self.cursor;
+            let l = groups_total * 2; // one f16 per group
+            self.copies
+                .push((format!("{base}.weight"), o, Part::QuantScales));
+            self.cursor += l;
+            (o, l)
+        } else if unquantised {
             (0, 0)
         } else {
             self.align();
             let o = self.cursor;
             let l = self.size_of(&format!("{base}.scales"))?;
-            self.copies.push((format!("{base}.scales"), o));
+            self.copies.push((format!("{base}.scales"), o, Part::Copy));
             self.cursor += l;
             (o, l)
         };
 
         // Biases are absent for symmetric schemes; record len 0 then.
+        if quantise_here {
+            self.align();
+            let o = self.cursor;
+            let l = groups_total * 2;
+            self.copies
+                .push((format!("{base}.weight"), o, Part::QuantBiases));
+            self.cursor += l;
+            let id = self.tensors.len() as TensorId;
+            self.tensors.push(TensorDesc {
+                data_offset: w_off,
+                data_len: w_len,
+                scales_offset: s_off,
+                scales_len: s_len,
+                biases_offset: o,
+                biases_len: l,
+                rows,
+                cols,
+                role,
+                _pad: [0; 3],
+            });
+            self.index.insert(base.to_string(), id);
+            return Ok(id);
+        }
+
         let (b_off, b_len) = match self
             .st
             .info(&format!("{base}.biases"))
@@ -200,7 +290,7 @@ only the embedding may be full precision"
                 self.align();
                 let o = self.cursor;
                 let l = self.size_of(&format!("{base}.biases"))?;
-                self.copies.push((format!("{base}.biases"), o));
+                self.copies.push((format!("{base}.biases"), o, Part::Copy));
                 self.cursor += l;
                 (o, l)
             }
@@ -237,7 +327,7 @@ only the embedding may be full precision"
         self.align();
         let off = self.cursor;
         let len = (t.end - t.start) as u64;
-        self.copies.push((name.to_string(), off));
+        self.copies.push((name.to_string(), off, Part::Copy));
         self.cursor += len;
 
         let id = self.tensors.len() as TensorId;
@@ -293,7 +383,7 @@ only the embedding may be full precision"
         for e in 0..self.arch.n_experts {
             let n = format!("{}.weight", self.arch.tensor(proj, layer, e));
             let len = self.size_of(&n)?;
-            self.copies.push((n, self.cursor));
+            self.copies.push((n, self.cursor, Part::Copy));
             self.cursor += len;
         }
         let w_len = self.cursor - w_off;
@@ -303,7 +393,7 @@ only the embedding may be full precision"
         for e in 0..self.arch.n_experts {
             let n = format!("{}.scales", self.arch.tensor(proj, layer, e));
             let len = self.size_of(&n)?;
-            self.copies.push((n, self.cursor));
+            self.copies.push((n, self.cursor, Part::Copy));
             self.cursor += len;
         }
         let s_len = self.cursor - s_off;
@@ -315,7 +405,7 @@ only the embedding may be full precision"
             for e in 0..self.arch.n_experts {
                 let n = format!("{}.biases", self.arch.tensor(proj, layer, e));
                 let len = self.size_of(&n)?;
-                self.copies.push((n, self.cursor));
+                self.copies.push((n, self.cursor, Part::Copy));
                 self.cursor += len;
             }
             b_len = self.cursor - b_off;
@@ -794,11 +884,57 @@ only the embedding may be full precision"
         // BF16 scales and biases are converted to F16 on the way: the
         // kernels read `__half`, and a BF16 tensor read as F16 is NaN for
         // most values.
-        for (name, off) in &self.copies {
+        // Quantising a tensor produces three parts from one source, so
+        // the result is cached rather than computed three times: a
+        // 32000x2048 embedding is 65M values.
+        let mut quantised: Option<(String, crate::quant::Quantised)> = None;
+
+        for (name, off, part) in &self.copies {
             let info = self
                 .st
                 .info(name)
                 .ok_or_else(|| format!("missing tensor '{name}' at write time"))?;
+
+            if *part != Part::Copy {
+                if quantised.as_ref().map(|(n, _)| n != name).unwrap_or(true) {
+                    let vals = read_as_f32(self.st, name)?;
+                    let (rows, cols) = (info.shape[0], info.shape[1]);
+                    let q = crate::quant::quantise(
+                        &vals,
+                        rows,
+                        cols,
+                        crate::quant::Scheme {
+                            bits: self.arch.bits as u32,
+                            group_size: self.arch.group_size,
+                        },
+                    )?;
+                    quantised = Some((name.clone(), q));
+                }
+                let (_, q) = quantised.as_ref().expect("just computed");
+                let bytes: &[u8] = match part {
+                    Part::QuantWeight => unsafe {
+                        core::slice::from_raw_parts(
+                            q.weight.as_ptr() as *const u8,
+                            q.weight.len() * 4,
+                        )
+                    },
+                    Part::QuantScales => unsafe {
+                        core::slice::from_raw_parts(
+                            q.scales.as_ptr() as *const u8,
+                            q.scales.len() * 2,
+                        )
+                    },
+                    _ => unsafe {
+                        core::slice::from_raw_parts(
+                            q.biases.as_ptr() as *const u8,
+                            q.biases.len() * 2,
+                        )
+                    },
+                };
+                wr(&mut f, s_weights.offset + off, bytes)?;
+                continue;
+            }
+
             if info.dtype == Dtype::BF16 {
                 let src: Vec<u16> = self.st.typed(name, Dtype::BF16)?;
                 let conv: Vec<u16> = src.into_iter().map(bf16_to_f16).collect();
@@ -838,4 +974,23 @@ pub fn is_quantised(st: &SafeTensors, base: &str) -> bool {
             .info(&format!("{base}.weight"))
             .map(|t| t.dtype == Dtype::U32)
             .unwrap_or(false)
+}
+
+/// Read a tensor as f32, whatever it is stored as.
+fn read_as_f32(st: &SafeTensors, name: &str) -> Result<Vec<f32>, String> {
+    let info = st.info(name).ok_or_else(|| format!("missing '{name}'"))?;
+    Ok(match info.dtype {
+        Dtype::BF16 => st
+            .typed::<u16>(name, Dtype::BF16)?
+            .iter()
+            .map(|&b| crate::quant::bf16_to_f32(b))
+            .collect(),
+        Dtype::F16 => st
+            .typed::<u16>(name, Dtype::F16)?
+            .iter()
+            .map(|&b| crate::quant::f16_to_f32(b))
+            .collect(),
+        Dtype::F32 => st.typed::<f32>(name, Dtype::F32)?,
+        d => return Err(format!("'{name}' is {d:?}; cannot quantise it")),
+    })
 }

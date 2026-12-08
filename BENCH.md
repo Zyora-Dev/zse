@@ -4783,3 +4783,57 @@ and ours loses again on top. The number that matters is the 9.008%
 against an original that was never quantised.
 
 The pipeline no longer needs MLX.
+
+## Wired in: a raw HuggingFace checkpoint compiles
+
+```
+Qwen/Qwen2.5-0.5B-Instruct, BF16, straight from HuggingFace
+  0.95 GB -> 0.48 GB in 6.7 s
+```
+
+No MLX anywhere in that path. The artifact serves over HTTP:
+
+```
+"The capital of France is" -> " moving to the capital of Belgium on their 100th"
+"Name a color."            -> "The color you're looking for is \"Blue\""
+```
+
+Coherent English from a model Zeru quantised itself.
+
+The continuation differs from the MLX-quantised build of the same
+model, which is expected: two quantisations of the same weights are two
+different models under greedy decoding, and 9% per-weight error is
+enough to diverge within a few tokens.
+
+## The bug: tied embeddings
+
+The first attempt ran at full speed and emitted garbage. `inspect`
+showed why:
+
+| | ours | MLX |
+|---|---|---|
+| `QuantTable` | w 272.3 MB, s 0.0, b 0.0 | w 68.1 MB, s 4.3, b 4.3 |
+
+272.3 MB is `151936 x 896 x 2` -- the embedding stored as f16, which
+was deliberate: its lookup is a row copy, so quantising costs accuracy
+on every token and buys only size.
+
+That exception does not survive **tied embeddings**. Qwen2.5 ties
+`lm_head` to `embed_tokens`, so the tensor left full precision is the
+one the lm_head matvec unpacks as nibbles. Quantising it when the
+weights are tied gives 68.1 MB with scales and biases, matching MLX
+exactly, and the model generates.
+
+An exception that is correct in isolation can be wrong once another
+part of the model shares the tensor.
+
+## Structure
+
+The copy list gained a third field saying what to write: `Copy`, or one
+of `QuantWeight` / `QuantScales` / `QuantBiases`. Quantising produces
+three parts from one source, so the result is cached between them --
+a 151936 x 896 embedding is 136M values and computing it three times
+would be minutes rather than seconds.
+
+MLX-quantised models are untouched: Qwen3, OLMoE, Gemma 2 and TinyLlama
+all emit the same tokens as before.
