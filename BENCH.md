@@ -4537,3 +4537,70 @@ That is a stated limit rather than a bug -- its `embed_tokens` is BF16
 and only `run` has the f16 lookup path.
 
 Qwen2.5 and OLMoE both match `run`.
+
+---
+
+# Qwen3 batched: two bugs, both found by the same walk (2026-12-08)
+
+The ground-truth walk passed every stage for Qwen3 -- embedding, norm1,
+q projection, attention output, router logits all matched the artifact
+exactly -- and step 0 produced the right token. Step 1 onwards was all
+NaN.
+
+**A per-head norm run over the whole projection.** Qwen3 norms each
+attention head separately: the weight is `head_dim` long and applies to
+every head, so a 4096-element q projection is 32 independent norms of
+128. `serve` used the whole-projection kernel, reading 32x past the end
+of the weight and mixing every head's magnitude into one scale. Step 0
+survived because the residual is small; step 1 did not. Added
+`rmsnorm_heads_batch`, grid (head, seq).
+
+**Two match arms on the same pattern.** `OpKind::Prefetch if op.imm == 0`
+appeared twice, and the first shadowed the second, so `qk_per_head` was
+never set and the per-head kernel never ran. The compiler does not warn
+about an unreachable guard clause, and the symptom -- `per_head false`
+on a model that needs it -- was only visible once the binding was
+printed.
+
+## serve matches run
+
+| model | batch 1, 2, 4, 8 |
+|---|---|
+| Qwen3-30B-A3B | **matches** |
+| OLMoE-1B-7B | **matches** |
+| Qwen2.5-0.5B | **matches** |
+| Gemma-2-2b | refused: sandwich norms, use `run` |
+| TinyLlama | refused: BF16 embedding, use `run` |
+
+Both refusals are stated limits that name the alternative, not
+failures.
+
+## Concurrency
+
+| batch | OLMoE agg | per user | Qwen3 agg | per user |
+|---|---|---|---|---|
+| 1 | 210.2 | 211.0 | 50.5 | 50.5 |
+| 2 | 349.0 | 175.1 | 89.3 | 44.7 |
+| 4 | 514.2 | 128.9 | 144.4 | 36.1 |
+| 8 | **671.8** | 84.2 | **208.1** | 26.0 |
+
+**3.2x on OLMoE, 4.1x on Qwen3** at batch 8, with per-user latency
+degrading smoothly rather than collapsing. Both beat the 1.35x the
+matvec microbenchmark predicted: that measured one kernel in isolation,
+while a real step amortises the whole launch sequence across sequences.
+
+## What the technique was worth
+
+Five bugs in `serve`, all found by checking one pipeline against
+arithmetic the host can do exactly, after two false leads from comparing
+two pipelines against each other:
+
+| bug | symptom |
+|---|---|
+| prompt never prefilled | attention read uninitialised pages |
+| positions off by one | each step overwrote the previous token's KV |
+| widening in place | f32 writes landed on f16 inputs |
+| router read f16 as f32 | logits in [-0.014, 0], selections arbitrary |
+| per-head norm over whole projection | correct at step 0, NaN after |
+
+Every one produced output that looked plausible rather than crashing.

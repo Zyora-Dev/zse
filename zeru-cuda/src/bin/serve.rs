@@ -15,7 +15,7 @@
 //! serve <artifact.zeru> [--batch N] [--tokens N] [--device N]
 //! ```
 
-use zeru_cuda::batch::{Batch, Finish};
+use zeru_cuda::batch::Batch;
 use zeru_cuda::*;
 use zeru_format::tape::{OpKind, TensorDesc};
 
@@ -74,6 +74,10 @@ struct Layer {
     norm1: u64,
     norm2: u64,
     q_norm: u64,
+    /// True when the q/k norm weight is [head_dim] rather than the
+    /// whole projection. Qwen3 norms each head separately; OLMoE does
+    /// not. Read from the tensor's recorded length.
+    qk_per_head: bool,
     k_norm: u64,
     q: OffQ4,
     k: OffQ4,
@@ -149,6 +153,7 @@ fn main() {
     let (mut pn1, mut pq, mut pk, mut pv, mut po) =
         (0u64, OffQ4::default(), OffQ4::default(), OffQ4::default(), OffQ4::default());
     let mut pbias: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
+    let (mut pqk, mut pqk_on, mut pqk_head) = ((0u64, 0u64), false, false);
     // Prefetch imm=0 carries the q/k norms; AttnQkv.imm says whether they apply.
     let mut pqk: (u64, u64) = (0, 0);
     let mut pqk_on = false;
@@ -173,10 +178,15 @@ fn main() {
             // imm=0 carries the q/k norms. run.rs applies these; dropping
             // them silently is what made serve disagree at batch 1.
             OpKind::Prefetch if op.imm == 0 => {
+                // q/k norms ride here. `rows` is the weight's element
+                // count, so head_dim means each head is normed
+                // separately -- Qwen3 does, OLMoE does not.
                 pqk = (
                     t(0).map(|x| x.data_offset).unwrap_or(0),
                     t(1).map(|x| x.data_offset).unwrap_or(0),
                 );
+                pqk_on = t(0).is_some();
+                pqk_head = t(0).map(|x| x.rows as usize == hd).unwrap_or(false);
             }
             OpKind::Prefetch if op.imm == 2 => {
                 pbias = (
@@ -214,6 +224,7 @@ fn main() {
                     norm1: pn1,
                     norm2,
                     q_norm: if pqk_on { pqk.0 } else { 0 },
+                    qk_per_head: pqk_head,
                     k_norm: if pqk_on { pqk.1 } else { 0 },
                     q: with_bias(pq, pbias.0),
                     k: with_bias(pk, pbias.1),
@@ -253,12 +264,14 @@ fn main() {
     }
     assert_eq!(layers.len(), n_layers, "tape layer count disagrees with header");
 
+
     // --- kernels --------------------------------------------------------
     let moff = d.load_module(PTX_OFF.as_bytes()).unwrap();
     let mdec = d.load_module(PTX_DEC.as_bytes()).unwrap();
     let f_embed = moff.function("embed_lookup_batch").unwrap();
     let f_embed_f16 = moff.function("embed_lookup_f16").unwrap();
     let f_norm = moff.function("rmsnorm_batch").unwrap();
+    let f_norm_heads = moff.function("rmsnorm_heads_batch").unwrap();
     let f_accum = moff.function("accum_rmsnorm_batch").unwrap();
     let f_mv = moff.function("q4_matvec_batch_h").unwrap();
     let f_attn = moff.function("paged_attention_batch").unwrap();
@@ -359,8 +372,6 @@ fn main() {
         std::collections::HashMap::new();
     let mut lat: Vec<f64> = Vec::new();
 
-    let trace = std::env::var("ZERU_TRACE_LAYERS").is_ok();
-    let dump_logits = std::env::var("ZERU_DUMP_LOGITS").is_ok();
     let t0 = std::time::Instant::now();
     let mut steps = 0usize;
     let total_seqs = b * 2; // admit twice the width, so slots recycle
@@ -433,55 +444,10 @@ fn main() {
                 ])
                 .unwrap();
 
-            if dump_logits && steps == 0 {
-                d.sync().unwrap();
-                let got: Vec<u16> = x.download(8).unwrap();
-                // Dequantise the same row from the mapped artifact.
-                let w = art.weights_host();
-                let tok = 1usize;
-                let words = dm / 8;
-                let groups = dm / group as usize;
-                let rd32 = |o: usize| u32::from_le_bytes(
-                    [w[o], w[o + 1], w[o + 2], w[o + 3]]);
-                let rd16 = |o: usize| u16::from_le_bytes([w[o], w[o + 1]]);
-                let mut want = Vec::new();
-                for i in 0..8usize {
-                    let word = rd32(embed.w as usize + (tok * words + i / 8) * 4);
-                    let nib = (word >> ((i % 8) * 4)) & 0xf;
-                    let g = i / group as usize;
-                    let sv = half_bits_to_f32(
-                        rd16(embed.s as usize + (tok * groups + g) * 2));
-                    let bv = half_bits_to_f32(
-                        rd16(embed.b as usize + (tok * groups + g) * 2));
-                    want.push(nib as f32 * sv + bv);
-                }
-                eprintln!("  embed got:  {:?}",
-                    got.iter().map(|&h| (half_bits_to_f32(h) * 1e4).round() / 1e4)
-                        .collect::<Vec<_>>());
-                eprintln!("  embed want: {:?}",
-                    want.iter().map(|v| (v * 1e4).round() / 1e4).collect::<Vec<_>>());
-            }
+            
 
             for (li, l) in layers.iter().enumerate() {
-                if dump_logits && steps == 0 && li == 0 {
-                    d.sync().unwrap();
-                    let xs: Vec<u16> = x.download(dm).unwrap();
-                    let w = art.weights_host();
-                    let rd16 = |o: usize| u16::from_le_bytes([w[o], w[o + 1]]);
-                    let ss: f32 = xs.iter()
-                        .map(|&h| { let v = half_bits_to_f32(h); v * v })
-                        .sum();
-                    let sc = 1.0f32 / (ss / dm as f32 + 1e-5).sqrt();
-                    let want: Vec<f32> = (0..8)
-                        .map(|i| {
-                            half_bits_to_f32(xs[i]) * sc
-                                * half_bits_to_f32(rd16(l.norm1 as usize + i * 2))
-                        })
-                        .collect();
-                    eprintln!("  norm1 want: {:?}",
-                        want.iter().map(|v| (v * 1e4).round() / 1e4)
-                            .collect::<Vec<_>>());
-                }
+                
 
                 let mut n1 = l.norm1;
                 f_norm
@@ -507,42 +473,9 @@ fn main() {
                     .unwrap();
                 }
 
-                if dump_logits && steps == 0 && li == 0 {
-                    d.sync().unwrap();
-                    let got: Vec<u16> = xn.download(8).unwrap();
-                    eprintln!("  norm1 got:  {:?}",
-                        got.iter().map(|&h| (half_bits_to_f32(h) * 1e4).round() / 1e4)
-                            .collect::<Vec<_>>());
-                    // Row 0 of the q projection, computed on the host
-                    // from the same xn the kernel just read.
-                    let xall: Vec<u16> = xn.download(dm).unwrap();
-                    let w = art.weights_host();
-                    let rd32 = |o: usize| u32::from_le_bytes(
-                        [w[o], w[o + 1], w[o + 2], w[o + 3]]);
-                    let rd16 = |o: usize| u16::from_le_bytes([w[o], w[o + 1]]);
-                    let words = dm / 8;
-                    let groups = dm / group as usize;
-                    let mut acc = 0.0f32;
-                    for v in 0..words {
-                        let word = rd32(l.q.w as usize + v * 4);
-                        let g = v / (group as usize / 8);
-                        let sv = half_bits_to_f32(rd16(l.q.s as usize + g * 2));
-                        let bv = half_bits_to_f32(rd16(l.q.b as usize + g * 2));
-                        for k in 0..8 {
-                            let nib = (word >> (k * 4)) & 0xf;
-                            acc += (nib as f32 * sv + bv)
-                                * half_bits_to_f32(xall[v * 8 + k]);
-                        }
-                    }
-                    let _ = groups;
-                    eprintln!("  q[0] want:  {:.5}", acc);
-                }
+                
 
-                if dump_logits && steps == 0 && li == 0 {
-                    d.sync().unwrap();
-                    let g: Vec<u16> = qb.download(1).unwrap();
-                    eprintln!("  q[0] got:   {:.5}", half_bits_to_f32(g[0]));
-                }
+                
 
                 // q/k norm, when the artifact carries it. rmsnorm_batch
                 // normalises one row of `stride` per sequence; q/k are
@@ -550,21 +483,42 @@ fn main() {
                 // projection exactly as run.rs does it.
                 let (qsrc, ksrc) = if l.q_norm != 0 {
                     let (mut qo, mut ko) = (l.q_norm, l.k_norm);
-                    let (mut qd, mut kvd) = (qdim as u32, kvdim as u32);
-                    f_norm
-                        .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
-                            qb.ptr_arg(), art.weights().ptr_arg(), qn.ptr_arg(),
-                            arg(&mut qo), arg(&mut qd), arg(&mut eps),
-                            arg(&mut nb), arg(&mut zero_i32),
-                        ])
-                        .unwrap();
-                    f_norm
-                        .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
-                            kb.ptr_arg(), art.weights().ptr_arg(), kn.ptr_arg(),
-                            arg(&mut ko), arg(&mut kvd), arg(&mut eps),
-                            arg(&mut nb), arg(&mut zero_i32),
-                        ])
-                        .unwrap();
+                    if l.qk_per_head {
+                        // Qwen3: each head normed separately, with a
+                        // head_dim-long weight shared across heads.
+                        let (mut hdv, mut qh, mut kh) =
+                            (hd as u32, shape.n_heads, shape.n_kv_heads);
+                        f_norm_heads
+                            .launch((qh, nb, 1), (128, 1, 1), 0, &mut [
+                                qb.ptr_arg(), art.weights().ptr_arg(), qn.ptr_arg(),
+                                arg(&mut qo), arg(&mut hdv), arg(&mut qh),
+                                arg(&mut eps), arg(&mut nb), arg(&mut zero_i32),
+                            ])
+                            .unwrap();
+                        f_norm_heads
+                            .launch((kh, nb, 1), (128, 1, 1), 0, &mut [
+                                kb.ptr_arg(), art.weights().ptr_arg(), kn.ptr_arg(),
+                                arg(&mut ko), arg(&mut hdv), arg(&mut kh),
+                                arg(&mut eps), arg(&mut nb), arg(&mut zero_i32),
+                            ])
+                            .unwrap();
+                    } else {
+                        let (mut qd, mut kvd) = (qdim as u32, kvdim as u32);
+                        f_norm
+                            .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
+                                qb.ptr_arg(), art.weights().ptr_arg(), qn.ptr_arg(),
+                                arg(&mut qo), arg(&mut qd), arg(&mut eps),
+                                arg(&mut nb), arg(&mut zero_i32),
+                            ])
+                            .unwrap();
+                        f_norm
+                            .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
+                                kb.ptr_arg(), art.weights().ptr_arg(), kn.ptr_arg(),
+                                arg(&mut ko), arg(&mut kvd), arg(&mut eps),
+                                arg(&mut nb), arg(&mut zero_i32),
+                            ])
+                            .unwrap();
+                    }
                     (&qn, &kn)
                 } else {
                     (&qb, &kb)
@@ -617,17 +571,7 @@ fn main() {
                     ])
                     .unwrap();
 
-                if dump_logits && steps == 0 && li == 0 {
-                    d.sync().unwrap();
-                    let got: Vec<u16> = ao.download(8).unwrap();
-                    let want: Vec<u16> = vb.download(8).unwrap();
-                    eprintln!("  attn got:   {:?}",
-                        got.iter().map(|&h| (half_bits_to_f32(h) * 1e5).round() / 1e5)
-                            .collect::<Vec<_>>());
-                    eprintln!("  attn want:  {:?} (= v, softmax over one key)",
-                        want.iter().map(|&h| (half_bits_to_f32(h) * 1e5).round() / 1e5)
-                            .collect::<Vec<_>>());
-                }
+                
 
                 // Output projection into f32, then residual + norm.
                 let mut po2 = l.o;
@@ -649,17 +593,7 @@ fn main() {
                     ])
                     .unwrap();
 
-                if dump_logits && steps == 0 && li == 0 {
-                    d.sync().unwrap();
-                    let xs: Vec<u16> = x.download(8).unwrap();
-                    let pr: Vec<f32> = proj.download(8).unwrap();
-                    eprintln!("  resid x:    {:?}",
-                        xs.iter().map(|&h| (half_bits_to_f32(h) * 1e5).round() / 1e5)
-                            .collect::<Vec<_>>());
-                    eprintln!("  proj:       {:?}",
-                        pr.iter().map(|v| (v * 1e5).round() / 1e5)
-                            .collect::<Vec<_>>());
-                }
+                
 
                 if !is_dense {
                     let mut pr = l.router;
@@ -681,48 +615,7 @@ fn main() {
                         .unwrap();
                 }
 
-                if dump_logits && steps == 0 && li == 0 && !is_dense {
-                    d.sync().unwrap();
-                    let ids: Vec<u32> = sel.download(na).unwrap();
-                    let ws: Vec<f32> = selw.download(na).unwrap();
-                    let rl: Vec<f32> = rlog.download(shape.n_experts as usize).unwrap();
-                    // Top-k of the router logits, computed on the host.
-                    let mut rank: Vec<(usize, f32)> =
-                        rl.iter().copied().enumerate().collect();
-                    rank.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-                    let want: Vec<u32> =
-                        rank[..na].iter().map(|(i, _)| *i as u32).collect();
-                    eprintln!("  router got:  {ids:?}");
-                    eprintln!("  router want: {want:?}");
-                    eprintln!("  weights sum: {:.5} (norm_topk={})",
-                              ws.iter().sum::<f32>(), l.norm_topk);
-                    eprintln!("  logit range: {:.3} .. {:.3}",
-                              rl.iter().cloned().fold(f32::INFINITY, f32::min),
-                              rl.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
-                    let xall: Vec<u16> = xn.download(dm).unwrap();
-                    let w = art.weights_host();
-                    let rd32 = |o: usize| u32::from_le_bytes(
-                        [w[o], w[o + 1], w[o + 2], w[o + 3]]);
-                    let rd16 = |o: usize| u16::from_le_bytes([w[o], w[o + 1]]);
-                    let words = dm / 8;
-                    let mut acc = 0.0f32;
-                    for v in 0..words {
-                        let word = rd32(l.router.w as usize + v * 4);
-                        let g = v / (group as usize / 8);
-                        let sv = half_bits_to_f32(rd16(l.router.s as usize + g * 2));
-                        let bv = half_bits_to_f32(rd16(l.router.b as usize + g * 2));
-                        for k in 0..8 {
-                            let nib = (word >> (k * 4)) & 0xf;
-                            acc += (nib as f32 * sv + bv)
-                                * half_bits_to_f32(xall[v * 8 + k]);
-                        }
-                    }
-                    eprintln!("  rlog[0] got {:.6}  want {:.6}", rl[0], acc);
-                    eprintln!("  xn rms {:.6}",
-                        (xall.iter().map(|&h| {
-                            let f = half_bits_to_f32(h); f * f
-                        }).sum::<f32>() / dm as f32).sqrt());
-                }
+                
 
                 let mut om = l.moe;
                 let mut gelu = 0i32;
@@ -759,22 +652,7 @@ fn main() {
             ])
             .unwrap();
             half_to_float(&d, &mdec, &logits_h, &logits, (n * vocab) as u32);
-            if dump_logits && steps == 0 {
-                d.sync().unwrap();
-                let v: Vec<f32> = logits.download(vocab).unwrap();
-                let mut top: Vec<(usize, f32)> =
-                    v.iter().copied().enumerate().collect();
-                top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-                eprintln!("  logits: {} finite of {vocab}",
-                          v.iter().filter(|x| x.is_finite()).count());
-                eprintln!("  top 5: {:?}",
-                          &top[..5].iter()
-                              .map(|(i, x)| (*i, (x * 1e3).round() / 1e3))
-                              .collect::<Vec<_>>());
-                eprintln!("  min {:.3} max {:.3}",
-                          v.iter().cloned().fold(f32::INFINITY, f32::min),
-                          v.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
-            }
+            
             f_argmax
                 .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
                     logits.ptr_arg(), arg(&mut vs), out_tok.ptr_arg(), arg(&mut nb),
@@ -783,6 +661,7 @@ fn main() {
         }
 
         let toks: Vec<u32> = out_tok.download(n).unwrap();
+        
         lat.push(t_step.elapsed().as_secs_f64() * 1e6);
         steps += 1;
 
@@ -803,6 +682,7 @@ fn main() {
         }
         sched.advance(&feed, &|_| false);
         for (id, _why) in sched.retire() {
+
             produced.push((id, live.remove(&id).unwrap_or_default()));
         }
     }
@@ -894,18 +774,6 @@ fn half_to_float(d: &Device, m: &Module, src: &DeviceBuffer, dst: &DeviceBuffer,
 
 
 /// RMS of the first `n` f16 values, for comparing two pipelines at the
-/// same point. Magnitudes diverge long before tokens do.
-fn rms_half(b: &DeviceBuffer, n: usize) -> f32 {
-    let h: Vec<u16> = b.download(n).unwrap();
-    let s: f32 = h
-        .iter()
-        .map(|&x| {
-            let v = half_bits_to_f32(x);
-            v * v
-        })
-        .sum();
-    (s / n as f32).sqrt()
-}
 
 fn half_bits_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;

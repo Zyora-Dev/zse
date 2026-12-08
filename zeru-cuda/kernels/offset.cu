@@ -986,6 +986,66 @@ extern "C" __global__ void rmsnorm_batch(
 }
 
 // Residual add fused with the norm of the result, per sequence.
+// Per-head RMSNorm across a batch.
+//
+// Qwen3 norms each attention head separately: the weight is
+// `head_dim` long and applies to every head, so a 4096-element q
+// projection is 32 independent norms of 128. Normalising the whole
+// projection with a 128-element weight reads 32x past the end of the
+// weight and mixes every head's magnitude into one scale, which
+// produced correct output at step 0 -- when the residual is small --
+// and NaN from step 1 onwards.
+//
+// Grid is (head, seq); one block per head per sequence.
+extern "C" __global__ void rmsnorm_heads_batch(
+    const __half* __restrict__ x,
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    unsigned long long w_off,
+    unsigned int head_dim,
+    unsigned int n_heads,
+    float eps,
+    unsigned int batch,
+    int offset_one)
+{
+    const unsigned int head = blockIdx.x;
+    const unsigned int seq = blockIdx.y;
+    if (head >= n_heads || seq >= batch) return;
+
+    const __half* weight = reinterpret_cast<const __half*>(weights + w_off);
+    const size_t base = ((size_t)seq * n_heads + head) * head_dim;
+    const __half* xs = x + base;
+    __half* os = out + base;
+    const unsigned int tid = threadIdx.x, n = blockDim.x;
+
+    float sum = 0.0f;
+    for (unsigned int i = tid; i < head_dim; i += n) {
+        const float v = __half2float(xs[i]);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, off);
+    __shared__ float partial[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    __shared__ float scale_sh;
+    if (tid == 0) {
+        float t = 0.0f;
+        const unsigned int nw = (n + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += partial[i];
+        scale_sh = rsqrtf(t / (float)head_dim + eps);
+    }
+    __syncthreads();
+    const float sc = scale_sh;
+    for (unsigned int i = tid; i < head_dim; i += n) {
+        const float w = offset_one ? (1.0f + __half2float(weight[i]))
+                                   : __half2float(weight[i]);
+        os[i] = __float2half(__half2float(xs[i]) * sc * w);
+    }
+}
+
 extern "C" __global__ void accum_rmsnorm_batch(
     __half* __restrict__ residual,
     const float* __restrict__ src,
