@@ -36,7 +36,7 @@ pub enum Finish {
 /// One sequence in flight.
 pub struct Seq {
     pub id: u64,
-    /// Tokens produced so far, including the prompt.
+    /// Positions whose KV is written. The next write goes here.
     pub len: u32,
     /// Pages holding this sequence's KV, in order.
     pub pages: Vec<PageId>,
@@ -45,6 +45,22 @@ pub struct Seq {
     /// Stop when `len` reaches this.
     pub max_len: u32,
     pub finished: Option<Finish>,
+    /// Prompt tokens not yet written to the KV cache.
+    ///
+    /// The scheduler owns this rather than the caller. Prefill moves
+    /// three pieces of state together -- how much KV exists, what the
+    /// sequence feeds next, and how much prompt is left -- and keeping
+    /// them in one place is what makes them impossible to leave
+    /// inconsistent. Patching them from outside is how prefill was
+    /// got wrong twice.
+    pub pending: Vec<u32>,
+}
+
+impl Seq {
+    /// Is this sequence still writing its prompt?
+    pub fn prefilling(&self) -> bool {
+        !self.pending.is_empty()
+    }
 }
 
 impl Seq {
@@ -126,12 +142,15 @@ impl Batch {
     ///
     /// Returns its id, or None when the batch is full or out of pages.
     /// Callers treat None as back-pressure rather than an error.
+    /// Admit a sequence whose prompt KV is already resident.
+    ///
+    /// `prompt_len` positions are taken as written, so the pages for
+    /// them are reserved up front. `admit_prompt` is the other case:
+    /// nothing resident, the prompt written a position per pass.
     pub fn admit(&mut self, first_token: u32, prompt_len: u32, max_len: u32) -> Option<u64> {
         if self.seqs.len() >= self.width {
             return None;
         }
-        // Enough pages for the prompt, which is already in the KV cache
-        // by the time a sequence joins the decode loop.
         let need = prompt_len.div_ceil(self.page).max(1) as usize;
         if self.free.len() < need {
             return None;
@@ -146,15 +165,62 @@ impl Batch {
             next_token: first_token,
             max_len,
             finished: None,
+            pending: Vec::new(),
         });
         self.stats.admitted += 1;
         Some(id)
     }
 
-    /// Record a step's output and grow or retire each sequence.
+    /// Admit a sequence with its whole prompt.
     ///
-    /// `tokens` is one per live sequence, in `seqs()` order. `stop` says
-    /// whether a token ends its sequence.
+    /// Nothing is resident yet: `len` is 0 and every prompt token is
+    /// pending. `take_prefill` walks them into the KV cache, however
+    /// many fit in a pass.
+    pub fn admit_prompt(&mut self, prompt: &[u32], _hint: u32, max_len: u32) -> Option<u64> {
+        if self.seqs.len() >= self.width || prompt.is_empty() {
+            return None;
+        }
+        if self.free.is_empty() {
+            return None;
+        }
+        let pages: Vec<PageId> = vec![self.free.pop()?];
+        let id = self.next_id;
+        self.next_id += 1;
+        self.seqs.push(Seq {
+            id,
+            len: 0,
+            pages,
+            next_token: prompt[0],
+            max_len,
+            finished: None,
+            pending: prompt[1..].to_vec(),
+        });
+        self.stats.admitted += 1;
+        Some(id)
+    }
+
+    /// Take a sequence's next prompt token, if it still has one.
+    ///
+    /// Returns None once the prompt is fully written, which is the
+    /// signal that a sampled token is real output. The scheduler owns
+    /// the prompt so that "how much KV exists" and "what is left to
+    /// write" cannot drift apart -- keeping them in separate maps is
+    /// what made prefill wrong twice.
+    pub fn consume_prompt(&mut self, id: u64) -> Option<u32> {
+        let s = self.seqs.iter_mut().find(|s| s.id == id)?;
+        if s.pending.is_empty() {
+            return None;
+        }
+        Some(s.pending.remove(0))
+    }
+
+    /// End a sequence on its own stop token.
+    pub fn stop(&mut self, id: u64) {
+        if let Some(s) = self.seqs.iter_mut().find(|s| s.id == id) {
+            s.finished = Some(Finish::Stopped);
+        }
+    }
+
     pub fn advance(&mut self, tokens: &[u32], stop: &dyn Fn(u32) -> bool) {
         debug_assert_eq!(tokens.len(), self.seqs.len());
         self.stats.steps += 1;
@@ -393,5 +459,53 @@ mod tests {
         b.advance(&[1, 1], &never_stop);
         // widths 1, 2, 2 -> mean 5/3
         assert!((b.stats.mean_width() - 5.0 / 3.0).abs() < 1e-9);
+    }
+
+    /// Prompt residency and KV length advance together.
+    ///
+    /// These were separate pieces of state -- `Batch` held the length,
+    /// a map beside it held the prompt -- and prefill was got wrong
+    /// twice because a caller updated one without the other. Holding
+    /// them in one place is the fix; this pins that they stay in step.
+    #[test]
+    fn the_prompt_is_consumed_exactly_once() {
+        let prompt = [11u32, 22, 33, 44];
+        let mut b = Batch::new(16, 16, 4);
+        let id = b.admit_prompt(&prompt, 0, 64).expect("admitted");
+
+        // Nothing is resident yet, and the first token is what the
+        // sequence feeds.
+        assert_eq!(b.seqs()[0].len, 0);
+        assert_eq!(b.seqs()[0].next_token, prompt[0]);
+        assert!(b.seqs()[0].prefilling());
+
+        // Each pass writes one position and takes the next prompt
+        // token, until none are left.
+        let mut fed = vec![prompt[0]];
+        for _ in 0..prompt.len() {
+            match b.consume_prompt(id) {
+                Some(t) => {
+                    b.advance(&[t], &|_| false);
+                    fed.push(t);
+                }
+                None => {
+                    // Prompt resident: the sampled token is output.
+                    b.advance(&[999], &|_| false);
+                    break;
+                }
+            }
+        }
+        assert_eq!(fed, vec![11, 22, 33, 44], "every prompt token, once");
+        assert!(!b.seqs()[0].prefilling(), "and no prompt left");
+        // Four passes wrote the four prompt positions. The fifth,
+        // which turns the last prompt token into the first output,
+        // has not run yet -- `consume_prompt` returning None is what
+        // tells the loop that the next sample is real output.
+        assert_eq!(
+            b.seqs()[0].len as usize,
+            prompt.len(),
+            "one position per pass, one per prompt token"
+        );
+        assert_eq!(b.consume_prompt(id), None, "and it stays consumed");
     }
 }

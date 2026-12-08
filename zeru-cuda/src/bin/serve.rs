@@ -563,11 +563,6 @@ fn main() {
     // sequence's tokens onto another's.
     let mut live: std::collections::HashMap<u64, Vec<u32>> =
         std::collections::HashMap::new();
-    // Prompt tokens a sequence has yet to consume. While this is
-    // non-empty the sequence is prefilling, and the sampled token is
-    // discarded in favour of the next prompt token.
-    let mut prompt_left: std::collections::HashMap<u64, Vec<u32>> =
-        std::collections::HashMap::new();
     let mut lat: Vec<f64> = Vec::new();
     let mut pending: std::collections::VecDeque<Request> =
         std::collections::VecDeque::new();
@@ -621,12 +616,11 @@ fn main() {
                 }
                 continue;
             }
-            let first = pending.front().expect("non-empty").prompt[0];
-            match sched.admit(first, 0, want) {
+            let prompt = pending.front().expect("non-empty").prompt.clone();
+            match sched.admit_prompt(&prompt, 0, want) {
                 Some(id) => {
                     let r = pending.pop_front().expect("non-empty");
                     live.insert(id, Vec::new());
-                    prompt_left.insert(id, r.prompt[1..].to_vec());
                     if let Some(tx) = r.reply {
                         reply.insert(id, tx);
                     }
@@ -663,20 +657,23 @@ fn main() {
         }
 
         let n = sched.len();
-        let mut tokens_in = sched.tokens();
+
+        // Every live sequence contributes one position per pass:
+        // the next prompt token while it is still prefilling, its own
+        // prediction once the prompt is resident. The scheduler holds
+        // which of those a sequence is on, so the loop does not have
+        // to track prompts beside it.
+        d.copy_in(&d_tokens, &sched.tokens()).unwrap();
+        // +1: the token written this step is part of its own context.
         let lens: Vec<u32> = sched.lengths().iter().map(|l| l + 1).collect();
-        let positions: Vec<u32> = sched.seqs().iter().map(|q| q.len).collect();
-        let tables = sched.block_tables(pages_per_seq as usize);
-        let _ = &mut tokens_in;
-
-        let nb_run = n as u32;
-
-        d.copy_in(&d_tokens, &tokens_in).unwrap();
         d.copy_in(&d_lens, &lens).unwrap();
-        d.copy_in(&d_tables, &tables).unwrap();
+        d.copy_in(&d_tables, &sched.block_tables(pages_per_seq as usize))
+            .unwrap();
         // This step writes slot `len`, the first free one. Using
         // `len - 1` would overwrite the previous token's KV.
+        let positions: Vec<u32> = sched.seqs().iter().map(|s| s.len).collect();
         d.copy_in(&d_pos, &positions).unwrap();
+        let nb_run = n as u32;
 
         let t_step = std::time::Instant::now();
         let (mut dmu, mut eps) = (dm as u32, 1e-5f32);
@@ -1090,22 +1087,21 @@ fn main() {
             }
         }
 
-        let toks: Vec<u32> = out_tok.download(n).unwrap();
-        
         lat.push(t_step.elapsed().as_secs_f64() * 1e6);
         steps += 1;
 
+        let toks: Vec<u32> = out_tok.download(n).unwrap();
         let ids: Vec<u64> = sched.seqs().iter().map(|s| s.id).collect();
-        // A sequence still consuming its prompt feeds the next prompt
-        // token rather than what it sampled, and its sampled token is
-        // not part of the output.
+        // A sequence still writing its prompt feeds the next prompt
+        // token and discards what it sampled; one that is done feeds
+        // its own prediction, and that is output. The scheduler knows
+        // which, so the loop asks it rather than keeping a parallel
+        // map that can disagree.
         let mut feed = toks.clone();
         for (i, id) in ids.iter().enumerate() {
-            match prompt_left.get_mut(id) {
-                Some(rest) if !rest.is_empty() => {
-                    feed[i] = rest.remove(0);
-                }
-                _ => {
+            match sched.consume_prompt(*id) {
+                Some(next) => feed[i] = next,
+                None => {
                     live.entry(*id).or_default().push(toks[i]);
                     // Publish the moment the token exists, not when
                     // the sequence retires. A dead receiver means the

@@ -5238,3 +5238,53 @@ located it are worth keeping:
 
 Two measurements, both misread until the server was restarted under
 controlled conditions.
+
+## The scheduler owns the prompt
+
+Prefill state lived in three places that the decode loop kept in step
+by hand: `Batch` held how much KV existed and what a sequence fed
+next, while a `prompt_left` map beside it held what was left to write.
+Three call sites updated them independently, and prefill was got wrong
+twice because they drifted apart.
+
+`Seq` now carries `pending`, and `consume_prompt` is the single
+operation the loop needs: it returns the next prompt token, or None
+once the prompt is resident -- which is also the signal that a sampled
+token is real output rather than something to discard. There is no
+second map to disagree with.
+
+`serve` matches `run` byte for byte at batch 1, 2, 3, 4 and 8.
+
+## Multi-position prefill does not work, and why
+
+A prompt's tokens are all known in advance, so putting several of a
+sequence's positions into one pass is the obvious speed-up. Every
+per-slot input is already an array -- token, position, length, page
+table -- and attention masks by each slot's own length, so it looks
+like it needs no kernel change at all.
+
+It fails, and the failure is uneven in a way that names the cause:
+
+```
+batch 2  7218,311,279,6722,...   correct
+batch 3  1575,72,18,18,18,...    wrong
+batch 5  7218,311,279,6722,...   correct
+batch 6  7407,315,9625,374,...   wrong
+batch 8  1660,6509,438,1660,...  wrong
+```
+
+Within one pass a layer writes KV and then attends, in that order, for
+all slots at once. Slot *k* therefore cannot see what slots 0..k-1 of
+the *same* pass wrote: its attention reads a page whose later entries
+are whatever was there before. Which batch widths happen to produce a
+correct token is a property of the prompt and the leftover memory, not
+of the scheme.
+
+Making it work needs the attention kernel to mask within a pass, so a
+slot attends to earlier slots' freshly written K and V as well as the
+cache. That is a kernel change and a real one; the scheduling trick
+alone cannot get there.
+
+So prefill stays at one position per pass, which is correct, and the
+restructure above stands on its own: it fixed state that was genuinely
+drifting.
