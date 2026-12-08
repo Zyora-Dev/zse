@@ -5695,3 +5695,62 @@ the exact missing tensor instead of panicking.
 
 Dense and MoE, MHA and GQA, head_dim 64/96/128/256, tied and untied
 embeddings, both tokenizer families.
+
+## Phi-3 works: fused projections split at compile time
+
+```
+Phi-3-mini-4k-instruct, raw BF16
+  7.2 GB -> 2.29 GB in 50.1 s
+  353.2 tok/s at batch 8
+```
+
+```
+"The capital of France is"     'Paris.\n\n\nThis statement is factually correct.'
+"Water boils at"               '100 degrees Celsius.'
+"The three primary colors are" 'red, blue, and yellow.'
+```
+
+`run` and `serve` agree token for token.
+
+Phi-3 ships one `qkv_proj [9216, 3072]` where Llama ships three
+`[3072, 3072]`, and one `gate_up_proj [16384, 3072]` where it ships
+two. A tensor name may now carry a row range -- `qkv_proj#0:3072` --
+and one accessor, `info_of`, resolves it into the slice's own shape
+and byte range. That is what let eleven call sites keep asking for a
+shape without any of them knowing the tensor is fused.
+
+The split comes from the head counts, not from thirds of the tensor:
+under GQA the k and v slices are smaller than q, so `n_heads * head_dim`
+then `n_kv_heads * head_dim` twice. Phi-3-mini happens to have 32 kv
+heads, which would have hidden a thirds-based split; a GQA model would
+not.
+
+### The test prober said yes to everything
+
+Three tests broke, and all three for the same reason the sandwich-norm
+probe broke months ago: the fake `present` used in tests answers yes to
+every tensor name. A checkpoint has q/k/v separately OR fused, never
+both, so claiming both makes the layout probe choose the fused split
+for a model that ships three tensors.
+
+The exclusion list in `no_attn_bias` already carried this lesson for
+Qwen2's additive biases. It now carries it for fused projections too,
+and `bias_tensor_names_follow_the_projection` no longer passes a bare
+`|_| true`.
+
+One more trap inside the fix: `"qkv_proj".contains("q_proj")` is true,
+so the Phi prober excluded the very tensor it existed to provide.
+Matching on `.q_proj` with the separator fixes it. The real compiler
+asks `st.info(name)` for an exact match and was never affected.
+
+### Architectures proven end-to-end
+
+| architecture | type | model |
+|---|---|---|
+| llama | dense | TinyLlama-1.1B |
+| mistral | dense | Mistral-7B-v0.1 |
+| phi3 | dense, fused | Phi-3-mini-4k |
+| gemma2 | dense | gemma-2-2b |
+| qwen2 | dense | Qwen2.5-0.5B |
+| qwen3_moe | MoE | Qwen3-30B-A3B |
+| olmoe | MoE | OLMoE-1B-7B |

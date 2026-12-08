@@ -43,10 +43,33 @@ const QWEN3_CFG: &str = r#"{
 }"#;
 
 fn all_present(n: &str) -> bool {
-    // Says yes to every tensor a model might have, except the additive
-    // attention biases, which only Qwen2-likes carry and which are
-    // refused. Without this exclusion every config would look like Qwen2.
+    // Says yes to every tensor a model might have, except two groups
+    // that only some families carry and that change the layout when
+    // seen.
+    //
+    // The additive attention biases are Qwen2's; without excluding
+    // them every config would look like Qwen2. The fused `qkv_proj`
+    // and `gate_up_proj` are Phi-3's; without excluding them every
+    // config would compile against a split that its checkpoint does
+    // not have. A prober that says yes to everything describes no real
+    // model, so each probe needs its exclusion here.
     no_attn_bias(n)
+}
+
+/// A checkpoint that fuses its projections, as Phi-3 does.
+fn phi_present(n: &str) -> bool {
+    // The mirror image of `no_attn_bias`: this checkpoint has the
+    // fused tensors and not the split ones.
+    // "qkv_proj" contains "q_proj", so match the split names on their
+    // separator -- this prober excluded the very tensor it exists to
+    // provide.
+    if n.contains(".q_proj") || n.contains(".k_proj") || n.contains(".v_proj") {
+        return false;
+    }
+    if n.contains(".gate_proj") || n.contains(".up_proj") {
+        return false;
+    }
+    !n.ends_with("_proj.bias")
 }
 fn none_present(_: &str) -> bool {
     false
@@ -117,7 +140,12 @@ fn rejects_missing_shape_rather_than_guessing() {
 /// `all_present` says yes to every name, which would make every model
 /// look like it carries additive attention biases. Most do not.
 fn no_attn_bias(n: &str) -> bool {
-    !n.ends_with("_proj.bias")
+    // Also says no to the fused projections. A prober that answers yes
+    // to every name describes no real checkpoint: a model has q/k/v
+    // separately OR fused, never both, and claiming both makes the
+    // layout probe pick the fused split for a model that ships three
+    // tensors.
+    !n.ends_with("_proj.bias") && !n.contains("qkv_proj") && !n.contains("gate_up_proj")
 }
 
 const LLAMA_CFG: &str = r#"{
@@ -752,7 +780,13 @@ fn additive_attention_bias_is_detected() {
 /// so a wrong template would miss them silently.
 #[test]
 fn bias_tensor_names_follow_the_projection() {
-    let a = Arch::from_config(LLAMA_CFG, &|_| true).unwrap();
+    // Not `|_| true`: a prober that claims every tensor exists claims
+    // both the split and the fused projections, and the layout probe
+    // then picks the fused split for a model that ships three.
+    let a = Arch::from_config(LLAMA_CFG, &|n: &str| {
+        !n.contains("qkv_proj") && !n.contains("gate_up_proj")
+    })
+    .unwrap();
     for k in ["q", "k", "v"] {
         assert_eq!(
             format!("{}.bias", a.tensor(k, 7, 0)),
@@ -957,3 +991,48 @@ fn window_bounds_the_span_from_the_end() {
     assert_eq!(first(5000, 4096), 904, "longer keeps the last 4096");
     assert_eq!(first(4096, 4096), 0, "exactly the window is unbounded");
 }
+
+/// A fused checkpoint gets row ranges; a split one does not.
+///
+/// Phi-3 ships one `qkv_proj` where Llama ships three, and one
+/// `gate_up_proj` where it ships two. Both are contiguous row ranges,
+/// and under GQA the k and v slices are smaller than q -- so the split
+/// is computed from the head counts, not as thirds of the tensor.
+#[test]
+fn fused_projections_become_row_ranges() {
+    let a = Arch::from_config(PHI_CFG, &phi_present).unwrap();
+    let q = a.names["q"].replace("{l}", "0");
+    let k = a.names["k"].replace("{l}", "0");
+    let v = a.names["v"].replace("{l}", "0");
+    // 32 heads x 96 = 3072 rows of q, then 32 kv heads x 96 each.
+    assert_eq!(q, "model.layers.0.self_attn.qkv_proj#0:3072");
+    assert_eq!(k, "model.layers.0.self_attn.qkv_proj#3072:6144");
+    assert_eq!(v, "model.layers.0.self_attn.qkv_proj#6144:9216");
+
+    let g = a.names["gate"].replace("{l}", "0");
+    let u = a.names["up"].replace("{l}", "0");
+    assert_eq!(g, "model.layers.0.mlp.gate_up_proj#0:8192");
+    assert_eq!(u, "model.layers.0.mlp.gate_up_proj#8192:16384");
+
+    // The same config with a checkpoint that ships separate tensors
+    // keeps the plain names: the layout follows the tensors, not the
+    // model_type.
+    let llama = Arch::from_config(PHI_CFG, &no_attn_bias).unwrap();
+    assert_eq!(
+        llama.names["q"].replace("{l}", "0"),
+        "model.layers.0.self_attn.q_proj"
+    );
+}
+
+const PHI_CFG: &str = r#"{
+  "model_type": "phi3",
+  "hidden_size": 3072,
+  "intermediate_size": 8192,
+  "num_attention_heads": 32,
+  "num_hidden_layers": 32,
+  "num_key_value_heads": 32,
+  "head_dim": 96,
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 10000.0,
+  "vocab_size": 32064
+}"#;

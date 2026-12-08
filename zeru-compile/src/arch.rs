@@ -225,6 +225,18 @@ cannot compile a model whose shape is unknown"
             .or_else(|| num(json, "num_local_experts"))
             .unwrap_or(0.0) as usize;
 
+        // Hoisted: the fused-projection block below needs these to
+        // compute row ranges, and under GQA k and v are smaller than
+        // q -- so the split is not thirds of the tensor.
+        let n_kv_heads = num(json, "num_key_value_heads").unwrap_or(n_heads as f64) as usize;
+        let head_dim = num(json, "head_dim")
+            .map(|v| v as usize)
+            .unwrap_or(d_model / n_heads);
+        let ffn_dim = num(json, "moe_intermediate_size")
+            .or_else(|| num(json, "intermediate_size"))
+            .ok_or("no 'moe_intermediate_size' or 'intermediate_size'")?
+            as usize;
+
         let mut names = hf_names();
 
         // Probe for the expert layout. Qwen3 ships experts pre-stacked as
@@ -239,6 +251,40 @@ cannot compile a model whose shape is unknown"
         } else {
             ExpertLayout::PerExpert
         };
+
+        // Fused projections. Phi-3 ships one `qkv_proj` where Llama
+        // ships q/k/v separately, and one `gate_up_proj` where it ships
+        // gate and up. The halves are contiguous row ranges, so the
+        // names carry `#start:end` and everything downstream reads the
+        // slice as a tensor of its own.
+        //
+        // Probed, not keyed off model_type: a family that fuses is a
+        // fact about its tensors.
+        if present("model.layers.0.self_attn.qkv_proj.weight") {
+            // q is n_heads * head_dim rows, then k and v are each
+            // n_kv_heads * head_dim. Reading these from the config
+            // rather than thirds of the tensor is what makes it
+            // correct under GQA, where k and v are smaller than q.
+            let hd = head_dim;
+            let (q_rows, kv_rows) = (n_heads * hd, n_kv_heads * hd);
+            let p = "model.layers.{l}.self_attn.qkv_proj";
+            names.insert("q", format!("{p}#0:{q_rows}"));
+            names.insert("k", format!("{p}#{}:{}", q_rows, q_rows + kv_rows));
+            names.insert(
+                "v",
+                format!("{p}#{}:{}", q_rows + kv_rows, q_rows + 2 * kv_rows),
+            );
+        }
+        // Dense only: a MoE checkpoint keeps its per-expert or stacked
+        // names, which the layout probe above already chose. Running
+        // this unconditionally overwrote them, which the expert-layout
+        // test caught.
+        if expert_layout == ExpertLayout::Dense && present("model.layers.0.mlp.gate_up_proj.weight")
+        {
+            let p = "model.layers.{l}.mlp.gate_up_proj";
+            names.insert("gate", format!("{p}#0:{ffn_dim}"));
+            names.insert("up", format!("{p}#{ffn_dim}:{}", 2 * ffn_dim));
+        }
 
         // q_norm/k_norm exist in OLMoE and Qwen3 but not every family;
         // probe the checkpoint rather than assuming.
@@ -368,14 +414,9 @@ only default RoPE works"
             n_layers: need("num_hidden_layers")? as usize,
             d_model,
             n_heads,
-            n_kv_heads: num(json, "num_key_value_heads").unwrap_or(n_heads as f64) as usize,
-            head_dim: num(json, "head_dim")
-                .map(|v| v as usize)
-                .unwrap_or(d_model / n_heads),
-            ffn_dim: num(json, "moe_intermediate_size")
-                .or_else(|| num(json, "intermediate_size"))
-                .ok_or("no 'moe_intermediate_size' or 'intermediate_size'")?
-                as usize,
+            n_kv_heads,
+            head_dim,
+            ffn_dim,
             n_experts,
             // Dense applies its single FFN unconditionally, which is the
             // same arithmetic as "one active expert".

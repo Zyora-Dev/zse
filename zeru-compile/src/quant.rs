@@ -403,21 +403,26 @@ mod tests {
     #[test]
     fn a_row_range_parses_off_a_name() {
         use crate::emit::split_range;
+        let go = |n: &str| split_range(n);
+
+        assert_eq!(go("a.qkv_proj"), ("a.qkv_proj".to_string(), None));
+        assert_eq!(go("a.qkv#0:3072"), ("a.qkv".to_string(), Some((0, 3072))));
+
+        // The suffix a caller appends sits AFTER the range, and has to
+        // go back onto the base: the checkpoint holds `qkv.weight`,
+        // not `qkv#0:3072.weight`.
         assert_eq!(
-            split_range("model.layers.0.self_attn.qkv_proj"),
-            ("model.layers.0.self_attn.qkv_proj", None)
+            go("a.qkv#0:3072.weight"),
+            ("a.qkv.weight".to_string(), Some((0, 3072)))
         );
         assert_eq!(
-            split_range("x.qkv_proj#0:3072"),
-            ("x.qkv_proj", Some((0, 3072)))
+            go("a.qkv#3072:4096.scales"),
+            ("a.qkv.scales".to_string(), Some((3072, 4096)))
         );
-        assert_eq!(
-            split_range("x.qkv_proj#3072:6144"),
-            ("x.qkv_proj", Some((3072, 6144)))
-        );
+
         // A malformed range is not a silent half-read: it falls back
         // to the whole tensor, which then fails a shape check loudly.
-        assert_eq!(split_range("x#bad"), ("x", None));
-        assert_eq!(split_range("x#1:z"), ("x", None));
+        assert_eq!(go("x#bad"), ("x".to_string(), None));
+        assert_eq!(go("x#1:z.weight"), ("x.weight".to_string(), None));
     }
 }

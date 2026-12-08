@@ -126,10 +126,35 @@ impl<'a> Compiler<'a> {
         self.cursor = (self.cursor + 63) & !63;
     }
 
+    /// Tensor metadata, honouring a `#start:end` row range.
+    ///
+    /// A fused checkpoint ships one `qkv_proj` where Llama ships
+    /// three. The slices are contiguous row ranges, so this returns
+    /// the slice's own shape and byte range -- which makes every
+    /// caller that asks for a shape, a size or a dtype work on a
+    /// fused tensor without knowing it is one. Resolving it in one
+    /// place is what keeps eleven call sites from each needing to
+    /// remember.
+    fn info_of(&self, name: &str) -> Option<zeru_format::safetensors::TensorInfo> {
+        let (base, range) = split_range(name);
+        let t = self.st.info(&base)?;
+        let Some((a, b)) = range else {
+            return Some(t.clone());
+        };
+        let cols: usize = t.shape.iter().skip(1).product::<usize>().max(1);
+        let width = t.dtype.size();
+        let mut out = t.clone();
+        out.shape = core::iter::once(b.saturating_sub(a))
+            .chain(t.shape.iter().skip(1).copied())
+            .collect();
+        out.start = t.start + a * cols * width;
+        out.end = (t.start + b * cols * width).min(t.end);
+        Some(out)
+    }
+
     fn size_of(&self, name: &str) -> Result<u64, String> {
         let t = self
-            .st
-            .info(name)
+            .info_of(name)
             .ok_or_else(|| format!("checkpoint has no tensor '{name}'"))?;
         Ok((t.end - t.start) as u64)
     }
@@ -140,8 +165,7 @@ impl<'a> Compiler<'a> {
             return Ok(id);
         }
         let wi = self
-            .st
-            .info(&format!("{base}.weight"))
+            .info_of(&format!("{base}.weight"))
             .ok_or_else(|| format!("missing '{base}.weight'"))?;
 
         // Some MLX checkpoints quantise most matrices but leave one in
@@ -162,7 +186,7 @@ impl<'a> Compiler<'a> {
         // its lookup is a row copy, so quantising it buys size at the
         // cost of accuracy on every token with no speed to show for
         // it. `run` has the f16 lookup for exactly that case.
-        let unquantised = self.st.info(&format!("{base}.scales")).is_none();
+        let unquantised = self.info_of(&format!("{base}.scales")).is_none();
         // The embedding alone may stay full precision: its lookup is a
         // row copy, so quantising costs accuracy on every token and
         // buys only size. That exception does not survive tied
@@ -282,8 +306,7 @@ impl<'a> Compiler<'a> {
         }
 
         let (b_off, b_len) = match self
-            .st
-            .info(&format!("{base}.biases"))
+            .info_of(&format!("{base}.biases"))
             .filter(|_| !unquantised)
         {
             Some(_) => {
@@ -372,8 +395,7 @@ impl<'a> Compiler<'a> {
         }
         let first = self.arch.tensor(proj, layer, 0);
         let wi = self
-            .st
-            .info(&format!("{first}.weight"))
+            .info_of(&format!("{first}.weight"))
             .ok_or_else(|| format!("missing '{first}.weight'"))?;
         let rows = wi.shape[0] as u32;
         let cols = (wi.shape[1] * (32 / self.arch.bits)) as u32;
@@ -401,7 +423,7 @@ impl<'a> Compiler<'a> {
         self.align();
         let b_off = self.cursor;
         let mut b_len = 0u64;
-        if self.st.info(&format!("{first}.biases")).is_some() {
+        if self.info_of(&format!("{first}.biases")).is_some() {
             for e in 0..self.arch.n_experts {
                 let n = format!("{}.biases", self.arch.tensor(proj, layer, e));
                 let len = self.size_of(&n)?;
@@ -892,9 +914,13 @@ impl<'a> Compiler<'a> {
         let mut quantised: Option<(String, crate::quant::Quantised)> = None;
 
         for (name, off, part) in &self.copies {
+            // info_of, so a `#start:end` name yields the slice's own
+            // shape and byte range -- the quantiser below reads
+            // `shape[0]` as the row count and the plain copy reads
+            // start..end, and both must see the slice rather than the
+            // fused tensor it came from.
             let info = self
-                .st
-                .info(name)
+                .info_of(name)
                 .ok_or_else(|| format!("missing tensor '{name}' at write time"))?;
 
             if *part != Part::Copy {
@@ -937,16 +963,30 @@ impl<'a> Compiler<'a> {
                 continue;
             }
 
+            // A fused name copies only its own rows. `info` already
+            // holds the slice's byte range, so the offsets below are
+            // relative to the tensor the name resolves to.
+            let (base, range) = split_range(name);
+            let whole = self.st.info(&base).expect("resolved above");
+            let (lo, hi) = (info.start - whole.start, info.end - whole.start);
+            let sliced = |b: &[u8]| -> Vec<u8> {
+                if range.is_some() {
+                    b[lo.min(b.len())..hi.min(b.len())].to_vec()
+                } else {
+                    b.to_vec()
+                }
+            };
+
             if info.dtype == Dtype::BF16 {
-                let src: Vec<u16> = self.st.typed(name, Dtype::BF16)?;
+                let src: Vec<u16> = self.st.typed(&base, Dtype::BF16)?;
                 let conv: Vec<u16> = src.into_iter().map(bf16_to_f16).collect();
-                let bytes: &[u8] = unsafe {
+                let all: &[u8] = unsafe {
                     core::slice::from_raw_parts(conv.as_ptr() as *const u8, conv.len() * 2)
                 };
-                wr(&mut f, s_weights.offset + off, bytes)?;
+                wr(&mut f, s_weights.offset + off, &sliced(all))?;
             } else {
-                let src = self.st.bytes(name)?;
-                wr(&mut f, s_weights.offset + off, src)?;
+                let src = self.st.bytes(&base)?;
+                wr(&mut f, s_weights.offset + off, &sliced(src))?;
             }
         }
 
@@ -986,21 +1026,31 @@ pub fn is_quantised(st: &SafeTensors, base: &str) -> bool {
 /// are contiguous row ranges of the fused tensor, so a name may carry
 /// `#start:end` and everything downstream reads that slice as if it
 /// were a tensor of its own.
-pub fn split_range(name: &str) -> (&str, Option<(usize, usize)>) {
-    match name.split_once('#') {
-        Some((base, range)) => match range.split_once(':') {
-            Some((a, b)) => match (a.parse(), b.parse()) {
-                (Ok(x), Ok(y)) => (base, Some((x, y))),
-                _ => (base, None),
-            },
-            None => (base, None),
+pub fn split_range(name: &str) -> (String, Option<(usize, usize)>) {
+    let Some((base, rest)) = name.split_once('#') else {
+        return (name.to_string(), None);
+    };
+    // Callers append `.weight`, `.scales` and `.biases` to a base
+    // name, so the range sits in the middle: `qkv_proj#0:3072.weight`.
+    // The suffix goes back onto the base, which is what the checkpoint
+    // actually holds.
+    let (range, suffix) = match rest.find('.') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let base = format!("{base}{suffix}");
+    match range.split_once(':') {
+        Some((a, b)) => match (a.parse(), b.parse()) {
+            (Ok(x), Ok(y)) => (base, Some((x, y))),
+            _ => (base, None),
         },
-        None => (name, None),
+        None => (base, None),
     }
 }
 
 fn read_as_f32(st: &SafeTensors, name: &str) -> Result<Vec<f32>, String> {
     let (name, range) = split_range(name);
+    let name = name.as_str();
     let info = st.info(name).ok_or_else(|| format!("missing '{name}'"))?;
     let all: Vec<f32> = match info.dtype {
         Dtype::BF16 => st
