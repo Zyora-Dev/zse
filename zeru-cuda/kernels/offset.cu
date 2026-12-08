@@ -1165,6 +1165,102 @@ extern "C" __global__ void q4_matvec_batch_h(
     }
 }
 
+// One weight row against SEVERAL sequences in a single pass.
+//
+// `q4_matvec_batch_h` gives each (row, seq) its own block, so a weight
+// row is read and dequantised once per sequence. Decode does not care
+// -- it has one position per sequence and is bound by reading the
+// weights at all -- but prefill pushes many positions of the SAME
+// sequence through one pass, and there the row is re-read for every
+// one of them.
+//
+// Here the row is read once and dequantised once, and the eight
+// dequantised values are reused across every sequence in the pass.
+// The weight traffic falls by the pass width; the activation traffic
+// rises, which is the right trade because the weights are 4-bit rows
+// of thousands of columns and the activations are a handful of f16
+// vectors.
+//
+// MAXN caps how many sequences one block accumulates in registers.
+// Wider passes loop over tiles of MAXN, so correctness never depends
+// on the batch fitting.
+#define GEMM_MAXN 16
+
+extern "C" __global__ void q4_gemm_batch_h(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    OffQ4 p,
+    unsigned int batch,
+    unsigned int x_stride,
+    unsigned int out_stride)
+{
+    const unsigned int row = blockIdx.x;
+    const unsigned int tile = blockIdx.y * GEMM_MAXN;
+    if (row >= p.rows || tile >= batch) return;
+    const unsigned int n = min(GEMM_MAXN, batch - tile);
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+
+    const unsigned int* wr =
+        reinterpret_cast<const unsigned int*>(weights + p.w)
+        + (size_t)row * words_per_row;
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s)
+        + (size_t)row * groups_per_row;
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b)
+        + (size_t)row * groups_per_row;
+
+    float acc[GEMM_MAXN];
+    #pragma unroll
+    for (unsigned int j = 0; j < GEMM_MAXN; ++j) acc[j] = 0.0f;
+
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        const float s_v = __half2float(sc[g]);
+        const float b_v = __half2float(bi[g]);
+        // Dequantise the eight nibbles ONCE for this word.
+        const unsigned int w = wr[v];
+        float d[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k)
+            d[k] = (float)((w >> (4 * k)) & 0xf) * s_v + b_v;
+
+        const unsigned int base = v << 3;
+        for (unsigned int j = 0; j < n; ++j) {
+            const __half* xs = x + (size_t)(tile + j) * x_stride + base;
+            float t = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                t = fmaf(d[k], __half2float(xs[k]), t);
+            acc[j] += t;
+        }
+    }
+
+    __shared__ float ws[32][GEMM_MAXN];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    for (unsigned int j = 0; j < n; ++j) {
+        float a = acc[j];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            a += __shfl_down_sync(0xffffffff, a, off);
+        if (lane == 0) ws[warp][j] = a;
+    }
+    __syncthreads();
+    if (tid < n) {
+        const unsigned int nw = (tcount + 31) >> 5;
+        float t = 0.0f;
+        for (unsigned int i = 0; i < nw; ++i) t += ws[i][tid];
+        if (p.has_bias) {
+            t += __half2float(
+                reinterpret_cast<const __half*>(weights + p.bias)[row]);
+        }
+        out[(size_t)(tile + tid) * out_stride + row] = __float2half(t);
+    }
+}
+
 extern "C" __global__ void q4_matvec_off_h(
     const unsigned char* __restrict__ weights,
     const __half* __restrict__ x,

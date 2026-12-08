@@ -5804,3 +5804,44 @@ RAM and disk, and now there is something to choose with it.
   the group-64 artifact already in the store -- silently, because the
   file is valid and its name says g64. Two paths computing the same
   thing have to read the same inputs.
+
+## A GEMM for wide passes: faster prefill AND faster decode
+
+`q4_matvec_batch_h` gives each (row, sequence) its own block, so a
+weight row is read and dequantised once per sequence. `q4_gemm_batch_h`
+reads it once for up to 16 sequences and reuses the eight dequantised
+values across all of them.
+
+Time to first token, measured with a validity check on every reply so
+an empty answer cannot pass as a fast one:
+
+```
+                    matvec    gemm
+  b8    250 tokens   207 ms   186 ms   -10%
+  b8   1000 tokens   863 ms   777 ms   -10%
+  b8   2500 tokens  2539 ms  2331 ms    -8%
+  b32  2500 tokens  1965 ms  1708 ms   -13%
+```
+
+Decode gained more than prefill did:
+
+```
+  batch  8   1552 -> 1738 tok/s   +12%
+  batch 32   2922 -> 3476 tok/s   +19%
+```
+
+That was not the intent. The kernel was written for prefill, where one
+sequence contributes many positions, but a batched decode step is also
+a wide pass -- eight sequences against the same weight row -- and the
+same reuse applies. Output is byte-identical to `run` at batch 1, 2, 4,
+8 and 16, and all five models still serve unchanged.
+
+The weight traffic falls by the pass width and the activation traffic
+rises, which is the right direction: the weights are 4-bit rows
+thousands of columns long, the activations are a handful of f16
+vectors. `ZERU_NO_GEMM=1` runs the old kernel, which is how the two
+columns above were produced.
+
+Narrow passes keep the matvec. At batch 1 or 2 there is nothing to
+reuse and the GEMM's register pressure is pure cost, so the switch is
+at four.

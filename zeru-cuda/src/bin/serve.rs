@@ -93,6 +93,10 @@ struct Layer {
     post_ffn: u64,
 }
 
+/// How many sequences one GEMM block accumulates. Matches
+/// GEMM_MAXN in the kernel.
+const GEMM_MAXN: u32 = 16;
+
 /// Do every sequence in the batch want the same sampling settings?
 ///
 /// The usual answer is yes -- one client, or several using the
@@ -346,6 +350,11 @@ fn main() {
     let f_norm_heads = moff.function("rmsnorm_heads_batch").unwrap();
     let f_accum = moff.function("accum_rmsnorm_batch").unwrap();
     let f_mv = moff.function("q4_matvec_batch_h").unwrap();
+    // Same arithmetic, one weight row against many sequences. Decode
+    // has one position per sequence and gains nothing; a prefill pass
+    // has many positions of one sequence, and there the matvec reads
+    // the whole weight row once per position.
+    let f_gemm = moff.function("q4_gemm_batch_h").unwrap();
     let f_attn = moff.function("paged_attention_batch").unwrap();
     let f_merge = moff.function("attention_merge_batch").unwrap();
     let f_gu = moff.function("moe_gate_up_batch").unwrap();
@@ -845,6 +854,13 @@ fn main() {
             core::ptr::null_mut()
         };
 
+        // The GEMM reads a weight row once for up to GEMM_MAXN
+        // sequences; the matvec reads it once per sequence. That only
+        // pays when a pass is wide, which means a prefill pass -- a
+        // decode step has one position per sequence and the row has to
+        // be read regardless.
+        let wide = nb_run >= 4 && std::env::var("ZERU_NO_GEMM").is_err();
+
         // SAFETY (all launches): each argument list matches its kernel's
         // parameter list in count, order and type, and every buffer is
         // sized for `width` sequences.
@@ -920,11 +936,23 @@ fn main() {
                 ] {
                     let mut pp = p;
                     let (mut xs, mut os) = (dm as u32, odim);
-                    f_mv.launch((pp.rows, nb, 1), (128, 1, 1), 0, &mut [
+                    if wide {
+                        f_gemm
+                            .launch((pp.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
                         art.weights().ptr_arg(), xn.ptr_arg(), out.ptr_arg(),
                         arg(&mut pp), arg(&mut nb), arg(&mut xs), arg(&mut os),
-                    ])
-                    .unwrap();
+
+                            ])
+                            .unwrap();
+                    } else {
+                        f_mv
+                            .launch((pp.rows, nb, 1), (128, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(), xn.ptr_arg(), out.ptr_arg(),
+                        arg(&mut pp), arg(&mut nb), arg(&mut xs), arg(&mut os),
+
+                            ])
+                            .unwrap();
+                    }
                 }
 
                 
@@ -1036,11 +1064,23 @@ fn main() {
                 // Output projection into f32, then residual + norm.
                 let mut po2 = l.o;
                 let (mut xs, mut os) = (qdim as u32, dm as u32);
-                f_mv.launch((po2.rows, nb, 1), (128, 1, 1), 0, &mut [
+                if wide {
+                    f_gemm
+                        .launch((po2.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
                     art.weights().ptr_arg(), ao.ptr_arg(), oh.ptr_arg(),
                     arg(&mut po2), arg(&mut nb), arg(&mut xs), arg(&mut os),
-                ])
-                .unwrap();
+
+                        ])
+                        .unwrap();
+                } else {
+                    f_mv
+                        .launch((po2.rows, nb, 1), (128, 1, 1), 0, &mut [
+                    art.weights().ptr_arg(), ao.ptr_arg(), oh.ptr_arg(),
+                    arg(&mut po2), arg(&mut nb), arg(&mut xs), arg(&mut os),
+
+                        ])
+                        .unwrap();
+                }
                 // nb_run, not n: a prefill pass runs more slots than
                 // there are sequences, and every slot's attention
                 // output has to be widened. Converting only the first
@@ -1087,11 +1127,23 @@ fn main() {
                 if !is_dense {
                     let mut pr = l.router;
                     let (mut rxs, mut ros) = (dm as u32, shape.n_experts);
-                    f_mv.launch((pr.rows, nb, 1), (128, 1, 1), 0, &mut [
+                    if wide {
+                        f_gemm
+                            .launch((pr.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
                         art.weights().ptr_arg(), xn.ptr_arg(), rlog_h.ptr_arg(),
                         arg(&mut pr), arg(&mut nb), arg(&mut rxs), arg(&mut ros),
-                    ])
-                    .unwrap();
+
+                            ])
+                            .unwrap();
+                    } else {
+                        f_mv
+                            .launch((pr.rows, nb, 1), (128, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(), xn.ptr_arg(), rlog_h.ptr_arg(),
+                        arg(&mut pr), arg(&mut nb), arg(&mut rxs), arg(&mut ros),
+
+                            ])
+                            .unwrap();
+                    }
                     half_to_float(&d, &mdec, &rlog_h, &rlog,
                                   (n * shape.n_experts as usize) as u32);
                     let mut ntk = l.norm_topk;
@@ -1168,11 +1220,23 @@ fn main() {
                 .unwrap();
             let mut ph = head;
             let (mut hxs, mut hos) = (dm as u32, vocab as u32);
-            f_mv.launch((ph.rows, nb, 1), (128, 1, 1), 0, &mut [
+            if wide {
+                f_gemm
+                    .launch((ph.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
                 art.weights().ptr_arg(), xn.ptr_arg(), logits_h.ptr_arg(),
                 arg(&mut ph), arg(&mut nb), arg(&mut hxs), arg(&mut hos),
-            ])
-            .unwrap();
+
+                    ])
+                    .unwrap();
+            } else {
+                f_mv
+                    .launch((ph.rows, nb, 1), (128, 1, 1), 0, &mut [
+                art.weights().ptr_arg(), xn.ptr_arg(), logits_h.ptr_arg(),
+                arg(&mut ph), arg(&mut nb), arg(&mut hxs), arg(&mut hos),
+
+                    ])
+                    .unwrap();
+            }
             // nb_run, not n: a prefill pass runs more slots than
             // there are sequences, and the logits it needs are the
             // LAST slot's.
