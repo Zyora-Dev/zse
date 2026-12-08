@@ -6059,3 +6059,32 @@ came to fail on the A100 while working on the Mac.
 Engine warnings: 22 to 8, the rest in test and benchmark binaries.
 142 tests pass, all five models serve the same text, `run` and `serve`
 agree token for token.
+
+## A flag leaked into the prompt
+
+`zeru chat` built its prompt by dropping any argument starting with
+`--`. That drops the flag and keeps its VALUE, so
+
+```
+  zeru chat phi3 "Water boils at" --tokens 12
+```
+
+sent the model `Water boils at 12`, and it answered `0°C` -- a
+continuation of "12", not of the question. Fluent, confident, and
+about something nobody asked.
+
+The fix skips the value with the flag. Both orders now work:
+
+```
+  zeru chat phi3 --tokens 12 "Water boils at"
+    Water boils at 100 degrees Celsius.
+
+  zeru chat phi3 "The three primary colors are" --tokens 12
+    The three primary colors are red, blue, and yellow.
+```
+
+Worth noting how it was found: by reading the CLI's own output rather
+than by a test. The eight-case sweep passed throughout -- it checks
+exit codes, and a wrong answer exits zero. "120°C" looked plausible
+enough to scroll past, and only stood out because the same model had
+said "100 degrees Celsius" an hour earlier.

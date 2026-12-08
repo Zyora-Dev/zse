@@ -367,12 +367,21 @@ fn cmd_chat(args: &[String]) {
         std::process::exit(2);
     };
     let art = resolve(name);
-    let prompt = args[1..]
-        .iter()
-        .filter(|a| !a.starts_with("--"))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
+    // Drop each flag AND the value that follows it. Filtering only on
+    // the leading `--` left the value behind, so `--tokens 12` put a
+    // bare "12" into the prompt: the model then answered a question
+    // nobody asked, fluently, which is the hardest kind of wrong to
+    // notice.
+    let mut words: Vec<String> = Vec::new();
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        if a.starts_with("--") {
+            it.next();
+        } else {
+            words.push(a.clone());
+        }
+    }
+    let prompt = words.join(" ");
     if prompt.is_empty() {
         eprintln!("usage: zeru chat <name> <prompt>");
         std::process::exit(2);
@@ -449,7 +458,15 @@ fn cmd_chat(args: &[String]) {
         eprintln!("zeru: no reply from the engine");
         std::process::exit(1);
     }
-    println!("{prompt}\x1b[1m{out}\x1b[0m");
+    // The model's continuation usually begins with its own leading
+    // space; add one only when it does not, so the two halves join
+    // the way they will in any client.
+    let sep = if out.starts_with(' ') || prompt.ends_with(' ') {
+        ""
+    } else {
+        " "
+    };
+    println!("{prompt}{sep}\x1b[1m{}\x1b[0m", out.trim_end());
 }
 
 /// A JSON string literal, with the escapes a prompt can contain.
