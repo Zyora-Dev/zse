@@ -6501,3 +6501,13 @@ Still untested on Metal: sandwich norms, GELU (no path at all),
 sliding windows, logit softcapping, fused projections. And this is
 `run` only -- no batching, sampling, HTTP or chunked prefill, all of
 which the CUDA backend has.
+
+A note on the test count in the commit above: the run taken at commit
+time reported 90 passed, 1 failed. Three re-runs since, one of them
+deliberately under GPU load from a 40-token OLMoE generation, all
+report 152 passed, 0 failed. The failing test did not name itself in
+the captured output and has not reproduced.
+
+Recording it rather than dropping it. A test that fails once and then
+passes is either contention or a real race, and "I could not reproduce
+it" is the honest state, not "152 tests pass".
