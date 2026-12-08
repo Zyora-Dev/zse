@@ -5977,3 +5977,45 @@ has would buy nothing and risk that.
 Eight command paths tested including every refusal -- ambiguous name,
 unknown name, unknown command, missing argument. The engine is
 untouched: 142 tests pass and the same tokens come out.
+
+## The chain a developer walks: clone, install, get, build, infer
+
+The README described a different project. It reported Apple Silicon at
+89 tok/s, said "tokenisation is not implemented" -- it is, and has been
+for days -- and pointed at `pack_experts` and `generate_streaming`
+rather than `zeru`.
+
+One line of it was actively wrong. It said:
+
+```
+cargo build --release
+```
+
+On a Linux host that builds `zeru-metal` and omits `zeru-cuda`
+entirely, so a developer following the README gets no CUDA engine at
+all. The A100 box only works because `Cargo-linux.toml` was copied
+over `Cargo.toml` by hand, a step written down nowhere.
+
+Rewritten, then **walked from a clean copy of the tree** with no
+models and an empty store, on a model never compiled before:
+
+```
+  cp Cargo-linux.toml Cargo.toml
+  cargo build --release          -> zeru, zeruc, serve
+
+  zeru                           -> "no models yet", and what to type
+  zeru get arnir0/Tiny-LLM       -> config, tokenizer, 26 MB of weights
+  zeru build model-tiny-llm      -> 0.02 GB in 0.2 s
+  zeru ls                        -> llama 4b g64  0.02 GB  d0aa06
+  zeru chat llama "The capital of France is"
+                                 -> "12th International and is the first…"
+```
+
+Every step ran. The last answer is nonsense because Tiny-LLM is a
+1-layer 192-dimension toy -- the engine is right, there is nothing in
+those weights -- which is the correct outcome for a test of the chain
+rather than of a model.
+
+Documentation drifts silently: nothing fails when a README goes stale,
+so the only way to know is to follow it exactly, from a clean tree, as
+a stranger would.
