@@ -5412,3 +5412,69 @@ On the same prompts, after the attention fix:
 
 Both are 0.5B models at 4-bit and neither is reliable, but the earlier
 claim that ours was the weaker one does not survive measurement.
+
+## Both A100s: 2510 tok/s at 99.4% efficiency
+
+`serve` takes `--device`, so two GPUs is two servers rather than one
+stream split across both. Measured on the same artifact:
+
+```
+  solo (device 0)        1262.2 tok/s
+  dev0 1255.6 + dev1 1254.4
+  aggregate              2510.0 tok/s = 1.989x solo
+  per-replica efficiency 99.4%
+```
+
+Both serve HTTP concurrently on separate ports, with identical output
+and both GPUs showing resident memory:
+
+```
+  :8111 -> ' located in which province?\nA. Normandy\nB'
+  :8112 -> ' located in which province?\nA. Normandy\nB'
+  0, 2501 MiB    1, 2634 MiB
+```
+
+This matches the two-replica result from Dec 07 (`3fd6a47`, 99.4%)
+and for the same reason: a decode step is memory-bound per GPU, so
+independent replicas neither share nor contend. Tensor parallelism
+would split one sequence across both, which lowers latency rather than
+raising throughput, and costs an all-reduce per layer.
+
+## CUDA graphs: a third attempt, and what actually blocks it
+
+The case for capture got stronger, not weaker:
+
+```
+  per-step p50, batch 1..32:  610 us, flat
+  roofline for 0.28 GB:       181 us
+  OLMoE, 14x larger (3.89 GB): 539 us  <- FASTER than the small model
+```
+
+A step that does not change when the model grows 14x is not bandwidth
+or compute. It is per-step fixed cost, which is exactly what a graph
+removes -- and the Dec 06 commit `6eecf28` measured 144 -> 155 tok/s
+when the whole loop was captured.
+
+Three attempts have failed to reproduce that in `serve`:
+
+1. Capturing only the layer stack: correct output, 40% slower. The
+   uncaptured sampler reads what the graph wrote, so each step pays a
+   host sync the plain path never pays.
+2. Moving sampling parameters to device memory (`sample_batch_dev`)
+   and the per-slot advance to a kernel (`advance_batch`): both landed
+   and are committed, but capturing the full span still produced wrong
+   output -- the four per-step uploads happen before the span, so a
+   replay reuses the capture step's state.
+3. Staging those four arrays in pinned memory and issuing the copies
+   inside the span: still wrong, and per-step time now scales with
+   batch (3171 us at b1, 31385 us at b32), which is the signature of
+   re-capturing every step rather than replaying.
+
+The pieces that landed are real and committed: a mixed-settings batch
+now samples in one launch instead of one per sequence. The capture
+itself is not working and is not shipped. What it needs is a step
+whose device-side state is advanced entirely by kernels -- which is
+what `advance_step` did for the single-sequence path in December and
+what `advance_batch` is written for, but wiring it means the scheduler
+stops being the source of truth for position and length, and that is a
+larger change than it looks.
