@@ -4654,3 +4654,66 @@ A tokenizer that is subtly wrong produces fluent nonsense exactly like
 a wrong kernel does, and it would be blamed on the model -- which is
 why the check is round-trip plus id equality against the reference,
 not just "it parsed".
+
+---
+
+# An OpenAI-compatible server (2026-12-08)
+
+Text in, text out, over HTTP, with the batching engine underneath.
+
+```
+POST /v1/completions  {"prompt":"The capital of France is","max_tokens":16}
+  -> " Paris. The capital of the United States is Washington..."
+```
+
+| endpoint | |
+|---|---|
+| `POST /v1/chat/completions` | messages -> reply, ChatML template |
+| `POST /v1/completions` | prompt -> continuation |
+| `GET /v1/models` | what this process serves |
+| `GET /health` | |
+
+`"stream": true` switches either completion endpoint to
+`text/event-stream`, one chunk then `[DONE]`.
+
+The response parses as a real `chat.completion`: id, object, model,
+`choices[0].message.role`, `finish_reason`, `usage`. A client written
+against the OpenAI API reaches it without changes.
+
+Four concurrent requests were answered independently, each with its own
+continuation -- the scheduler admitting them into one batch is what
+makes that one GPU pass rather than four.
+
+## Hand-rolled, like the rest
+
+The subset a client needs is small: parse a request line and headers,
+read a Content-Length body, answer with JSON or SSE. A web framework
+would have broken the project's one standing rule for no benefit.
+
+## Three decisions worth stating
+
+**The engine owns the GPU and never blocks on a client.** Requests
+arrive on a channel; the loop drains what is queued, admits what fits,
+and sends finished sequences back on their own reply channel. A client
+that disconnects drops its receiver, which the loop ignores.
+
+**Out of pages is back-pressure, not an error.** A request that cannot
+be admitted stays queued for the next step.
+
+**Stop tokens are read from the tokenizer, not hardcoded.** The
+spelling differs by family -- `<|im_end|>` on Qwen, `<end_of_turn>` on
+Gemma -- and a name is only accepted when the vocabulary holds it as a
+single token. A multi-token match would mean stopping on ordinary text.
+
+## What is honest about the streaming
+
+The SSE framing is correct and a client consumes it, but the engine
+answers when a sequence retires, so the content arrives as one chunk
+rather than token by token. Real incremental streaming needs the loop
+to publish each step to the waiting request; the protocol work is done
+and that is the remaining piece.
+
+Chat uses a ChatML template rather than the model's own, since Zeru
+does not carry Jinja templates. A model with a different template
+produces worse output, not wrong output, and `/v1/completions` is there
+for callers who want exact control.

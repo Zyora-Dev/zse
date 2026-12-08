@@ -16,6 +16,8 @@
 //! ```
 
 use zeru_cuda::batch::Batch;
+use zeru_cuda::http::{self, Request, Serving};
+use zeru_format::tokenizer::Tokenizer;
 use zeru_cuda::*;
 use zeru_format::tape::{OpKind, TensorDesc};
 
@@ -121,6 +123,19 @@ fn main() {
     let width = flag("--batch", 8).max(1);
     let per_seq = flag("--tokens", 64).max(1);
     let dev = flag("--device", 0) as i32;
+    // With --port the process serves HTTP until killed; without it, it
+    // runs a fixed benchmark and exits. The engine loop is the same.
+    let port = a
+        .iter()
+        .position(|x| x == "--port")
+        .and_then(|i| a.get(i + 1))
+        .and_then(|v| v.parse::<u16>().ok());
+    let serve_forever = port.is_some();
+    let prompt_text: Option<String> = a
+        .iter()
+        .position(|x| x == "--prompt")
+        .and_then(|i| a.get(i + 1))
+        .cloned();
 
     let d = Device::new(dev).expect("device");
     eprintln!("device: {}", d.name());
@@ -350,6 +365,68 @@ fn main() {
         (kvel * 2 * n_layers * 2) as f64 / 1e9
     );
 
+    // Requests reach the engine on this channel, from the HTTP
+    // listener or from the command line.
+    let (tx, rx) = std::sync::mpsc::channel::<Request>();
+
+    // The tokenizer travels in the artifact, so text in and text out
+    // need no Python and no checkpoint beside it.
+    let tok_sec = h.tokenizer;
+    let tokenizer = if tok_sec.len > 0 {
+        Tokenizer::from_bytes(art.section(tok_sec)).ok()
+    } else {
+        None
+    };
+    if serve_forever && tokenizer.is_none() {
+        eprintln!("serving HTTP needs a tokenizer in the artifact;");
+        eprintln!("recompile with a current zeruc.");
+        std::process::exit(1);
+    }
+
+    if let Some(p) = port {
+        let model = std::path::Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "zeru".into());
+        // The tokenizer is read-only once parsed, so the listener gets
+        // its own copy of the section and parses it independently
+        // rather than sharing one across threads.
+        let sec_bytes = art.section(tok_sec).to_vec();
+        let stop = stop_ids(&sec_bytes);
+        let txc = tx.clone();
+        std::thread::spawn(move || {
+            let t = Tokenizer::from_bytes(&sec_bytes).expect("tokenizer");
+            let t2 = Tokenizer::from_bytes(&sec_bytes).expect("tokenizer");
+            let s = Serving {
+                model,
+                tx: txc,
+                encode: Box::new(move |x: &str| t.encode(x)),
+                decode: Box::new(move |x: &[u32]| t2.decode(x)),
+                stop,
+            };
+            if let Err(e) = http::listen(&format!("0.0.0.0:{p}"), s) {
+                eprintln!("http: {e}");
+            }
+        });
+    }
+
+    // Without --port the engine runs a fixed workload, so queue it.
+    if !serve_forever {
+        let ids: Vec<u32> = match (&prompt_text, &tokenizer) {
+            (Some(t), Some(tk)) => tk.encode(t),
+            // No tokenizer or no prompt: the original benchmark input.
+            _ => vec![1, 2, 3, 4],
+        };
+        for _ in 0..(width * 2) {
+            let _ = tx.send(Request {
+                prompt: ids.clone(),
+                max_tokens: per_seq,
+                stop: Vec::new(),
+                reply: None,
+            });
+        }
+    }
+
     // Dense routes to a single "expert" 0 with weight 1.0.
     if is_dense {
         d.copy_in(&sel, &vec![0u32; b * na]).unwrap();
@@ -357,7 +434,12 @@ fn main() {
     }
 
     // --- the serving loop ------------------------------------------------
-    let prompt: Vec<u32> = vec![1, 2, 3, 4];
+    //
+    // Requests arrive on a queue rather than being hardcoded, so the
+    // same loop serves a command line and an HTTP listener. The loop
+    // owns the GPU and never blocks on a client: it drains what is
+    // queued, admits what fits, and completed sequences go back on
+    // their own channel.
     let mut sched = Batch::new(total_pages, page, b);
     let mut produced: Vec<(u64, Vec<u32>)> = Vec::new();
     // Keyed by sequence id, not by batch slot: a slot is reused the
@@ -371,30 +453,61 @@ fn main() {
     let mut prompt_left: std::collections::HashMap<u64, Vec<u32>> =
         std::collections::HashMap::new();
     let mut lat: Vec<f64> = Vec::new();
+    let mut pending: std::collections::VecDeque<Request> =
+        std::collections::VecDeque::new();
+    let mut reply: std::collections::HashMap<u64, std::sync::mpsc::Sender<Vec<u32>>> =
+        std::collections::HashMap::new();
+    let mut stop_at: std::collections::HashMap<u64, Vec<u32>> =
+        std::collections::HashMap::new();
 
     let t0 = std::time::Instant::now();
     let mut steps = 0usize;
     let total_seqs = b * 2; // admit twice the width, so slots recycle
+    drop(tx); // the loop ends when every sender is gone
 
-    while produced.len() < total_seqs {
+    while serve_forever || produced.len() < total_seqs {
+        while let Ok(r) = rx.try_recv() {
+            pending.push_back(r);
+        }
         // Admit whatever fits. This is the continuous part: it happens
         // every step, not once at the start.
-        while sched.len() < b && sched.stats.admitted < total_seqs as u64 {
+        while sched.len() < b && !pending.is_empty() {
             // Admitted EMPTY. Telling the scheduler the prompt is
             // already resident would be a lie: nothing has written its
             // KV, and attention would read uninitialised pages. The
             // prompt is walked through the same batched step as decode
             // -- slower than a dedicated prefill, but correct, and one
             // code path instead of two.
-            match sched.admit(prompt[0], 0, (prompt.len() + per_seq) as u32) {
+            let want = {
+                let r = pending.front().expect("non-empty");
+                (r.prompt.len() + r.max_tokens) as u32
+            };
+            let first = pending.front().expect("non-empty").prompt[0];
+            match sched.admit(first, 0, want) {
                 Some(id) => {
+                    let r = pending.pop_front().expect("non-empty");
                     live.insert(id, Vec::new());
-                    prompt_left.insert(id, prompt[1..].to_vec());
+                    prompt_left.insert(id, r.prompt[1..].to_vec());
+                    if let Some(tx) = r.reply {
+                        reply.insert(id, tx);
+                    }
+                    stop_at.insert(id, r.stop);
                 }
+                // Out of pages: leave it queued for the next step.
+                // That is back-pressure, not an error.
                 None => break,
             }
         }
         if sched.is_empty() {
+            if serve_forever {
+                // Idle: wait for a request rather than spinning.
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(r) => pending.push_back(r),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(_) => {}
+                }
+                continue;
+            }
             break;
         }
 
@@ -680,10 +793,24 @@ fn main() {
                 }
             }
         }
-        sched.advance(&feed, &|_| false);
+        // A sequence ends on its own stop token, which is how a chat
+        // turn terminates rather than running to the length limit.
+        let stop_set: std::collections::HashSet<u32> = ids
+            .iter()
+            .filter_map(|i| stop_at.get(i))
+            .flatten()
+            .copied()
+            .collect();
+        sched.advance(&feed, &|t| stop_set.contains(&t));
         for (id, _why) in sched.retire() {
-
-            produced.push((id, live.remove(&id).unwrap_or_default()));
+            let toks = live.remove(&id).unwrap_or_default();
+            if let Some(tx) = reply.remove(&id) {
+                // The receiver is gone if the client disconnected,
+                // which is normal and not worth reporting.
+                let _ = tx.send(toks.clone());
+            }
+            stop_at.remove(&id);
+            produced.push((id, toks));
         }
     }
 
@@ -786,4 +913,30 @@ fn half_bits_to_f32(h: u16) -> f32 {
         return f32::from_bits(sign | 0x7f80_0000 | (man << 13));
     }
     f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
+}
+
+
+/// Stop tokens: the special tokens whose names mark an end of turn.
+///
+/// Read from the tokenizer rather than hardcoded, since the spelling
+/// differs by family -- `<|im_end|>` on Qwen, `<end_of_turn>` on Gemma,
+/// `</s>` elsewhere.
+fn stop_ids(sec: &[u8]) -> Vec<u32> {
+    let Ok(t) = Tokenizer::from_bytes(sec) else {
+        return Vec::new();
+    };
+    ["<|im_end|>", "<|endoftext|>", "<end_of_turn>", "</s>", "<eos>"]
+        .iter()
+        .flat_map(|name| {
+            let ids = t.encode(name);
+            // Only accept a name the vocabulary holds as ONE token; a
+            // multi-token match means the model has no such special
+            // token and we would be stopping on ordinary text.
+            if ids.len() == 1 {
+                ids
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
 }

@@ -9,6 +9,7 @@ pub mod device;
 pub mod model;
 pub mod plan;
 pub mod gather;
+pub mod http;
 pub mod ipc;
 pub mod stream;
 pub mod driver;
