@@ -5288,3 +5288,46 @@ alone cannot get there.
 So prefill stays at one position per pass, which is correct, and the
 restructure above stands on its own: it fixed state that was genuinely
 drifting.
+
+## CUDA graphs: measured, slower, not used
+
+The decode stack is ~12 kernels per layer over 24 layers -- roughly
+290 launches to produce one token, against a 617 us step at batch 1.
+At the measured ~1.87 us per launch that is most of the step, so
+replaying it as one graph looked like the largest remaining win.
+
+It is not. Captured per batch width and replayed:
+
+```
+         graphs      plain
+batch 1  310 tok/s   396 tok/s
+batch 4  649 tok/s   979 tok/s
+batch 8  750 tok/s  1254 tok/s
+```
+
+The premise was wrong. `cuLaunchKernel` is asynchronous: the host
+queues all 290 launches and returns, so submission already overlaps
+execution and there is no stall for a graph to remove. The 1.87 us is
+real but it is paid off the critical path.
+
+A graph then *adds* cost. The sampling stage cannot be captured -- it
+reads a fresh uniform draw and a per-request temperature every step --
+so it stays on the null stream and has to read what the graph wrote,
+which means a sync per step that plain launches never pay.
+
+Two wrong turns on the way, both worth recording:
+
+- The first capture stream was created with default flags, which
+  implicitly synchronises with the null stream, serialising the graph
+  against the sampling stage. Non-blocking lifted batch 8 from 652 to
+  750 tok/s -- still below plain.
+- Capture aborted every step with `cuCtxSynchronize: operation not
+  permitted when stream is capturing`, which looked like a fundamental
+  conflict. It was the per-layer RMS trace, which is off by default.
+
+The capture hook stays in `device.rs`: `with_capture_stream` makes
+every `Function::launch` capturable without each call site knowing,
+which is the hard part. A fully captured step, sampling included, or
+an event in place of the host sync could still pay -- but neither is
+true today, and shipping a 40% regression because the theory was
+appealing would not be.

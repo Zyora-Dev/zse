@@ -359,6 +359,39 @@ impl Drop for Stream {
     }
 }
 
+thread_local! {
+    /// The stream `launch` routes to while a graph is being captured.
+    static CAPTURE: core::cell::Cell<CUstream> =
+        const { core::cell::Cell::new(core::ptr::null_mut()) };
+}
+
+fn capture_stream() -> CUstream {
+    CAPTURE.with(|c| c.get())
+}
+
+/// Route `Function::launch` to `stream` for the duration of `f`.
+///
+/// Built for graph capture, which `serve` does not use: measured on an
+/// A100, replaying the decode stack as a graph was *slower* than
+/// plain launches (b8: 750 tok/s against 1254). Plain launches are
+/// asynchronous, so the host queues the whole step and moves on --
+/// submission already overlaps execution, and there is no stall for a
+/// graph to remove. A graph adds a sync per step instead, because the
+/// uncaptured sampling stage has to read what it wrote.
+///
+/// Kept because the hook is the hard part and a future use -- a fully
+/// captured step including sampling, or an event instead of a host
+/// sync -- would need exactly this.
+///
+/// # Safety
+/// `stream` must outlive the call.
+pub unsafe fn with_capture_stream<R>(stream: CUstream, f: impl FnOnce() -> R) -> R {
+    let prev = CAPTURE.with(|c| c.replace(stream));
+    let r = f();
+    CAPTURE.with(|c| c.set(prev));
+    r
+}
+
 /// An instantiated graph: one launch replays the whole captured sequence.
 pub struct Graph { exec: CUgraphExec, stream: CUstream }
 
@@ -432,8 +465,15 @@ impl Function {
         &self, grid: (u32, u32, u32), block: (u32, u32, u32),
         shared: u32, args: &mut [*mut c_void],
     ) -> Result<(), String> {
+        // Honour a capture stream if one is active. A launch on the
+        // null stream is not captured, so a graph built around code
+        // that calls `launch` would come back empty -- and an empty
+        // graph replays silently, producing a model that runs fast and
+        // computes nothing. Routing here keeps every call site
+        // capturable without each one having to know.
+        let stream = capture_stream();
         // SAFETY: caller guarantees args matches the kernel signature.
-        unsafe { self.launch_on(core::ptr::null_mut(), grid, block, shared, args) }
+        unsafe { self.launch_on(stream, grid, block, shared, args) }
     }
 
     /// Launch into a specific stream. Required for graph capture: launches
