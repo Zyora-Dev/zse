@@ -4409,3 +4409,34 @@ Full lifecycle, measured end to end:
 **5.3x**, output unchanged, and the engine falls back cleanly when the
 holder goes away. Step 5 is the one that matters: it is silent, because
 a holder that shut down properly leaves nothing behind to warn about.
+
+## Chasing serve's bug: two false leads, both from misaligned traces
+
+`serve --batch 1` disagrees with `run` on the same prompt, so the defect
+is in the batched pipeline rather than in batching. Two attempts to
+localise it by comparing magnitudes both failed, and the failures are
+worth recording because they were the same mistake twice.
+
+**First**: `serve` reported `xn 0.00223` against `run`'s `0.27690`, a
+124x gap that looked decisive. It was not: `serve` traced after the q/k
+norm and `run` after the FFN, so the buffers held different things at
+different points in the layer.
+
+**Second**: tracing both immediately after norm1 gave `x 0.00042`
+against `0.00532`, which looked like the embedding lookup. Also not:
+`run`'s trace fires at `step + 1 == tokens.len()`, the last prompt
+token, by which point `x` carries three tokens of accumulated residual.
+`serve` traces its first step. Different moments again.
+
+The two embedding kernels are arithmetically identical, line for line,
+and both embed token 1 at step 0.
+
+**What a comparison needs to be valid**: both engines at the same
+sequence position, after the same operation, reading the same buffer.
+Neither attempt had all three, and each produced a number that looked
+like an answer. A magnitude comparison between two pipelines is only
+evidence when the alignment is established first -- otherwise it
+manufactures false leads at the rate of one per attempt.
+
+`serve` remains wrong and `run` remains untouched: all models re-checked
+after reverting the diagnostic hooks.

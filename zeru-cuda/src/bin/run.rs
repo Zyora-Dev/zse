@@ -957,10 +957,10 @@ fn main() {
                         (s / n as f32).sqrt()
                     };
                     eprintln!(
-                        "    L{li} rms: x {:.4} xn {:.4} ao {:.4}",
-                        rms(&x, dm.min(256)),
+                        "    L{li} rms: xn {:.5} qb {:.5} kb {:.5}",
                         rms(&xn, dm.min(256)),
-                        rms(&ao, qdim.min(256))
+                        rms(&qb, qdim.min(256)),
+                        rms(&kb, kvdim.min(256))
                     );
                 }
                 if trace_layers && step + 1 == tokens.len() && li < 3 {

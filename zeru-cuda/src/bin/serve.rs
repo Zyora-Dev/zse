@@ -354,6 +354,7 @@ fn main() {
         std::collections::HashMap::new();
     let mut lat: Vec<f64> = Vec::new();
 
+    let trace = std::env::var("ZERU_TRACE_LAYERS").is_ok();
     let t0 = std::time::Instant::now();
     let mut steps = 0usize;
     let total_seqs = b * 2; // admit twice the width, so slots recycle
@@ -427,6 +428,11 @@ fn main() {
                 .unwrap();
 
             for (li, l) in layers.iter().enumerate() {
+                if trace && li < 2 {
+                    d.sync().unwrap();
+                    eprintln!("    L{li} pre: x {:.5}", rms_half(&x, dm.min(256)));
+                }
+
                 let mut n1 = l.norm1;
                 f_norm
                     .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
@@ -712,4 +718,32 @@ fn half_to_float(d: &Device, m: &Module, src: &DeviceBuffer, dst: &DeviceBuffer,
         ])
         .unwrap();
     }
+}
+
+
+/// RMS of the first `n` f16 values, for comparing two pipelines at the
+/// same point. Magnitudes diverge long before tokens do.
+fn rms_half(b: &DeviceBuffer, n: usize) -> f32 {
+    let h: Vec<u16> = b.download(n).unwrap();
+    let s: f32 = h
+        .iter()
+        .map(|&x| {
+            let v = half_bits_to_f32(x);
+            v * v
+        })
+        .sum();
+    (s / n as f32).sqrt()
+}
+
+fn half_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    if exp == 0 {
+        return f32::from_bits(sign) + (man as f32) * 5.960_464_5e-8;
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (man << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
 }
