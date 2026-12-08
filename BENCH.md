@@ -6462,3 +6462,42 @@ That is the format doing its job, but the message points at a tensor
 when the fault is a half-written file. `get` now reads Content-Length,
 treats a file as complete only when the sizes match, resumes a partial
 with `curl -C -`, and fails loudly when the finished size is wrong.
+
+## MoE on Metal: OLMoE agrees, first try
+
+```
+  metal: 7785,15,187,187,510,6100,39798,310,247
+  cuda:  7785,15,187,187,510,6100,39798,310,247
+```
+
+OLMoE-1B-7B: 16 layers, d_model 2048, 64 experts with 8 active, MHA
+16/16, 3.88 GB artifact, 49.6 tok/s on an M-series Mac.
+
+Six stages identical and `layer` differing in the sixth decimal --
+0.0032100677 against 0.003211975 -- which is f16 rounding between two
+GPUs rather than a difference in the arithmetic.
+
+```
+  SAME  embed  norm1  q  k  v  attn
+  DIFF  layer    metal -0.002161026, 0.0032100677, -0.00949
+                 cuda  -0.002161026, 0.003211975,  -0.009483
+```
+
+Nothing had to be fixed. That is worth stating because the two
+previous models needed three bugs and two bugs respectively, all of
+them silent: the MoE path turned out to be the part of the Metal
+backend that was already correct, having been what it was originally
+written for.
+
+Three models now agree across backends:
+
+| model | shape | result |
+|---|---|---|
+| TinyLlama-1.1B | 1 layer, dense, untied f16 embeddings | matches |
+| Qwen2.5-0.5B | 24 layers, GQA, tied, attention bias | matches |
+| OLMoE-1B-7B | 16 layers, 64 experts / 8 active, MHA | matches |
+
+Still untested on Metal: sandwich norms, GELU (no path at all),
+sliding windows, logit softcapping, fused projections. And this is
+`run` only -- no batching, sampling, HTTP or chunked prefill, all of
+which the CUDA backend has.
