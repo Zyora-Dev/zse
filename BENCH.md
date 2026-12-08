@@ -6088,3 +6088,44 @@ than by a test. The eight-case sweep passed throughout -- it checks
 exit codes, and a wrong answer exits zero. "120°C" looked plausible
 enough to scroll past, and only stood out because the same model had
 said "100 degrees Celsius" an hour earlier.
+
+## A refusal that reached the log but not the client
+
+`max_tokens: 999999` returned HTTP 200, an empty string, and
+`finish_reason: "stop"`. The engine had refused it and said so on
+stderr; the client saw a success that produced nothing, which reads as
+the model having had nothing to say.
+
+The comment at that branch already claimed "with the reason reaching
+the client" -- it sent `Event::Done`, which is the normal end of a
+generation. `Event::Refused(String)` now carries the reason, and the
+non-streaming path answers 400:
+
+```
+  {"error":{"message":"1 prompt + 999999 new tokens exceeds the
+             8192-token context","type":"invalid_request_error"}}
+```
+
+A streaming request is already past its headers, so it emits the
+message as a final chunk and closes.
+
+Hostile input, all answered rather than crashed: malformed JSON, an
+empty prompt, an unknown route, and twenty concurrent requests -- 20
+of 20 replied, and `/health` was still green afterwards.
+
+### Two false alarms from my own test scripts
+
+An earlier concurrency run reported "1 of 20 replied". That was twenty
+background curls writing to one redirect, not a server fault; given
+separate files it was 20 of 20.
+
+Then the sampling probe reported every one of its ten cases FAILED,
+which I read as having broken sampling. The script had a hardcoded v2
+artifact path from before today's format bump, so the server never
+started -- and the probe could not tell "server dead" from "wrong
+answer", because both land in the same `except: print("FAILED")`.
+
+Both scripts now resolve the artifact rather than naming it, and the
+sampling probe checks the port before asking. A harness that cannot
+distinguish its own failure from the system's will eventually report
+one as the other.

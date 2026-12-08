@@ -664,7 +664,11 @@ fn main() {
                     r.max_tokens
                 );
                 if let Some(tx) = r.reply {
-                    let _ = tx.send(zeru_cuda::http::Event::Done);
+                    let _ = tx.send(zeru_cuda::http::Event::Refused(format!(
+                        "{} prompt + {} new tokens exceeds the {max_ctx}-token context",
+                        r.prompt.len(),
+                        r.max_tokens
+                    )));
                 }
                 continue;
             }

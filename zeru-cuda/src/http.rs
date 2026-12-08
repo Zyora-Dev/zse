@@ -92,6 +92,13 @@ impl Sampling {
 pub enum Event {
     Token(u32),
     Done,
+    /// The engine would not run this request, and why.
+    ///
+    /// Without it a refusal reaches the client as an empty reply with
+    /// `finish_reason: "stop"` -- a success that produced nothing,
+    /// which reads as the model having had nothing to say rather than
+    /// as the request being too large.
+    Refused(String),
 }
 
 /// One parsed HTTP request.
@@ -451,6 +458,12 @@ Connection: close\r\n\r\n"
                 };
                 while let Ok(ev) = rx.recv() {
                     match ev {
+                        Event::Refused(why) => {
+                            // Mid-stream: the headers are already out,
+                            // so say it in a chunk and close cleanly.
+                            let _ = flush(stream, &format!("[error: {why}]"));
+                            break;
+                        }
                         Event::Token(t) => {
                             toks.push(t);
                             let whole = (s.decode_bytes)(&toks);
@@ -489,11 +502,25 @@ Connection: close\r\n\r\n"
                 );
             } else {
                 let mut toks: Vec<u32> = Vec::new();
+                let mut refused: Option<String> = None;
                 while let Ok(ev) = rx.recv() {
                     match ev {
                         Event::Token(t) => toks.push(t),
+                        Event::Refused(why) => {
+                            refused = Some(why);
+                            break;
+                        }
                         Event::Done => break,
                     }
+                }
+                if let Some(why) = refused {
+                    let b = format!(
+                        "{{\"error\":{{\"message\":\"{}\",\
+\"type\":\"invalid_request_error\"}}}}",
+                        esc(&why)
+                    );
+                    send(stream, "400 Bad Request", "application/json", &b);
+                    return;
                 }
                 let out = (s.decode)(&toks);
                 let choice = if chat {
