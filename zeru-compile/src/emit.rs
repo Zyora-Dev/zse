@@ -979,9 +979,30 @@ pub fn is_quantised(st: &SafeTensors, base: &str) -> bool {
 }
 
 /// Read a tensor as f32, whatever it is stored as.
+/// Split a possibly-fused name into the tensor and a row range.
+///
+/// Phi-3 and several other families ship one `qkv_proj` where Llama
+/// ships three, and one `gate_up_proj` where it ships two. The halves
+/// are contiguous row ranges of the fused tensor, so a name may carry
+/// `#start:end` and everything downstream reads that slice as if it
+/// were a tensor of its own.
+pub fn split_range(name: &str) -> (&str, Option<(usize, usize)>) {
+    match name.split_once('#') {
+        Some((base, range)) => match range.split_once(':') {
+            Some((a, b)) => match (a.parse(), b.parse()) {
+                (Ok(x), Ok(y)) => (base, Some((x, y))),
+                _ => (base, None),
+            },
+            None => (base, None),
+        },
+        None => (name, None),
+    }
+}
+
 fn read_as_f32(st: &SafeTensors, name: &str) -> Result<Vec<f32>, String> {
+    let (name, range) = split_range(name);
     let info = st.info(name).ok_or_else(|| format!("missing '{name}'"))?;
-    Ok(match info.dtype {
+    let all: Vec<f32> = match info.dtype {
         Dtype::BF16 => st
             .typed::<u16>(name, Dtype::BF16)?
             .iter()
@@ -994,5 +1015,17 @@ fn read_as_f32(st: &SafeTensors, name: &str) -> Result<Vec<f32>, String> {
             .collect(),
         Dtype::F32 => st.typed::<f32>(name, Dtype::F32)?,
         d => return Err(format!("'{name}' is {d:?}; cannot quantise it")),
+    };
+    let cols = info.shape.last().copied().unwrap_or(1);
+    Ok(match range {
+        Some((a, b)) => {
+            let (lo, hi) = (a * cols, (b * cols).min(all.len()));
+            if lo < hi {
+                all[lo..hi].to_vec()
+            } else {
+                return Err(format!("'{name}' has no rows {a}..{b}"));
+            }
+        }
+        None => all,
     })
 }

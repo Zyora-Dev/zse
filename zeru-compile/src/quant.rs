@@ -392,4 +392,32 @@ mod tests {
         assert_eq!(bf16_to_f32(0xbf80), -1.0);
         assert_eq!(bf16_to_f32(0), 0.0);
     }
+
+    /// A fused tensor's halves are contiguous row ranges.
+    ///
+    /// Phi-3 ships one `qkv_proj` where Llama ships three and one
+    /// `gate_up_proj` where it ships two, so a name may carry
+    /// `#start:end` and the reader takes that slice. Getting the
+    /// arithmetic wrong here would read a neighbouring projection's
+    /// rows, which is fluent nonsense rather than a failure.
+    #[test]
+    fn a_row_range_parses_off_a_name() {
+        use crate::emit::split_range;
+        assert_eq!(
+            split_range("model.layers.0.self_attn.qkv_proj"),
+            ("model.layers.0.self_attn.qkv_proj", None)
+        );
+        assert_eq!(
+            split_range("x.qkv_proj#0:3072"),
+            ("x.qkv_proj", Some((0, 3072)))
+        );
+        assert_eq!(
+            split_range("x.qkv_proj#3072:6144"),
+            ("x.qkv_proj", Some((3072, 6144)))
+        );
+        // A malformed range is not a silent half-read: it falls back
+        // to the whole tensor, which then fails a shape check loudly.
+        assert_eq!(split_range("x#bad"), ("x", None));
+        assert_eq!(split_range("x#1:z"), ("x", None));
+    }
 }
