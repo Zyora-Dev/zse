@@ -5925,3 +5925,55 @@ several times by listing features, and every answer missed this,
 because a feature list cannot see a buffer nothing reads. Comparing
 the set of kernels DEFINED against the set LOADED, and the set loaded
 against the set LAUNCHED, finds it in one pass.
+
+## One command in front of twenty binaries
+
+The engine had no entry point. A user needed to know which of `zeruc`,
+`serve`, `run`, `inspect` or `plan` to invoke, and paste a full
+artifact path -- `qwen3_moe-4b-g64-s8192-v3-34797d7ad8d34581.zeru` --
+at each one.
+
+```
+  zeru                 what is here, and what it can do
+  zeru ls              artifacts, with size and quantisation
+  zeru get <repo>      fetch a checkpoint from HuggingFace
+  zeru build <dir>     compile it, --group N to pick the quantisation
+  zeru serve <name>    serve on :8080, OpenAI-compatible
+  zeru chat <name> …   one prompt, one answer
+  zeru show <name>     what is inside an artifact
+  zeru rm <name>       delete an artifact
+```
+
+A name is the architecture, a file prefix, or six characters of hash:
+
+```
+  MODEL        QUANT         SIZE  ID
+  qwen2        4b g32     0.31 GB  bd2110
+  qwen3_moe    4b g64    17.18 GB  34797d
+  phi3         4b g64     2.29 GB  1407af
+  mistral      4b g64     4.26 GB  0f6469
+```
+
+`zeru chat phi3 "Water boils at"` returns `100 degrees Celsius.`
+
+Three decisions worth recording.
+
+**Ambiguity is an error, not a choice.** Three artifacts share the
+architecture `qwen2`, so `zeru serve qwen2` lists them with their ids
+and stops. Serving the wrong model produces fluent output and no
+complaint, which makes guessing far more expensive than asking again.
+
+**`chat` goes through HTTP, not the benchmark path.** `serve --prompt`
+prints token ids, which is right for checking that two engines agree
+and useless to a person. The HTTP surface already decodes, so `chat`
+starts the server, asks, and shuts it down.
+
+**`get` shells out to curl.** HuggingFace redirects to a CDN, and
+getting redirects, resume and retry wrong leaves a truncated shard
+that compiles into a corrupt artifact. The zero-dependency rule is
+about the engine; reimplementing a download tool every machine already
+has would buy nothing and risk that.
+
+Eight command paths tested including every refusal -- ambiguous name,
+unknown name, unknown command, missing argument. The engine is
+untouched: 142 tests pass and the same tokens come out.
