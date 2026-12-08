@@ -5525,3 +5525,55 @@ Both would have shipped as "sampling is ignored":
 Both were found by the same probe that checks `top_k=1` is greedy and
 that a seed reproduces -- a test that asserts a *property* rather than
 an output, which is what made it survive the change.
+
+## Chunked prefill: TTFT 9032 ms -> 1966 ms
+
+A prompt's tokens are known in advance, so they need not take one
+forward pass each. While a sequence is writing its prompt the pass
+belongs to it alone: every slot takes one of its consecutive
+positions, sharing its page table row so the KV lands in its own
+pages.
+
+```
+time to first token, batch 32
+   250 tokens   ~700 ms  ->   174 ms
+  1000 tokens   2989 ms  ->   696 ms
+  2500 tokens   9032 ms  ->  1966 ms   (4.6x)
+```
+
+`serve` matches `run` byte for byte at batch 1, 2, 3, 4, 8 and 16, and
+every sampling property still holds.
+
+### Why it works now and did not before
+
+This attempt did not need a new kernel. `append_kv` already runs
+immediately before attention within each layer, so a slot DOES see the
+K and V that earlier slots of the same pass just wrote, and each
+slot's `lengths` entry is one past its own position -- which is
+exactly the causal mask. The mechanism was always there.
+
+What was missing is that four call sites passed `n`, the number of
+SEQUENCES, where a prefill pass runs `nb_run` slots:
+
+- `append_kv(..., n, ...)` stored only slot 0's KV, so every position
+  after the first was never written at all.
+- `half_to_float(&oh, &proj, n * dm)` widened only the first slot's
+  attention output; the rest of the prompt's residual stayed as
+  whatever the f32 buffer held.
+- the final softcap and the sampler ran over `n` rather than the
+  pass's width.
+
+The first three are invisible when the batch is full -- `nb_run == n`
+then -- which is why the CLI benchmark, which queues `width * 2`
+requests, passed at every width while a single HTTP request produced
+fluent nonsense. The benchmark could not reach the case it was meant
+to cover.
+
+### What the failure pattern was telling me
+
+Batch 2 and 5 correct, 3, 6 and 8 wrong, across three earlier
+attempts. I read that as evidence of a race between slots in one pass
+and concluded the attention kernel needed a within-pass mask. It was
+simpler: those are the widths at which `nb_run` and `n` happen to
+differ for a 5-token prompt. The uneven pattern was arithmetic, not
+concurrency.

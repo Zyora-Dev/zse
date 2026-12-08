@@ -447,8 +447,26 @@ fn main() {
     let pl = d.alloc(b * shape.n_heads as usize * n_chunks as usize * 4).unwrap();
 
     let kvel = total_pages as usize * page as usize * shape.n_kv_heads as usize * hd;
-    let kp: Vec<DeviceBuffer> = (0..n_layers).map(|_| d.alloc(kvel * 2).unwrap()).collect();
-    let vp: Vec<DeviceBuffer> = (0..n_layers).map(|_| d.alloc(kvel * 2).unwrap()).collect();
+    // Zeroed, because cuMemAlloc does not. Attention reads every
+    // position up to a sequence's length, so any position it has not
+    // written itself contributes whatever the allocation held -- and a
+    // page recycled from a retired sequence holds that sequence's KV.
+    // Softmax over a garbage logit is not a small error: it can
+    // dominate the row.
+    let kp: Vec<DeviceBuffer> = (0..n_layers)
+        .map(|_| {
+            let b = d.alloc(kvel * 2).unwrap();
+            b.zero().unwrap();
+            b
+        })
+        .collect();
+    let vp: Vec<DeviceBuffer> = (0..n_layers)
+        .map(|_| {
+            let b = d.alloc(kvel * 2).unwrap();
+            b.zero().unwrap();
+            b
+        })
+        .collect();
 
     let mut ap = AttnParams {
         n_heads: shape.n_heads,
@@ -687,17 +705,76 @@ fn main() {
         // prediction once the prompt is resident. The scheduler holds
         // which of those a sequence is on, so the loop does not have
         // to track prompts beside it.
-        d.copy_in(&d_tokens, &sched.tokens()).unwrap();
-        // +1: the token written this step is part of its own context.
-        let lens: Vec<u32> = sched.lengths().iter().map(|l| l + 1).collect();
-        d.copy_in(&d_lens, &lens).unwrap();
-        d.copy_in(&d_tables, &sched.block_tables(pages_per_seq as usize))
-            .unwrap();
-        // This step writes slot `len`, the first free one. Using
-        // `len - 1` would overwrite the previous token's KV.
-        let positions: Vec<u32> = sched.seqs().iter().map(|s| s.len).collect();
-        d.copy_in(&d_pos, &positions).unwrap();
-        let nb_run = n as u32;
+        // A prompt's tokens are all known in advance, so they need not
+        // take one forward pass each. While a sequence is still
+        // writing its prompt the pass belongs to it alone: every slot
+        // takes one of its consecutive positions, sharing its page
+        // table row so the KV lands in its own pages.
+        //
+        // This works because `append_kv` runs immediately before
+        // attention within each layer, so a slot DOES see the K/V that
+        // earlier slots of the same pass just wrote. Each slot's
+        // `lengths` entry is one past its own position, which is what
+        // makes the mask causal: slot k attends to 0..=base+k and no
+        // further.
+        // Prefill only the sequence in slot 0.
+        //
+        // A prefill pass writes its positions into device slots
+        // 0..n, which is where the KV write and the sampler read
+        // them. A sequence sitting at slot i > 0 would have its
+        // prompt written through slot 0's state, so restrict the
+        // chunked path to slot 0 and let anything else advance one
+        // token per pass through the ordinary decode path. With one
+        // request in flight -- the case that matters for
+        // time-to-first-token -- slot 0 is where it is.
+        let prefill = sched
+            .seqs()
+            .first()
+            .filter(|q| q.prefilling() && q.finished.is_none())
+            .map(|_| ())
+            .and_then(|_| sched.take_prefill(b));
+        let nb_run = if let Some((id, toks, base)) = &prefill {
+            let pps = pages_per_seq as usize;
+            let i = sched.seqs().iter().position(|q| q.id == *id).expect("live");
+            let all = sched.block_tables(pps);
+            let row = all[i * pps..][..pps].to_vec();
+
+            let mut t = vec![0u32; b];
+            let mut ln = vec![1u32; b];
+            let mut ps = vec![0u32; b];
+            let mut tb = vec![0u32; b * pps];
+            for (k, tok) in toks.iter().enumerate() {
+                t[k] = *tok;
+                ps[k] = base + k as u32;
+                ln[k] = base + 1 + k as u32;
+                tb[k * pps..][..pps].copy_from_slice(&row);
+            }
+            d.copy_in(&d_tokens, &t).unwrap();
+            d.copy_in(&d_lens, &ln).unwrap();
+            d.copy_in(&d_pos, &ps).unwrap();
+            d.copy_in(&d_tables, &tb).unwrap();
+            if trace_layers {
+                eprintln!(
+                    "    PREFILL id={id} base={base} n={} pages={:?} row={:?}",
+                    toks.len(),
+                    sched.seqs().iter().find(|q| q.id == *id).map(|q| q.pages.clone()),
+                    &row[..4.min(row.len())]
+                );
+            }
+            toks.len() as u32
+        } else {
+            d.copy_in(&d_tokens, &sched.tokens()).unwrap();
+            // +1: the token written this step is part of its own context.
+            let lens: Vec<u32> = sched.lengths().iter().map(|l| l + 1).collect();
+            d.copy_in(&d_lens, &lens).unwrap();
+            d.copy_in(&d_tables, &sched.block_tables(pages_per_seq as usize))
+                .unwrap();
+            // This step writes slot `len`, the first free one. Using
+            // `len - 1` would overwrite the previous token's KV.
+            let positions: Vec<u32> = sched.seqs().iter().map(|s| s.len).collect();
+            d.copy_in(&d_pos, &positions).unwrap();
+            n as u32
+        };
 
         let t_step = std::time::Instant::now();
         let (mut dmu, mut eps) = (dm as u32, 1e-5f32);
@@ -919,8 +996,14 @@ fn main() {
 
                 // Append this step's k/v into each sequence's page, then
                 // attend over its own table and length.
+                // nb_run, not n: a prefill pass runs more slots than
+                // there are sequences, and every one of them writes a
+                // position. Passing `n` stored only slot 0's KV and
+                // left the rest of the prompt unwritten, so attention
+                // read positions that were never filled.
                 append_kv(&d, &mdec, &kp[li], &vp[li], ksrc, &vb, &d_pos,
-                          &d_tables, n, pages_per_seq, page, shape.n_kv_heads, hd);
+                          &d_tables, nb_run as usize, pages_per_seq, page,
+                          shape.n_kv_heads, hd);
 
                 ap.window = if shape.sliding_period == 0 {
                     0
@@ -955,7 +1038,12 @@ fn main() {
                     arg(&mut po2), arg(&mut nb), arg(&mut xs), arg(&mut os),
                 ])
                 .unwrap();
-                half_to_float(&d, &mdec, &oh, &proj, (n * dm) as u32);
+                // nb_run, not n: a prefill pass runs more slots than
+                // there are sequences, and every slot's attention
+                // output has to be widened. Converting only the first
+                // `n` left the rest of the prompt's residual as
+                // whatever the f32 buffer held.
+                half_to_float(&d, &mdec, &oh, &proj, nb_run * dm as u32);
 
                 let mut n2 = l.norm2;
                 let mut one = 1.0f32;
@@ -1082,14 +1170,17 @@ fn main() {
                 arg(&mut ph), arg(&mut nb), arg(&mut hxs), arg(&mut hos),
             ])
             .unwrap();
-            half_to_float(&d, &mdec, &logits_h, &logits, (n * vocab) as u32);
+            // nb_run, not n: a prefill pass runs more slots than
+            // there are sequences, and the logits it needs are the
+            // LAST slot's.
+            half_to_float(&d, &mdec, &logits_h, &logits, nb_run * vocab as u32);
 
             // Gemma 2 caps the final logits. Skipping it leaves the
             // distribution sharper than the model was trained to
             // produce, which argmax can still read as a plausible
             // token -- so it is wrong quietly.
             if h.shape.final_softcap != 0.0 {
-                let mut nv = (n * vocab) as u32;
+                let mut nv = nb_run * vocab as u32;
                 let mut cap = h.shape.final_softcap;
                 f_softcap
                     .launch((nv.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
@@ -1106,7 +1197,9 @@ fn main() {
             // the step uncapturable, since a graph bakes scalar
             // argument values in. Reading them per slot costs one
             // small async upload and removes both problems.
-            let mut nb = n as u32;
+            // Sample every slot the pass ran, not every sequence: a
+            // prefill pass reads the prediction from its last slot.
+            let mut nb = nb_run;
             let ids_now: Vec<u64> = sched.seqs().iter().map(|q| q.id).collect();
             let settings: Vec<zeru_cuda::http::Sampling> = ids_now
                 .iter()
@@ -1154,6 +1247,39 @@ fn main() {
         // its duration is the stall a fully captured graph would
         // remove. Measured before building one, because the last
         // attempt assumed the answer and was wrong.
+        // A prefill pass belongs to one sequence and yields one useful
+        // number: the prediction from its LAST slot, which follows the
+        // whole prompt written so far.
+        if let Some((id, toks, _)) = &prefill {
+            let sampled: Vec<u32> = out_tok.download(toks.len()).unwrap();
+            let next = *sampled.last().expect("a pass has at least one slot");
+            let done = sched.finish_prefill(*id, toks.len() as u32, next);
+            if done {
+                // The prompt is resident, so that prediction is the
+                // first real output token.
+                live.entry(*id).or_default().push(next);
+                if let Some(tx) = reply.get(id) {
+                    let _ = tx.send(zeru_cuda::http::Event::Token(next));
+                }
+                if stop_at.get(id).map(|v| v.contains(&next)).unwrap_or(false) {
+                    sched.stop(*id);
+                }
+            }
+            for (rid, _why) in sched.retire() {
+                let out = live.remove(&rid).unwrap_or_default();
+                if let Some(tx) = reply.remove(&rid) {
+                    let _ = tx.send(zeru_cuda::http::Event::Done);
+                }
+                stop_at.remove(&rid);
+                sampling.remove(&rid);
+                rng_state.remove(&rid);
+                produced.push((rid, out));
+            }
+            lat.push(t_step.elapsed().as_secs_f64() * 1e6);
+            steps += 1;
+            continue;
+        }
+
         let t_dl = std::time::Instant::now();
         let toks: Vec<u32> = out_tok.download(n).unwrap();
         dl_us += t_dl.elapsed().as_secs_f64() * 1e6;
@@ -1167,11 +1293,12 @@ fn main() {
         // its own prediction, and that is output. The scheduler knows
         // which, so the loop asks it rather than keeping a parallel
         // map that can disagree.
-        let mut feed = toks.clone();
+        // Every prompt is resident by here: the prefill pass above runs
+        // until it is.
+        let feed = toks.clone();
         for (i, id) in ids.iter().enumerate() {
-            match sched.consume_prompt(*id) {
-                Some(next) => feed[i] = next,
-                None => {
+            {
+                {
                     live.entry(*id).or_default().push(toks[i]);
                     // Publish the moment the token exists, not when
                     // the sequence retires. A dead receiver means the

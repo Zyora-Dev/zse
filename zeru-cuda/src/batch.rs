@@ -214,6 +214,68 @@ impl Batch {
         Some(s.pending.remove(0))
     }
 
+    /// A chunk of one sequence's prompt, for a dedicated prefill pass.
+    ///
+    /// Returns `(id, tokens, first_position)`. `tokens[0]` is what the
+    /// sequence feeds next and the rest follow it, so slot *k* writes
+    /// position `first_position + k`. At most `width` of them, since
+    /// that is how many slots a pass has.
+    ///
+    /// Only sequences that still have prompt left are offered: a
+    /// decoding sequence has nothing to prefill.
+    pub fn take_prefill(&self, width: usize) -> Option<(u64, Vec<u32>, u32)> {
+        let s = self.seqs.iter().find(|s| s.prefilling() && s.finished.is_none())?;
+        let mut toks = vec![s.next_token];
+        let take = s.pending.len().min(width.saturating_sub(1));
+        toks.extend_from_slice(&s.pending[..take]);
+        Some((s.id, toks, s.len))
+    }
+
+    /// Record a finished prefill pass.
+    ///
+    /// `wrote` positions are now resident. `sampled` is the prediction
+    /// from the last of them, which the sequence continues from once
+    /// its prompt is exhausted -- taking the last prompt token instead
+    /// would write a position that is already written.
+    ///
+    /// Returns true when the prompt is finished, which is the signal
+    /// that `sampled` is real output.
+    pub fn finish_prefill(&mut self, id: u64, wrote: u32, sampled: u32) -> bool {
+        let page = self.page;
+        let Some(idx) = self.seqs.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        for _ in 0..wrote {
+            if self.seqs[idx].len + 1 >= self.seqs[idx].capacity(page) {
+                match self.free.pop() {
+                    Some(p) => self.seqs[idx].pages.push(p),
+                    None => {
+                        self.seqs[idx].finished = Some(Finish::OutOfPages);
+                        self.stats.out_of_pages += 1;
+                        return false;
+                    }
+                }
+            }
+            self.seqs[idx].len += 1;
+        }
+        let s = &mut self.seqs[idx];
+        // The pass wrote next_token plus `wrote - 1` pending tokens.
+        let consumed = (wrote.saturating_sub(1) as usize).min(s.pending.len());
+        s.pending.drain(..consumed);
+        if s.pending.is_empty() {
+            s.next_token = sampled;
+            if s.len >= s.max_len {
+                s.finished = Some(Finish::Length);
+            }
+            true
+        } else {
+            // Prompt remains: feed the next prompt token, not the
+            // model's guess.
+            s.next_token = s.pending.remove(0);
+            false
+        }
+    }
+
     /// End a sequence on its own stop token.
     pub fn stop(&mut self, id: u64) {
         if let Some(s) = self.seqs.iter_mut().find(|s| s.id == id) {
