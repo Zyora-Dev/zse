@@ -4604,3 +4604,53 @@ two pipelines against each other:
 | per-head norm over whole projection | correct at step 0, NaN after |
 
 Every one produced output that looked plausible rather than crashing.
+
+---
+
+# The tokenizer goes in the artifact (2026-12-08)
+
+The format reserved a `tokenizer` section from the start and the
+compiler left it empty, so every test used raw token ids typed by hand
+and decoded outputs with Python beside the checkpoint. That is fine for
+a benchmark and useless for a service: a server takes text.
+
+| model | section |
+|---|---|
+| Qwen2.5-0.5B | 3.19 MB |
+| Qwen3-30B-A3B | 3.19 MB |
+| Gemma-2-2b | 7.61 MB |
+
+**Byte-identical to HuggingFace** on the prompt used all session:
+
+```
+  zeru:      [9707, 11, 1246, 525, 498]
+  reference: [9707, 11, 1246, 525, 498]
+```
+
+and all seven round-trip cases return their input exactly, including
+`"unicode: café, naïve, 日本語"`, leading and doubled spaces, and the
+empty string.
+
+## What it is
+
+Byte-level BPE, which is what Qwen2, Qwen3 and Gemma all ship: map
+bytes into a printable alphabet, then merge pairs by learned rank.
+Merges are stored as id pairs rather than strings, so the hot loop does
+no string lookups.
+
+Anything that is not ByteLevel BPE is refused at compile time with the
+reason, and the artifact still builds -- usable with raw ids, which is
+what everything did before this existed.
+
+## Reading tokenizer.json without a JSON crate
+
+Gemma's has 580,604 merges and 256,000 vocabulary entries. Pulling in a
+parser would break the project's one standing rule, so `zeru-compile`
+reads exactly the shapes this file uses: brace matching that respects
+strings and escapes, `\\uXXXX` unescaping, and both merge encodings
+(`"a b"` and `["a", "b"]`).
+
+A tokenizer that is subtly wrong produces fluent nonsense exactly like
+a wrong kernel does, and it would be blamed on the model -- which is
+why the check is round-trip plus id equality against the reference,
+not just "it parsed".

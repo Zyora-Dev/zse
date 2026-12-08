@@ -203,6 +203,15 @@ impl Artifact {
     pub fn weights_mut(&mut self) -> &mut DeviceBuffer { &mut self.weights }
     pub fn file_len(&self) -> usize { self.len }
 
+    /// A section's bytes, from the mapping.
+    pub fn section(&self, s: zeru_format::header::SectionRef) -> &[u8] {
+        // SAFETY: validate() checked every section lies inside the file.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.base.add(s.offset as usize), s.len as usize)
+        }
+    }
+
     /// The mapped weights section on the host.
     ///
     /// Streaming gathers an expert's nine slices from here into pinned

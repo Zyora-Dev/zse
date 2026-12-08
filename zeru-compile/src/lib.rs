@@ -8,6 +8,7 @@
 pub mod arch;
 pub mod emit;
 pub mod store;
+pub mod tokenizer;
 
 pub use arch::{Arch, Behaviour};
 pub use emit::Compiler;

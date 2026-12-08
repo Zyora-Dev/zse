@@ -83,6 +83,9 @@ pub struct Compiler<'a> {
     /// Per-(layer, expert) byte ranges, flat: layer * n_experts + e.
     /// Empty for a dense model.
     expert_index: Vec<ExpertEntry>,
+    /// The `ZTOK` section, empty when the checkpoint had no
+    /// tokenizer.json or it used a scheme we refuse.
+    tokenizer: Vec<u8>,
 }
 
 impl<'a> Compiler<'a> {
@@ -95,6 +98,7 @@ impl<'a> Compiler<'a> {
             copies: Vec::new(),
             cursor: 0,
             expert_index: Vec::new(),
+            tokenizer: Vec::new(),
         }
     }
 
@@ -595,6 +599,11 @@ only the embedding may be full precision"
         }
     }
 
+    /// Attach a compiled tokenizer section.
+    pub fn set_tokenizer(&mut self, t: Vec<u8>) {
+        self.tokenizer = t;
+    }
+
     /// The per-expert index, empty for a dense model.
     pub fn expert_index(&self) -> &[ExpertEntry] {
         &self.expert_index
@@ -673,6 +682,7 @@ only the embedding may be full precision"
         // it without pulling in 17 GB.
         let index_bytes = (self.expert_index.len() * core::mem::size_of::<ExpertEntry>()) as u64;
         let s_index = sec(index_bytes, &mut cursor);
+        let s_tok = sec(self.tokenizer.len() as u64, &mut cursor);
         let s_weights = sec(self.cursor, &mut cursor);
 
         let header = Header {
@@ -690,7 +700,7 @@ only the embedding may be full precision"
             tensor_table: s_table,
             weights: s_weights,
             expert_index: s_index,
-            tokenizer: SectionRef { offset: 0, len: 0 },
+            tokenizer: s_tok,
             metadata: SectionRef { offset: 0, len: 0 },
             content_digest: [0u8; 32],
             // Behavioural facts that change the arithmetic. Recorded
@@ -759,6 +769,12 @@ only the embedding may be full precision"
             table_blob.extend_from_slice(&b);
         }
         wr(&mut f, s_table.offset, &table_blob)?;
+
+        // The tokenizer, so a server needs no Python and no checkpoint
+        // directory beside the artifact.
+        if !self.tokenizer.is_empty() {
+            wr(&mut f, s_tok.offset, &self.tokenizer)?;
+        }
 
         // Per-expert byte ranges, so streaming gathers an expert in one
         // read rather than recomputing strides per fetch.

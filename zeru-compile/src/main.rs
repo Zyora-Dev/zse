@@ -203,6 +203,18 @@ fn main() {
     let mut lock = _lock;
     let t0 = std::time::Instant::now();
     let mut c = Compiler::new(&arch, &st);
+    // The tokenizer goes in the artifact, so a server needs no Python
+    // and no checkpoint directory beside it. A checkpoint without one,
+    // or with a scheme we refuse, still compiles -- the artifact is
+    // then usable with raw token ids, which is what every test did
+    // before this existed.
+    match zeru_compile::tokenizer::build(&dir) {
+        Ok(t) => {
+            println!("  tokenizer: {:.2} MB", t.len() as f64 / 1e6);
+            c.set_tokenizer(t);
+        }
+        Err(e) => println!("  tokenizer: none ({e})"),
+    }
     let ops = match c.build() {
         Ok(o) => o,
         Err(e) => die(lock.take(), &format!("build failed: {e}")),

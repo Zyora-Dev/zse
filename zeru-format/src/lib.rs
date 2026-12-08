@@ -17,6 +17,7 @@ pub mod header;
 pub mod plan;
 pub mod safetensors;
 pub mod tape;
+pub mod tokenizer;
 
 pub use header::{AttnKind, Header, HeaderError, ModelShape, QuantScheme, SectionRef};
 pub use plan::{ArenaDesc, BufferDesc, BufferId, MemoryPlan, Residency, DEFAULT_MAX_BUFFER_BYTES};
