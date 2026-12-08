@@ -73,6 +73,8 @@ fn with_bias(mut p: OffQ4, bias: Option<u64>) -> OffQ4 {
 struct Layer {
     norm1: u64,
     norm2: u64,
+    q_norm: u64,
+    k_norm: u64,
     q: OffQ4,
     k: OffQ4,
     v: OffQ4,
@@ -147,6 +149,9 @@ fn main() {
     let (mut pn1, mut pq, mut pk, mut pv, mut po) =
         (0u64, OffQ4::default(), OffQ4::default(), OffQ4::default(), OffQ4::default());
     let mut pbias: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
+    // Prefetch imm=0 carries the q/k norms; AttnQkv.imm says whether they apply.
+    let mut pqk: (u64, u64) = (0, 0);
+    let mut pqk_on = false;
     let (mut embed, mut final_norm, mut head) = (OffQ4::default(), 0u64, OffQ4::default());
     let mut embed_f16 = false;
 
@@ -162,6 +167,16 @@ fn main() {
                 pn1 = t(0).expect("norm1").data_offset;
                 pq = q4(t(1).expect("q"), group);
                 pk = q4(t(2).expect("k"), group);
+                pqk_on = op.imm != 0;
+                pqk = (0, 0);
+            }
+            // imm=0 carries the q/k norms. run.rs applies these; dropping
+            // them silently is what made serve disagree at batch 1.
+            OpKind::Prefetch if op.imm == 0 => {
+                pqk = (
+                    t(0).map(|x| x.data_offset).unwrap_or(0),
+                    t(1).map(|x| x.data_offset).unwrap_or(0),
+                );
             }
             OpKind::Prefetch if op.imm == 2 => {
                 pbias = (
@@ -198,6 +213,8 @@ fn main() {
                 layers.push(Layer {
                     norm1: pn1,
                     norm2,
+                    q_norm: if pqk_on { pqk.0 } else { 0 },
+                    k_norm: if pqk_on { pqk.1 } else { 0 },
                     q: with_bias(pq, pbias.0),
                     k: with_bias(pk, pbias.1),
                     v: with_bias(pv, pbias.2),
@@ -265,6 +282,8 @@ fn main() {
     let qb = d.alloc(b * qdim * 2).unwrap();
     let kb = d.alloc(b * kvdim * 2).unwrap();
     let vb = d.alloc(b * kvdim * 2).unwrap();
+    let qn = d.alloc(b * qdim * 2).unwrap();
+    let kn = d.alloc(b * kvdim * 2).unwrap();
     let ao = d.alloc(b * qdim * 2).unwrap();
     // The attention output projection's f16 result, before widening.
     let oh = d.alloc(b * dm * 2).unwrap();
@@ -432,10 +451,36 @@ fn main() {
                     .unwrap();
                 }
 
+                // q/k norm, when the artifact carries it. rmsnorm_batch
+                // normalises one row of `stride` per sequence; q/k are
+                // per-head for Qwen3, so the row length is the full
+                // projection exactly as run.rs does it.
+                let (qsrc, ksrc) = if l.q_norm != 0 {
+                    let (mut qo, mut ko) = (l.q_norm, l.k_norm);
+                    let (mut qd, mut kvd) = (qdim as u32, kvdim as u32);
+                    f_norm
+                        .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
+                            qb.ptr_arg(), art.weights().ptr_arg(), qn.ptr_arg(),
+                            arg(&mut qo), arg(&mut qd), arg(&mut eps),
+                            arg(&mut nb), arg(&mut zero_i32),
+                        ])
+                        .unwrap();
+                    f_norm
+                        .launch((nb, 1, 1), (256, 1, 1), 0, &mut [
+                            kb.ptr_arg(), art.weights().ptr_arg(), kn.ptr_arg(),
+                            arg(&mut ko), arg(&mut kvd), arg(&mut eps),
+                            arg(&mut nb), arg(&mut zero_i32),
+                        ])
+                        .unwrap();
+                    (&qn, &kn)
+                } else {
+                    (&qb, &kb)
+                };
+
                 // RoPE: each sequence rotates by its own position.
                 let mut nkvh = shape.n_kv_heads;
                 for (buf, heads, stride) in
-                    [(&qb, &mut nh, qdim as u32), (&kb, &mut nkvh, kvdim as u32)]
+                    [(qsrc, &mut nh, qdim as u32), (ksrc, &mut nkvh, kvdim as u32)]
                 {
                     let mut st = stride;
                     f_rope
@@ -453,7 +498,7 @@ fn main() {
 
                 // Append this step's k/v into each sequence's page, then
                 // attend over its own table and length.
-                append_kv(&d, &mdec, &kp[li], &vp[li], &kb, &vb, &d_pos,
+                append_kv(&d, &mdec, &kp[li], &vp[li], ksrc, &vb, &d_pos,
                           &d_tables, n, pages_per_seq, page, shape.n_kv_heads, hd);
 
                 ap.window = if shape.sliding_period == 0 {
@@ -466,7 +511,7 @@ fn main() {
                 let mut app = ap;
                 f_attn
                     .launch((shape.n_heads, nc, nb), (32, 1, 1), 0, &mut [
-                        qb.ptr_arg(), kp[li].ptr_arg(), vp[li].ptr_arg(),
+                        qsrc.ptr_arg(), kp[li].ptr_arg(), vp[li].ptr_arg(),
                         d_tables.ptr_arg(), pacc.ptr_arg(), pm.ptr_arg(), pl.ptr_arg(),
                         arg(&mut app), arg(&mut nc), d_lens.ptr_arg(),
                         arg(&mut nb), arg(&mut tbl_stride),

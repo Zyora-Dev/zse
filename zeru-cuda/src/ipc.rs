@@ -50,10 +50,16 @@ pub struct Served {
 /// write, so a thread per client would cost more than it saves.
 pub fn serve(s: &Served) -> Result<(), String> {
     let path = socket_path(s.device);
-    // A stale socket from a crashed holder would block binding. Removing
-    // it is safe: if a holder were live it would still hold the file and
-    // the bind below would be the only one listening.
-    let _ = std::fs::remove_file(&path);
+    // A stale socket from a crashed holder blocks binding. Removing it
+    // is safe here: a live holder would be accepting on it, which the
+    // probe below checks before we take it over.
+    if std::path::Path::new(&path).exists() {
+        if UnixStream::connect(&path).is_ok() {
+            return Err(format!("another holder is already serving {path}"));
+        }
+        eprintln!("removing a stale socket from a previous holder");
+        let _ = std::fs::remove_file(&path);
+    }
     let l = UnixListener::bind(&path).map_err(|e| format!("bind {path}: {e}"))?;
     eprintln!("holding {} ({:.2} GB) on device {}", s.artifact, s.len as f64 / 1e9, s.device);
     eprintln!("socket: {path}");
@@ -132,7 +138,20 @@ pub fn holder_available(artifact: &str, device: i32) -> bool {
 /// the holder optional rather than a dependency.
 pub fn request(artifact: &str, device: i32) -> Option<(CUipcMemHandle, usize)> {
     let path = socket_path(device);
-    let mut s = UnixStream::connect(&path).ok()?;
+    let mut s = match UnixStream::connect(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            // A holder that died leaves its socket file behind, so the
+            // connect fails rather than the path being absent. Say so:
+            // the alternative symptom is a cold start five times slower
+            // than expected with no explanation.
+            if std::path::Path::new(&path).exists() {
+                eprintln!("  weight holder: {path} exists but is not accepting ({e});");
+                eprintln!("  the holder is not running. Uploading instead.");
+            }
+            return None;
+        }
+    };
     writeln!(s, "GET {artifact}").ok()?;
 
     // One reader for both parts: a second BufReader over the same socket

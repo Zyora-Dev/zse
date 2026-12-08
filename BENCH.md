@@ -4330,3 +4330,52 @@ session should start.
 drives it, but the per-step arithmetic has at least one more defect.
 Keeping it in a separate binary is what makes that acceptable: nothing
 that works today depends on it.
+
+---
+
+# Verifying the claims, and a bug found doing it (2026-12-08)
+
+Every claim re-measured rather than restated.
+
+| claim | verdict |
+|---|---|
+| five models run | **confirmed** -- Gemma 2, Qwen3-30B, Qwen2.5, OLMoE, TinyLlama |
+| expert streaming is lossless | **confirmed** -- identical at 128, 64, 32, 16, 8 slots |
+| cold start 174 ms | **confirmed, after fixing a bug** |
+| two GPUs ~2x | **confirmed** -- 137.586 and 137.581 tok/s concurrently |
+| batched kernels bit-identical | **confirmed** |
+| `serve` output wrong | **confirmed** -- and still wrong at batch 1 |
+
+## The bug: a dead holder was indistinguishable from no holder
+
+Measuring the cold start gave **980 ms with `ZERU_WEIGHTD=1` set**,
+against the 174 ms recorded earlier. The holder process had died but
+left its socket file behind, so the client's connect failed, and the
+fallback to uploading was silent by design.
+
+That design was wrong. A missing holder should be silent -- the daemon
+is optional -- but a *stale* one is a broken configuration the operator
+should hear about, and its only symptom was a cold start five times
+slower than expected with no explanation.
+
+Now:
+
+```
+weight holder: /tmp/zeru-weights-0.sock exists but is not accepting
+(Connection refused (os error 111));
+the holder is not running. Uploading instead.
+```
+
+And the holder itself distinguishes the two cases: it refuses to start
+if another holder is accepting on that socket, and removes the file
+with a note if nothing is.
+
+With a live holder, re-measured: **173.3 / 177.2 / 175.2 ms**, output
+unchanged.
+
+## What this says about the earlier number
+
+174 ms was real when measured and is real now. It was reported without
+noticing that the holder had to stay alive for it to hold -- which is
+exactly the kind of gap that only shows up when someone asks for the
+claim to be checked again.
