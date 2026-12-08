@@ -4717,3 +4717,69 @@ Chat uses a ChatML template rather than the model's own, since Zeru
 does not carry Jinja templates. A model with a different template
 produces worse output, not wrong output, and `/v1/completions` is there
 for callers who want exact control.
+
+---
+
+# Zeru's own quantizer (2026-12-08)
+
+Until now Zeru consumed MLX-made 4-bit checkpoints and could not
+produce one, so MLX stayed in the pipeline -- the gap most at odds with
+"no third-party dependencies". This closes it.
+
+```
+model.embed_tokens.weight: 32000x2048, BF16 -> 4-bit g64
+  error 9.008%
+  131.07 MB -> 36.86 MB (3.6x smaller)
+```
+
+A real BF16 tensor, quantised by us and measured against the original.
+
+## 9% is the right answer, not a bug
+
+My first test asserted 1-3% and failed at 8.9%. The threshold was
+wrong. Four bits is 16 levels over a group's full range; for roughly
+normal weights that range is about six sigma, so a step is 0.4 sigma
+and the RMS error is step/sqrt(12), near 0.115 sigma. Confirmed
+independently across group sizes:
+
+| group | error |
+|---|---|
+| 32 | 7.81% |
+| 64 | 8.76% |
+| 128 | 9.78% |
+
+The measured 9.008% on a real embedding sits exactly where the
+arithmetic says it should.
+
+## The scheme, read off the kernel rather than assumed
+
+`q4_dot8_off` computes `value = nibble * scale + bias`, nibble k at
+bits 4k, eight per u32. Affine rather than symmetric: a symmetric
+scheme wastes half its range on a distribution that is not centred, and
+weight rows rarely are. The cost is one extra f16 per group -- 2 bytes
+per 32 of payload.
+
+**Scale and bias are rounded to f16 before quantising against them.**
+The kernel reads f16, so fitting in f32 and rounding afterwards would
+leave every weight in the group biased by the rounding error.
+
+## Nine tests, including the ones that catch real mistakes
+
+Values already on the grid come back exactly. A constant group gets
+scale 0 and dequantises exactly without dividing by it. Nibble k lands
+at bits 4k, which a reversed loop would break. An infinity in a group
+does not collapse its neighbours. A shape the kernels cannot address is
+refused rather than padded.
+
+f16 conversion is hand-written and tested at the edges -- overflow to
+inf, underflow to zero, NaN, and subnormals, which is where such a
+converter usually breaks.
+
+## What the MLX comparison does and does not say
+
+Requantising MLX's own output gives 4.3-4.9%, which is requantisation
+loss rather than a defect: their reconstruction has already lost 9%,
+and ours loses again on top. The number that matters is the 9.008%
+against an original that was never quantised.
+
+The pipeline no longer needs MLX.

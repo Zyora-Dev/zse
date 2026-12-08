@@ -7,6 +7,7 @@
 
 pub mod arch;
 pub mod emit;
+pub mod quant;
 pub mod store;
 pub mod tokenizer;
 
