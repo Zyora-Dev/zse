@@ -579,9 +579,10 @@ fn main() {
         d_pos = d.upload(&[pos]).unwrap();
         d_seq = d.upload(&[pos + 1]).unwrap();
 
-        let (mut dmu, mut eps) = (dm as u32, 1e-5f32);
+        // From the artifact, not assumed: see serve.rs.
+        let (mut dmu, mut eps) = (dm as u32, h.shape.rms_eps);
         let (mut nh, mut nkv, mut hdu) = (shape.n_heads, shape.n_kv_heads, hd as u32);
-        let mut theta = 10000.0f32;
+        let mut theta = h.shape.rope_theta;
         let mut pg = page;
         let mut nc = n_chunks;
         let mut nex = shape.n_experts;

@@ -13,7 +13,7 @@ pub const MAGIC: u32 = u32::from_le_bytes(*b"ZERU");
 /// v2 added `Op::tensors`, so ops can name the weights they read. Without
 /// it the tape described the order of operations but not what they
 /// operated on, which made it impossible to drive a real model.
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 
 /// Header occupies a full page-friendly block so section 0 starts aligned.
 pub const HEADER_SIZE: usize = 256;
@@ -103,6 +103,13 @@ pub struct ModelShape {
     pub n_experts: u32,
     /// MoE: experts activated per token. 0 for dense models.
     pub n_experts_active: u32,
+    /// RoPE base frequency. Qwen2.5 and Qwen3 use 1e6 where Llama and
+    /// Gemma use 1e4, and running one model's value on another rotates
+    /// every position by the wrong angle -- fluent output that loses
+    /// track of order. Read from the checkpoint, never assumed.
+    pub rope_theta: f32,
+    /// RMSNorm epsilon. 1e-5 or 1e-6 depending on the model.
+    pub rms_eps: f32,
 }
 
 impl ModelShape {
@@ -185,7 +192,7 @@ pub struct Header {
     /// Reserved, must be zero. Lets older readers reject files that
     /// reuse it. Taken from the former 24-byte reserve, so the header
     /// layout and size are unchanged.
-    pub _reserved: [u8; 20],
+    pub _reserved: [u8; 12],
 }
 
 /// Why an artifact was rejected. Every path returns a reason, never a panic:
@@ -218,6 +225,15 @@ pub enum HeaderError {
         b: &'static str,
     },
     ReservedNotZero,
+    /// A float shape field that is zero, negative or not finite --
+    /// rope_theta or rms_eps, either of which produces NaN rather than
+    /// a wrong number.
+    ImplausibleConstant {
+        field: &'static str,
+        /// The raw bits: f32 is not Eq, and a NaN is exactly what this
+        /// variant exists to report.
+        bits: u32,
+    },
     /// Shape field that would cause an overflow or a zero-sized model.
     ImplausibleShape {
         field: &'static str,
@@ -252,7 +268,22 @@ impl Header {
                 got: self.format_version,
             });
         }
-        if self._reserved != [0u8; 20] {
+        // A zero here is not a valid model: rope_theta 0 divides by
+        // zero in the angle, and eps 0 makes RMSNorm blow up on a
+        // zero row. Catching it at load is better than a silent NaN.
+        if self.shape.rope_theta <= 0.0 || !self.shape.rope_theta.is_finite() {
+            return Err(HeaderError::ImplausibleConstant {
+                field: "rope_theta",
+                bits: self.shape.rope_theta.to_bits(),
+            });
+        }
+        if self.shape.rms_eps <= 0.0 || !self.shape.rms_eps.is_finite() {
+            return Err(HeaderError::ImplausibleConstant {
+                field: "rms_eps",
+                bits: self.shape.rms_eps.to_bits(),
+            });
+        }
+        if self._reserved != [0u8; 12] {
             return Err(HeaderError::ReservedNotZero);
         }
 

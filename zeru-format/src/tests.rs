@@ -25,6 +25,8 @@ fn shape() -> ModelShape {
         quant_group: 128,
         n_experts: 128,
         n_experts_active: 8,
+        rope_theta: 10_000.0,
+        rms_eps: 1e-5,
     }
 }
 
@@ -65,7 +67,7 @@ fn header(file_len: u64) -> Header {
         },
         content_digest: [0u8; 32],
         flags: 0,
-        _reserved: [0u8; 20],
+        _reserved: [0u8; 12],
     };
     let _ = file_len;
     h.magic = MAGIC;

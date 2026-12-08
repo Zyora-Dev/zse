@@ -5577,3 +5577,56 @@ and concluded the attention kernel needed a within-pass mask. It was
 simpler: those are the widths at which `nb_run` and `n` happen to
 differ for a 5-token prompt. The uneven pattern was arithmetic, not
 concurrency.
+
+## Two constants that were never the model's
+
+`rope_theta` was hardcoded to 10000.0 and `rms_norm_eps` to 1e-5.
+Neither is a constant of the architecture; both come from the
+checkpoint, and our five models disagree:
+
+```
+  model-qwen25-raw     rope_theta=1000000.0   rms_eps=1e-06
+  model-tinyllama-raw  rope_theta=10000.0     rms_eps=1e-05
+  model-gemma2         rope_theta=10000.0     rms_eps=1e-06
+  model-olmoe          rope_theta=10000.0     rms_eps=1e-05
+  model-qwen3          rope_theta=1000000.0   rms_eps=1e-06
+```
+
+So Qwen2.5 and Qwen3 were running with a RoPE base 100x too small --
+every position rotated by the wrong angle -- and three of the five
+were normalising with the wrong epsilon.
+
+Both now live in the header (format v3) and are read from
+`config.json`, with a load-time check that refuses zero, negative or
+non-finite values: a zero rope_theta divides by zero in the angle and
+a zero epsilon makes RMSNorm blow up on a zero row, so NaN rather than
+a wrong number.
+
+What it changed, on Qwen2.5:
+
+```
+  hardcoded 1e4: ' located in which province?\nA. Normandy'
+  correct   1e6: ' located in which region?\nA. Provence-Alpes'
+```
+
+Both fluent. The correct one is better: "region" is the right term for
+France, and Provence-Alpes-Cote d'Azur is a real one. That is the
+signature of this bug class -- the output never looks broken, it is
+just quietly worse, which is why a hardcoded constant can survive
+weeks of testing.
+
+`run` and `serve` still agree token for token.
+
+### What else was hardcoded, and why it stays
+
+- `page = 16` -- the KV page size. A free parameter of the engine, not
+  a property of any model; changing it is a tuning decision.
+- `n_chunks = (max_ctx / 32).clamp(4, 32)` -- derived from context,
+  already adaptive.
+- `prompt_stride = 2048` -- a staging buffer bound, not model data.
+- `ZERU_KV_GB` default 8.0 -- a budget the operator sets.
+
+The distinction that matters: a number that belongs to the MODEL must
+come from the artifact, because getting it wrong produces fluent
+nonsense. A number that belongs to the ENGINE can have a default,
+because getting it wrong produces a visible refusal or a slow run.

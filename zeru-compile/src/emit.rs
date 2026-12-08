@@ -744,6 +744,8 @@ impl<'a> Compiler<'a> {
             } else {
                 a.n_active as u32
             },
+            rope_theta: a.behaviour.rope_theta,
+            rms_eps: a.behaviour.rms_eps,
         };
         let kv_bytes = shape.kv_bytes_per_token(kv_elem) * max_seq as u64;
         let activation_bytes = (a.d_model * 8 + a.ffn_dim * 8 + a.vocab_size * 4) as u64;
@@ -822,7 +824,7 @@ impl<'a> Compiler<'a> {
                         0
                     })
             },
-            _reserved: [0u8; 20],
+            _reserved: [0u8; 12],
         };
 
         let wr = |f: &mut std::fs::File, at: u64, bytes: &[u8]| -> Result<(), String> {

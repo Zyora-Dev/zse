@@ -777,12 +777,15 @@ fn main() {
         };
 
         let t_step = std::time::Instant::now();
-        let (mut dmu, mut eps) = (dm as u32, 1e-5f32);
+        // Both from the artifact. Qwen wants rope 1e6 and eps 1e-6
+        // where Llama wants 1e4 and 1e-5; a wrong constant here keeps
+        // the output fluent while getting the arithmetic wrong, which
+        // is the hardest kind of bug to see.
+        let (mut dmu, mut eps) = (dm as u32, h.shape.rms_eps);
         // One position per sequence per pass.
         let (mut nb, mut zero_i32) = (nb_run, 0i32);
         let (mut nh, mut hdu) = (shape.n_heads, hd as u32);
-        let mut theta = h.shape.quant_group as f32; // placeholder, set below
-        theta = 10000.0;
+        let mut theta = h.shape.rope_theta;
         let mut nc = n_chunks;
         let mut nex = shape.n_experts;
         let mut ktop = na as u32;

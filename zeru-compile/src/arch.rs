@@ -39,6 +39,10 @@ pub enum ExpertLayout {
 /// fluent text.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Behaviour {
+    /// RoPE base frequency, from the checkpoint.
+    pub rope_theta: f32,
+    /// RMSNorm epsilon, from the checkpoint.
+    pub rms_eps: f32,
     /// Divide the selected router weights by their sum.
     pub norm_topk_prob: bool,
     /// RMSNorm applied to the full Q/K projection before the head reshape.
@@ -345,6 +349,15 @@ only default RoPE works"
             .map(|v| v as f32)
             .unwrap_or_else(|| num(json, "head_dim").unwrap_or((d_model / n_heads) as f64) as f32);
 
+        // RoPE base and norm epsilon, from the checkpoint. Qwen2.5 and
+        // Qwen3 use rope_theta 1e6 where Llama and Gemma use 1e4, and
+        // three of the five models here want eps 1e-6 rather than
+        // 1e-5. Assuming either rotates or normalises by the wrong
+        // constant -- output stays fluent, which is what makes it
+        // dangerous to hardcode.
+        let rope_theta = num(json, "rope_theta").unwrap_or(10_000.0) as f32;
+        let rms_eps = num(json, "rms_norm_eps").unwrap_or(1e-5) as f32;
+
         Ok(Arch {
             expert_layout,
             name: if model_type.is_empty() {
@@ -379,6 +392,8 @@ only default RoPE works"
             window,
             sliding_period,
             behaviour: Behaviour {
+                rope_theta,
+                rms_eps,
                 norm_topk_prob: norm_topk,
                 qk_norm,
                 rope_neox: !flag(json, "rope_traditional").unwrap_or(false),
