@@ -4440,3 +4440,35 @@ manufactures false leads at the rate of one per attempt.
 
 `serve` remains wrong and `run` remains untouched: all models re-checked
 after reverting the diagnostic hooks.
+
+## Checking serve against ground truth, stage by stage
+
+Comparing two pipelines produced two false leads. Checking one pipeline
+against arithmetic the host can do exactly produces answers instead.
+Each stage below is `serve`'s own buffer against a value computed from
+the mapped artifact, at batch 1, step 0, token 1.
+
+| stage | result |
+|---|---|
+| embedding lookup | **matches** the dequantised row exactly |
+| norm1 | **matches** a host RMSNorm over the same `x` |
+| q projection, row 0 | **matches** a host dot product over the same `xn` |
+| attention output | **matches** `v` exactly -- softmax over one key is weight 1 |
+| residual after attention | **matches** `embed + proj` within f16 rounding |
+
+Five stages correct. The logits are finite and in a plausible range
+(-14.3 to +10.1, same shape as `run`'s -14.6 to +8.7), so nothing is
+catastrophically broken -- the defect is narrow and sits after the
+attention residual.
+
+What remains unchecked in that layer: the router, the expert matvecs,
+the expert reduction, and the final norm and lm_head. The MoE path is
+the obvious suspect, since it is where `serve` diverges most from `run`
+structurally -- selections are strided per sequence, which at batch 1
+should reduce to the same addresses but is the one piece of addressing
+that has no single-sequence equivalent to fall back on.
+
+**Why this technique works where the other did not**: there is one
+right answer per stage, computed from the artifact. No alignment
+between two engines to establish, so a mismatch is a defect rather than
+a question about what was being compared.

@@ -355,6 +355,7 @@ fn main() {
     let mut lat: Vec<f64> = Vec::new();
 
     let trace = std::env::var("ZERU_TRACE_LAYERS").is_ok();
+    let dump_logits = std::env::var("ZERU_DUMP_LOGITS").is_ok();
     let t0 = std::time::Instant::now();
     let mut steps = 0usize;
     let total_seqs = b * 2; // admit twice the width, so slots recycle
@@ -427,10 +428,54 @@ fn main() {
                 ])
                 .unwrap();
 
+            if dump_logits && steps == 0 {
+                d.sync().unwrap();
+                let got: Vec<u16> = x.download(8).unwrap();
+                // Dequantise the same row from the mapped artifact.
+                let w = art.weights_host();
+                let tok = 1usize;
+                let words = dm / 8;
+                let groups = dm / group as usize;
+                let rd32 = |o: usize| u32::from_le_bytes(
+                    [w[o], w[o + 1], w[o + 2], w[o + 3]]);
+                let rd16 = |o: usize| u16::from_le_bytes([w[o], w[o + 1]]);
+                let mut want = Vec::new();
+                for i in 0..8usize {
+                    let word = rd32(embed.w as usize + (tok * words + i / 8) * 4);
+                    let nib = (word >> ((i % 8) * 4)) & 0xf;
+                    let g = i / group as usize;
+                    let sv = half_bits_to_f32(
+                        rd16(embed.s as usize + (tok * groups + g) * 2));
+                    let bv = half_bits_to_f32(
+                        rd16(embed.b as usize + (tok * groups + g) * 2));
+                    want.push(nib as f32 * sv + bv);
+                }
+                eprintln!("  embed got:  {:?}",
+                    got.iter().map(|&h| (half_bits_to_f32(h) * 1e4).round() / 1e4)
+                        .collect::<Vec<_>>());
+                eprintln!("  embed want: {:?}",
+                    want.iter().map(|v| (v * 1e4).round() / 1e4).collect::<Vec<_>>());
+            }
+
             for (li, l) in layers.iter().enumerate() {
-                if trace && li < 2 {
+                if dump_logits && steps == 0 && li == 0 {
                     d.sync().unwrap();
-                    eprintln!("    L{li} pre: x {:.5}", rms_half(&x, dm.min(256)));
+                    let xs: Vec<u16> = x.download(dm).unwrap();
+                    let w = art.weights_host();
+                    let rd16 = |o: usize| u16::from_le_bytes([w[o], w[o + 1]]);
+                    let ss: f32 = xs.iter()
+                        .map(|&h| { let v = half_bits_to_f32(h); v * v })
+                        .sum();
+                    let sc = 1.0f32 / (ss / dm as f32 + 1e-5).sqrt();
+                    let want: Vec<f32> = (0..8)
+                        .map(|i| {
+                            half_bits_to_f32(xs[i]) * sc
+                                * half_bits_to_f32(rd16(l.norm1 as usize + i * 2))
+                        })
+                        .collect();
+                    eprintln!("  norm1 want: {:?}",
+                        want.iter().map(|v| (v * 1e4).round() / 1e4)
+                            .collect::<Vec<_>>());
                 }
 
                 let mut n1 = l.norm1;
@@ -455,6 +500,43 @@ fn main() {
                         arg(&mut pp), arg(&mut nb), arg(&mut xs), arg(&mut os),
                     ])
                     .unwrap();
+                }
+
+                if dump_logits && steps == 0 && li == 0 {
+                    d.sync().unwrap();
+                    let got: Vec<u16> = xn.download(8).unwrap();
+                    eprintln!("  norm1 got:  {:?}",
+                        got.iter().map(|&h| (half_bits_to_f32(h) * 1e4).round() / 1e4)
+                            .collect::<Vec<_>>());
+                    // Row 0 of the q projection, computed on the host
+                    // from the same xn the kernel just read.
+                    let xall: Vec<u16> = xn.download(dm).unwrap();
+                    let w = art.weights_host();
+                    let rd32 = |o: usize| u32::from_le_bytes(
+                        [w[o], w[o + 1], w[o + 2], w[o + 3]]);
+                    let rd16 = |o: usize| u16::from_le_bytes([w[o], w[o + 1]]);
+                    let words = dm / 8;
+                    let groups = dm / group as usize;
+                    let mut acc = 0.0f32;
+                    for v in 0..words {
+                        let word = rd32(l.q.w as usize + v * 4);
+                        let g = v / (group as usize / 8);
+                        let sv = half_bits_to_f32(rd16(l.q.s as usize + g * 2));
+                        let bv = half_bits_to_f32(rd16(l.q.b as usize + g * 2));
+                        for k in 0..8 {
+                            let nib = (word >> (k * 4)) & 0xf;
+                            acc += (nib as f32 * sv + bv)
+                                * half_bits_to_f32(xall[v * 8 + k]);
+                        }
+                    }
+                    let _ = groups;
+                    eprintln!("  q[0] want:  {:.5}", acc);
+                }
+
+                if dump_logits && steps == 0 && li == 0 {
+                    d.sync().unwrap();
+                    let g: Vec<u16> = qb.download(1).unwrap();
+                    eprintln!("  q[0] got:   {:.5}", half_bits_to_f32(g[0]));
                 }
 
                 // q/k norm, when the artifact carries it. rmsnorm_batch
@@ -530,6 +612,18 @@ fn main() {
                     ])
                     .unwrap();
 
+                if dump_logits && steps == 0 && li == 0 {
+                    d.sync().unwrap();
+                    let got: Vec<u16> = ao.download(8).unwrap();
+                    let want: Vec<u16> = vb.download(8).unwrap();
+                    eprintln!("  attn got:   {:?}",
+                        got.iter().map(|&h| (half_bits_to_f32(h) * 1e5).round() / 1e5)
+                            .collect::<Vec<_>>());
+                    eprintln!("  attn want:  {:?} (= v, softmax over one key)",
+                        want.iter().map(|&h| (half_bits_to_f32(h) * 1e5).round() / 1e5)
+                            .collect::<Vec<_>>());
+                }
+
                 // Output projection into f32, then residual + norm.
                 let mut po2 = l.o;
                 let (mut xs, mut os) = (qdim as u32, dm as u32);
@@ -549,6 +643,18 @@ fn main() {
                         arg(&mut dmu), arg(&mut eps), arg(&mut nb), arg(&mut zero_i32),
                     ])
                     .unwrap();
+
+                if dump_logits && steps == 0 && li == 0 {
+                    d.sync().unwrap();
+                    let xs: Vec<u16> = x.download(8).unwrap();
+                    let pr: Vec<f32> = proj.download(8).unwrap();
+                    eprintln!("  resid x:    {:?}",
+                        xs.iter().map(|&h| (half_bits_to_f32(h) * 1e5).round() / 1e5)
+                            .collect::<Vec<_>>());
+                    eprintln!("  proj:       {:?}",
+                        pr.iter().map(|v| (v * 1e5).round() / 1e5)
+                            .collect::<Vec<_>>());
+                }
 
                 if !is_dense {
                     let mut pr = l.router;
@@ -603,6 +709,22 @@ fn main() {
             ])
             .unwrap();
             half_to_float(&d, &mdec, &logits_h, &logits, (n * vocab) as u32);
+            if dump_logits && steps == 0 {
+                d.sync().unwrap();
+                let v: Vec<f32> = logits.download(vocab).unwrap();
+                let mut top: Vec<(usize, f32)> =
+                    v.iter().copied().enumerate().collect();
+                top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                eprintln!("  logits: {} finite of {vocab}",
+                          v.iter().filter(|x| x.is_finite()).count());
+                eprintln!("  top 5: {:?}",
+                          &top[..5].iter()
+                              .map(|(i, x)| (*i, (x * 1e3).round() / 1e3))
+                              .collect::<Vec<_>>());
+                eprintln!("  min {:.3} max {:.3}",
+                          v.iter().cloned().fold(f32::INFINITY, f32::min),
+                          v.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
+            }
             f_argmax
                 .launch((nb, 1, 1), (1024, 1, 1), 0, &mut [
                     logits.ptr_arg(), arg(&mut vs), out_tok.ptr_arg(), arg(&mut nb),

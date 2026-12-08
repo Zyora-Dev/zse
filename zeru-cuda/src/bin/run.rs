@@ -538,6 +538,7 @@ fn main() {
     let mut slotbuf: Vec<u16> = Vec::with_capacity(na);
     let mut patch: Vec<(u32, u32)> = Vec::with_capacity(na);
     let verify_table = std::env::var("ZERU_VERIFY_TABLE").is_ok();
+    let dump_logits = std::env::var("ZERU_DUMP_LOGITS").is_ok();
     // Last token's expert choice per layer, to steer admissions.
     let mut prev_sel: Vec<Vec<u32>> = vec![Vec::new(); n_layers];
     let record_sel = stream_slots.is_some();
@@ -998,6 +999,22 @@ fn main() {
                 let mut cap = h.shape.final_softcap;
                 f_softcap.launch(((vocab as u32).div_ceil(256),1,1),(256,1,1),0,
                     &mut [logits.as_arg(), arg(&mut nv), arg(&mut cap)]).unwrap();
+            }
+            if dump_logits && step == 0 {
+                d.sync().unwrap();
+                let v: Vec<f32> = logits.download(vocab).unwrap();
+                let mut top: Vec<(usize, f32)> =
+                    v.iter().copied().enumerate().collect();
+                top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                eprintln!("  logits: {} finite of {vocab}",
+                          v.iter().filter(|x| x.is_finite()).count());
+                eprintln!("  top 5: {:?}",
+                          &top[..5].iter()
+                              .map(|(i, x)| (*i, (x * 1e3).round() / 1e3))
+                              .collect::<Vec<_>>());
+                eprintln!("  min {:.3} max {:.3}",
+                          v.iter().cloned().fold(f32::INFINITY, f32::min),
+                          v.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
             }
             f_argmax.launch((1,1,1),(1024,1,1),0, &mut [
                 logits.as_arg(), ntok.as_arg(), arg(&mut vs)]).unwrap();
