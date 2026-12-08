@@ -391,6 +391,8 @@ mod tests {
             quant_group: 64,
             n_experts: 128,
             n_experts_active: 8,
+            rope_theta: 1_000_000.0,
+            rms_eps: 1e-6,
         };
         h.weights = SectionRef { offset: 0, len: 17_174_626_304 };
         h
