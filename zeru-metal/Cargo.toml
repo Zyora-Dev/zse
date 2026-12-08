@@ -1,7 +1,8 @@
 [package]
 name = "zeru-metal"
-version = "0.0.1"
-edition = "2021"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
 description = "Metal backend. Objective-C runtime bindings written by hand, no crates."
 
 [dependencies]

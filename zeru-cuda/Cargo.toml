@@ -1,7 +1,8 @@
 [package]
 name = "zeru-cuda"
-version = "0.0.1"
-edition = "2021"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
 description = "CUDA backend. Driver API bound by hand, no crates."
 
 [dependencies]

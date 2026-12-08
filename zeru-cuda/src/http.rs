@@ -434,7 +434,7 @@ Connection: close\r\n\r\n"
                 let mut toks: Vec<u32> = Vec::new();
                 let mut sent = 0usize; // bytes already written
                 let mut held: Vec<u8> = Vec::new(); // an incomplete tail
-                let mut flush = |stream: &mut TcpStream, piece: &str| {
+                let flush = |stream: &mut TcpStream, piece: &str| {
                     let delta = if chat {
                         format!("\"delta\":{{\"content\":\"{}\"}}", esc(piece))
                     } else {

@@ -1,12 +1,12 @@
 # Workspace for Linux/CUDA hosts.
 #
-# Same as Cargo.toml minus `zeru-metal`, which does not build off macOS.
-# Every other member is included -- notably `zeru-compile`, whose absence
-# here meant `cargo build -p zeru-compile` failed on the A100 box with
-# "did not match any packages" while working fine on the Mac.
+# Same as Cargo.toml minus `zeru-metal`, which does not build off macOS,
+# plus `zeru-cuda`, which needs the CUDA driver. Copy it over Cargo.toml
+# before building -- the README says so, because a developer who skips
+# this step gets a build with no CUDA engine in it and no error saying so.
 #
-# This file is tracked. It previously existed only on the server, which is
-# why no checkout could reproduce the Linux build.
+# Kept in step with Cargo.toml by hand. Anything added to one belongs in
+# the other.
 [workspace]
 resolver = "2"
 members = [
@@ -18,6 +18,10 @@ members = [
     "zeru-compile",
 ]
 
+# Inherited by every member with `edition.workspace = true`. Setting
+# them here and ALSO in each crate is what cargo warns about: the
+# workspace values would then be dead, and a later change to one would
+# silently not apply.
 [workspace.package]
 version = "0.0.1"
 edition = "2021"

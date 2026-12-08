@@ -1,7 +1,8 @@
 [package]
 name = "zeru-compile"
-version = "0.0.1"
-edition = "2021"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
 description = "Reads a checkpoint, emits a .zeru artifact."
 
 [dependencies]

@@ -6019,3 +6019,43 @@ rather than of a model.
 Documentation drifts silently: nothing fails when a README goes stale,
 so the only way to know is to follow it exactly, from a clean tree, as
 a stranger would.
+
+## Warnings the build had been printing all along
+
+Twenty-two of them, carried for days. Most were cosmetic; three were
+not.
+
+**Two binaries named `zeru`.** `zeru-runtime` has shipped a binary
+called `zeru` since the first commit -- an internal tool whose two
+commands make a test artifact and time the cold-start path. The new
+user-facing CLI took the same name, and cargo reported a filename
+collision and wrote whichever linked last. Renamed to `zeru-dev`.
+
+**A duplicate f16 converter.** `serve.rs` carried `half_to_f32` and
+`half_bits_to_f32`, identical, one unused.
+
+**`pqk` declared twice.** A tuple on one line and two singles on the
+next, so the tuple's `pqk` and `pqk_on` were shadowed before first use
+and only its `pqk_head` survived. It read as one declaration and was
+two, with half of one silently dead.
+
+Also removed: seven dead bindings in `run.rs` including a device
+allocation nothing read, two unused crate dependencies, an unreachable
+`_ => {}` over a nine-variant enum that was already exhaustive, and
+`on_signal as usize` -- a cast of a function ITEM, whose address is
+not guaranteed to be the code address the kernel needs, now cast
+through a fn pointer.
+
+Every crate now inherits `version`, `edition` and `license` from the
+workspace rather than repeating them, which is what the manifest
+warnings were about: the workspace values were dead, so a change to
+one would silently not apply.
+
+`Cargo-linux.toml` is regenerated from `Cargo.toml` and carries a note
+saying so, because the two drifted -- the Linux manifest was missing
+`zeru-compile` once before, which is how `cargo build -p zeru-compile`
+came to fail on the A100 while working on the Mac.
+
+Engine warnings: 22 to 8, the rest in test and benchmark binaries.
+142 tests pass, all five models serve the same text, `run` and `serve`
+agree token for token.

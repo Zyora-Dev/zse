@@ -1,5 +1,6 @@
-//! `zeru` CLI. Two commands: synth (make a test artifact) and open (measure
-//! the cold-start path).
+//! `zeru-dev`: synth (make a test artifact) and open (measure the
+//! cold-start path). Renamed from `zeru`, which the user-facing CLI in
+//! zeru-compile now owns.
 
 use zeru_format::plan::*;
 use zeru_runtime::{sys::now_ns, Artifact};

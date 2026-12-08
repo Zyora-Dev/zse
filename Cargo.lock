@@ -5,16 +5,10 @@ version = 4
 [[package]]
 name = "zeru-cache"
 version = "0.0.1"
-dependencies = [
- "zeru-format",
-]
 
 [[package]]
 name = "zeru-cachesim"
 version = "0.0.1"
-dependencies = [
- "zeru-format",
-]
 
 [[package]]
 name = "zeru-compile"

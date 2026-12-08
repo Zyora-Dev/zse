@@ -130,8 +130,13 @@ fn install_signal_cleanup(path: &str) {
     }
     // SAFETY: installing a handler for two ordinary termination signals.
     unsafe {
-        signal(15, on_signal as usize); // SIGTERM
-        signal(2, on_signal as usize); // SIGINT
+        // Through a fn pointer rather than casting the item directly:
+        // `on_signal as usize` on a function ITEM is a zero-sized
+        // type's address, which is not guaranteed to be the code
+        // address the kernel needs.
+        let h: extern "C" fn(i32) = on_signal;
+        signal(15, h as usize); // SIGTERM
+        signal(2, h as usize); // SIGINT
     }
 }
 

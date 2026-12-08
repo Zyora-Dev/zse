@@ -1,7 +1,8 @@
 [package]
 name = "zeru-format"
-version = "0.0.1"
-edition = "2021"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
 description = "Zeru artifact format: the contract between compiler and runtime."
 
 # No dependencies. This is the point.

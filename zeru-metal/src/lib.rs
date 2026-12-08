@@ -18,7 +18,7 @@ pub use attention::{
     PAGED_ATTENTION_SRC,
 };
 pub use decode::{LayerShape, DECODE_SRC};
-pub use device::{Buffer, CommandBuffer, Device, Encoder, Library, Pipeline, Storage};
+pub use device::{Buffer, CommandBuffer, Device, Encoder, Library, Pipeline};
 pub use expert_store::{ExpertSizes, ExpertSpan, Residency, SlotMap};
 pub use matmul::BEST_THREADS_PER_GROUP as Q4_BEST_THREADS;
 pub use matmul::{

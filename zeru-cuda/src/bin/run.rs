@@ -341,7 +341,10 @@ fn main() {
                 final_norm = t(0).expect("final norm").data_offset;
                 head = q4(t(1).expect("lm_head"), group);
             }
-            _ => {}
+            // No catch-all: OpKind has nine variants and all nine are
+            // handled above. A wildcard here would silently swallow a
+            // tenth, which is exactly how a new op gets dropped from
+            // the runtime while the compiler happily emits it.
         }
     }
     assert_eq!(layers.len(), n_layers, "tape layer count disagrees with header");
@@ -406,7 +409,6 @@ fn main() {
     let f_q4h = moff.function("q4_matvec_off_h").unwrap();
     let f_embed = moff.function("embed_lookup_off").unwrap();
     let f_embed_f16 = moff.function("embed_lookup_f16").unwrap();
-    let f_map = moff.function("map_experts_to_slots").unwrap();
     let f_norm_accum = moff.function("norm_then_accum").unwrap();
     let f_softcap = moff.function("softcap_logits").unwrap();
     let f_scale_embed = moff.function("scale_embed").unwrap();
@@ -417,7 +419,6 @@ fn main() {
     let f_dn_zc = moff.function("moe_down_zc").unwrap();
     let f_admit = moff.function("admit_expert").unwrap();
     let f_norm = moff.function("rmsnorm_off").unwrap();
-    let f_norm_heads = moff.function("rmsnorm_heads_off").unwrap();
     // q_norm and k_norm are the only genuinely independent pair among the
     // 193 RMSNorm calls in a Qwen3 token: both read projections of the
     // same norm1(x) and neither feeds the other. norm1 and norm2 sit on
@@ -435,8 +436,6 @@ fn main() {
     let f_dn = moff.function("moe_down_off").unwrap();
     let f_rd = mmoe.function("moe_reduce").unwrap();
     let f_router = mdec.function("router_topk").unwrap();
-    let f_cast = mdec.function("cast_f32_f16").unwrap();
-    let f_accum = mdec.function("accum_scaled").unwrap();
     // The fast kernel: one thread per output dimension plus sequence
     // chunking. Measured 7.6x at ctx 128 and 1.7x at ctx 2048 against the
     // original, which was 67% of a Qwen3 token.
@@ -458,7 +457,6 @@ fn main() {
 
     let mut x = d.alloc(dm * 2).unwrap();
     let mut xn = d.alloc(dm * 2).unwrap();
-    let mut tmp = d.alloc(qdim.max(dm).max(vocab) * 4).unwrap();
     let mut qb = d.alloc(qdim * 2).unwrap();
     let mut kb = d.alloc(kvdim * 2).unwrap();
     let mut vb = d.alloc(kvdim * 2).unwrap();
@@ -535,8 +533,6 @@ fn main() {
     };
     let norm_offset_one =
         h.flags & zeru_format::header::flags::NORM_OFFSET_ONE != 0;
-    let mut slotbuf: Vec<u16> = Vec::with_capacity(na);
-    let mut patch: Vec<(u32, u32)> = Vec::with_capacity(na);
     let verify_table = std::env::var("ZERU_VERIFY_TABLE").is_ok();
     let dump_logits = std::env::var("ZERU_DUMP_LOGITS").is_ok();
     // Last token's expert choice per layer, to steer admissions.

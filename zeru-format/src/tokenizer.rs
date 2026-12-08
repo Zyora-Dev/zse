@@ -233,10 +233,16 @@ impl Tokenizer {
                 self.encode_run(&raw[seg..i], at_start, &mut out);
                 at_start = false;
             }
+            debug_assert!(i == seg || !at_start, "a flushed segment clears at_start");
             match hit {
                 Some((id, len)) => {
-                    out.push(id);
+                    // Only the first segment gets the normaliser's
+                    // leading U+2581; a segment that follows a special
+                    // token does not. The compiler sees this write as
+                    // dead because the loop can break on the final
+                    // iteration -- it is live on every other one.
                     at_start = false;
+                    out.push(id);
                     i += len;
                     seg = i;
                 }

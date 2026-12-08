@@ -9,6 +9,10 @@ members = [
     "zeru-compile",
 ]
 
+# Inherited by every member with `edition.workspace = true`. Setting
+# them here and ALSO in each crate is what cargo warns about: the
+# workspace values would then be dead, and a later change to one would
+# silently not apply.
 [workspace.package]
 version = "0.0.1"
 edition = "2021"

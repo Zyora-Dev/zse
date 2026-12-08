@@ -207,10 +207,18 @@ fn main() {
     let (mut pn1, mut pq, mut pk, mut pv, mut po) =
         (0u64, OffQ4::default(), OffQ4::default(), OffQ4::default(), OffQ4::default());
     let mut pbias: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
-    let (mut pqk, mut pqk_on, mut pqk_head) = ((0u64, 0u64), false, false);
-    // Prefetch imm=0 carries the q/k norms; AttnQkv.imm says whether they apply.
+    // Prefetch imm=0 carries the q/k norms; AttnQkv.imm says whether
+    // they apply; `pqk_head` says whether the weight is per-head
+    // (Qwen3) or across the whole projection (OLMoE).
+    //
+    // These were declared twice -- a tuple here and two singles on the
+    // next line -- so the tuple's `pqk` and `pqk_on` were shadowed
+    // before first use and only its `pqk_head` survived. Reading the
+    // code it looked like one declaration; it was two, with half of
+    // one silently dead.
     let mut pqk: (u64, u64) = (0, 0);
     let mut pqk_on = false;
+    let mut pqk_head = false;
     let (mut embed, mut final_norm, mut head) = (OffQ4::default(), 0u64, OffQ4::default());
     let mut embed_f16 = false;
     // Gemma 2/3's pre- and post-feedforward norms.
@@ -1485,20 +1493,6 @@ fn half_to_float(d: &Device, m: &Module, src: &DeviceBuffer, dst: &DeviceBuffer,
 
 
 /// RMS of the first `n` f16 values, for comparing two pipelines at the
-
-fn half_bits_to_f32(h: u16) -> f32 {
-    let sign = ((h >> 15) as u32) << 31;
-    let exp = ((h >> 10) & 0x1f) as u32;
-    let man = (h & 0x3ff) as u32;
-    if exp == 0 {
-        return f32::from_bits(sign) + (man as f32) * 5.960_464_5e-8;
-    }
-    if exp == 31 {
-        return f32::from_bits(sign | 0x7f80_0000 | (man << 13));
-    }
-    f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
-}
-
 
 /// Stop tokens: the special tokens whose names mark an end of turn.
 ///
