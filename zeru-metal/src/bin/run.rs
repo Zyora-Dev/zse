@@ -155,6 +155,15 @@ fn main() {
                     },
                 ));
             }
+            // `imm` says which Prefetch this is. Treating every one as
+            // the q/k norms left a dense model's down_proj unbound --
+            // offset zero, so the FFN read whatever is at the start of
+            // the weights section. Attention matched CUDA exactly and
+            // the residual did not, which is what pointed here.
+            OpKind::Prefetch if op.imm == 1 => {
+                let l = layers.last_mut().expect("FfnDense before its Prefetch");
+                l.down = bind(t(0));
+            }
             OpKind::Prefetch => {
                 // Carries q/k norm offsets, or INVALID when absent.
                 let qn = art
@@ -391,6 +400,7 @@ fn main() {
     // 1e6 where Llama wants 1e4, and three of five models want an
     // epsilon of 1e-6 rather than 1e-5. A wrong constant here keeps
     // the output fluent while getting the arithmetic wrong.
+    let stage_stop = std::env::var("ZERU_STAGE").ok();
     let eps = h.shape.rms_eps;
     let theta = h.shape.rope_theta;
     let mut out_tokens: Vec<u32> = Vec::new();
@@ -424,21 +434,34 @@ fn main() {
         e.set_bytes(3, &tok);
         e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
 
-        // ZERU_TRACE_EMBED stops after the lookup, so the embedding
-        // can be compared across backends on its own. Everything
-        // downstream reads this vector, so a difference here explains
-        // every later one.
-        if std::env::var("ZERU_TRACE_EMBED").is_ok() && step == 0 {
-            e.end();
-            cb.commit_and_wait();
-            // SAFETY: x is Shared and holds dm f16 values, written by
-            // the command buffer that has just completed.
-            let v: &[u16] = unsafe { core::slice::from_raw_parts(x.contents() as *const u16, dm) };
-            let n = dm.min(8);
-            let vals: Vec<f32> = v[..n].iter().map(|&b| half_to_f32(b)).collect();
-            eprintln!("    embed[0..{n}] = {vals:?}");
-            return;
+        // ZERU_STAGE=<name> runs the forward pass up to that stage,
+        // prints the first few values of the buffer it produced, and
+        // stops. The same names exist on the CUDA side, so the two
+        // can be compared stage by stage: the first that differs is
+        // the one at fault, rather than the one guessed at.
+        //
+        // A whole token is one command buffer here, so a mid-pass
+        // read has to end and commit it. That is why this stops
+        // rather than continuing -- the alternative is restructuring
+        // the encoder for a diagnostic.
+        macro_rules! stage {
+            ($name:literal, $buf:expr, $len:expr) => {
+                if stage_stop.as_deref() == Some($name) {
+                    e.end();
+                    cb.commit_and_wait();
+                    // SAFETY: the buffer is Shared and holds $len f16
+                    // values, written by the command buffer that has
+                    // just completed.
+                    let v: &[u16] =
+                        unsafe { core::slice::from_raw_parts($buf.contents() as *const u16, $len) };
+                    let n = $len.min(8);
+                    let vals: Vec<f32> = v[..n].iter().map(|&b| half_to_f32(b)).collect();
+                    eprintln!("  {:<10} {:?}", $name, vals);
+                    return;
+                }
+            };
         }
+        stage!("embed", x, dm);
 
         for (li, l) in layers.iter().enumerate() {
             e.set_pipeline(&p_norm);
@@ -449,6 +472,7 @@ fn main() {
             e.set_bytes(4, &(dm as u32));
             e.set_bytes(5, &eps);
             e.dispatch((1, 1, 1), (256, 1, 1));
+            stage!("norm1", xn, dm);
 
             for (bd, dst, n) in [(&l.q, &qb, qdim), (&l.k, &kb, kvdim), (&l.v, &vb, kvdim)] {
                 let p = q4(bd);
@@ -464,6 +488,9 @@ fn main() {
                 e.set_bytes(2, &(n as u32));
                 e.dispatch((n.div_ceil(256), 1, 1), (256, 1, 1));
             }
+            stage!("q", qb, qdim);
+            stage!("k", kb, kvdim);
+            stage!("v", vb, kvdim);
 
             // q/k norm, if the artifact carries them. RMSNorm over the FULL
             // projection before the head reshape, matching mlx_lm.
@@ -504,6 +531,8 @@ fn main() {
                 ((shape.n_kv_heads as usize * hd / 2).div_ceil(256), 1, 1),
                 (256, 1, 1),
             );
+            stage!("rope_q", qsrc, qdim);
+            stage!("rope_k", ksrc, kvdim);
 
             e.set_pipeline(&p_kvw);
             e.set_buffer(0, ksrc);
@@ -525,6 +554,7 @@ fn main() {
             e.set_buffer(5, &ao);
             e.set_bytes(6, &ap);
             e.dispatch((1, shape.n_heads as usize, 1), (ATTN_T, 1, 1));
+            stage!("attn", ao, qdim);
 
             let po = q4(&l.o);
             e.set_pipeline(&p_q4);
@@ -622,6 +652,7 @@ fn main() {
             e.set_buffer(2, &x);
             e.set_bytes(3, &mpr);
             e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+            stage!("layer", x, dm);
         }
 
         e.set_pipeline(&p_norm);

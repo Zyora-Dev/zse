@@ -542,6 +542,11 @@ fn main() {
     let mut dl_us = 0.0f64;
 
     let trace_layers = std::env::var("ZERU_TRACE_LAYERS").is_ok();
+    // ZERU_STAGE=<name> runs up to that stage, prints the first few
+    // values of the buffer it produced, and stops. The Metal runtime
+    // takes the same names, so the two backends can be compared stage
+    // by stage and the first that differs names itself.
+    let stage_stop = std::env::var("ZERU_STAGE").ok();
     // ZERU_TRACE_ROUTING=<path> records the routing decisions in the
     // `ZTRC` format zeru-cachesim reads, so the hit-rate curve is
     // measured on this model rather than on a synthetic distribution.
@@ -635,6 +640,21 @@ fn main() {
                 }
             }
 
+            // Same names as the Metal runtime takes, so a stage that
+            // differs between the two is found rather than guessed at.
+            macro_rules! stage {
+                ($name:literal, $buf:expr, $len:expr) => {
+                    if stage_stop.as_deref() == Some($name) {
+                        d.sync().unwrap();
+                        let v: Vec<u16> = $buf.download($len.min(8)).unwrap();
+                        let vals: Vec<f32> = v.iter().map(|&b| half_to_f32(b)).collect();
+                        eprintln!("  {:<10} {:?}", $name, vals);
+                        return;
+                    }
+                };
+            }
+            stage!("embed", x, dm);
+
             for (li, l) in layers.iter().enumerate() {
                 // Gemma 2 alternates windowed and full 1:1; Gemma 3 runs
                 // five windowed then one full. The last layer of each
@@ -652,6 +672,7 @@ fn main() {
                 fnm.launch((1,1,1),(256,1,1),0, &mut [
                     x.as_arg(), art.weights().ptr_arg(), xn.as_arg(),
                     arg(&mut n1), arg(&mut dmu), arg(&mut eps)]).unwrap();
+                stage!("norm1", xn, dm);
 
                 // Q/K/V straight to f16: the separate cast was 144 launches
                 // per token at ~8us, 1.18 ms, to move 4 KB.
@@ -694,12 +715,19 @@ fn main() {
                     (&mut qb, &mut kb)
                 };
 
+                stage!("q", qb, qdim);
+                stage!("k", kb, kvdim);
+                stage!("v", vb, kvdim);
+
                 f_rope.launch((((shape.n_heads as usize*hd/2) as u32).div_ceil(256),1,1),
                     (256,1,1),0, &mut [qsrc.as_arg(), arg(&mut nh), arg(&mut hdu),
                                        d_pos.as_arg(), arg(&mut theta)]).unwrap();
                 f_rope.launch((((shape.n_kv_heads as usize*hd/2) as u32).div_ceil(256),1,1),
                     (256,1,1),0, &mut [ksrc.as_arg(), arg(&mut nkv), arg(&mut hdu),
                                        d_pos.as_arg(), arg(&mut theta)]).unwrap();
+
+                stage!("rope_q", qsrc, qdim);
+                stage!("rope_k", ksrc, kvdim);
 
                 f_kvw.launch(((kvdim as u32).div_ceil(256),1,1),(256,1,1),0, &mut [
                     ksrc.as_arg(), vb.as_arg(), kp[li].as_arg(), vp[li].as_arg(),
@@ -712,6 +740,8 @@ fn main() {
                 f_merge.launch((shape.n_heads,1,1),(hd as u32,1,1),0, &mut [
                     pacc.as_arg(), pm.as_arg(), pl.as_arg(), ao.as_arg(),
                     arg(&mut ap), arg(&mut nc)]).unwrap();
+
+                stage!("attn", ao, qdim);
 
                 let mut po = l.o;
                 f_q4.launch((l.o.rows,1,1),(q4t,1,1),0, &mut [
@@ -989,6 +1019,7 @@ fn main() {
                     }).sum::<f32>() / hv.len() as f32).sqrt();
                     eprintln!("    L{li} residual rms: {r:.6}");
                 }
+                stage!("layer", x, dm);
             }
 
             let mut fno = final_norm;

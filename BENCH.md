@@ -6355,3 +6355,53 @@ all, which is a real gap for Gemma but not this divergence.
 Not finished. What would finish it is the method that worked all day:
 a trace at each stage of the layer rather than one at the end, so the
 first stage that differs names itself instead of being guessed at.
+
+## Metal agrees with CUDA
+
+```
+  metal: 338,278,1556,5972,322,1556,5972,310,278
+  cuda:  338,278,1556,5972,322,1556,5972,310,278
+```
+
+Found by adding the same `ZERU_STAGE=<name>` trace to both runtimes:
+each runs the forward pass up to a named stage, prints the first
+values of the buffer it produced, and stops. The first stage that
+differs is the fault, rather than the one guessed at.
+
+```
+  SAME  embed    -0.001329422, -0.0017366409, -0.00098705
+  SAME  norm1    -0.18041992, -0.27807617, -0.12792969
+  SAME  q        -0.002325058, -0.009651184, 0.037750244
+  SAME  k         0.4038086,  -0.3334961,   0.27954102
+  SAME  v        -0.07244873,  0.005168915, 0.15771484
+  SAME  rope_q   -0.002325058, -0.009651184, 0.037750244
+  SAME  attn     -0.07244873,  0.005168915, 0.15771484
+  DIFF  layer
+    metal  0.057678223, -0.07574463,  0.07324219
+    cuda   0.080322266, -0.027282715, 0.04989624
+```
+
+Everything through attention matched; the first difference was after
+the FFN. One place to look instead of six.
+
+The cause: Metal treated every `Prefetch` op as the q/k norms and
+ignored `imm`. A dense model's `down_proj` arrives on `imm == 1`, so
+it was never bound -- the FFN ran with a down-projection offset of
+zero and read whatever sits at the start of the weights section.
+Finite, plausible, and wrong.
+
+After binding it:
+
+```
+  metal layer: 0.0803833,  -0.027313232, 0.049926758
+  cuda  layer: 0.080322266, -0.027282715, 0.04989624
+```
+
+Agreement to four decimals, which is f16 rounding between two
+different GPUs rather than a difference in the arithmetic.
+
+Three bugs closed this divergence in total: the missing `FfnDense`
+arm, the embedding read as nibbles, and this. Each was invisible
+because the failure was fluent -- a crash would have been easier.
+
+CUDA is unaffected: 9/9 parity, 152 tests.
