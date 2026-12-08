@@ -503,7 +503,12 @@ __device__ void sample_body(
     }
 }
 
-// Scalar-argument form, for uncaptured launches.
+// NOT CURRENTLY LAUNCHED. The scalar-argument form, superseded by
+// `sample_batch_dev`, which reads the same settings per slot from
+// device memory -- that is what lets one launch serve a batch whose
+// requests disagree, and what makes the step capturable. Both call the
+// same `sample_body`, so this stays as the simpler entry point for a
+// caller that has one setting for the whole batch.
 extern "C" __global__ void sample_batch(
     const float* __restrict__ logits, unsigned int n,
     unsigned int* __restrict__ out, unsigned int batch,
@@ -890,6 +895,19 @@ extern "C" __global__ void argmax_kernel(
 //
 // Closes the loop on device: without this the host would have to download
 // the token and upload it again each step, which defeats graph replay.
+// NOT CURRENTLY LAUNCHED.
+//
+// Written for a step whose per-slot state lives entirely on the
+// device, which a captured graph would need if the host were not
+// allowed to write the buffers between replays. It turned out the
+// host MAY write them -- a graph bakes in buffer ADDRESSES, not
+// contents -- so `serve` uploads tokens, positions and lengths before
+// each replay and this is not on the path.
+//
+// Kept because it is the only piece that would be hard to rewrite if
+// the step ever does move fully on-device, and because deleting a
+// correct kernel to silence a grep is how the knowledge goes missing.
+//
 // Advance every slot on device, so a captured graph needs no host
 // round trip between tokens.
 //

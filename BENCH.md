@@ -5893,3 +5893,35 @@ the figures reported before: 186 / 778 / 2333 ms at batch 8, and
 149 / 597 / 1709 at batch 32. Every reply checked non-empty.
 
 **142 tests pass, 0 fail.**
+
+## Built but not wired
+
+Checking what was loaded against what was launched found four pieces
+left behind by reverted experiments:
+
+- `f_sample` -- the scalar-argument sampler, resolved at every startup
+  and never launched. `sample_batch_dev` replaced it.
+- `f_advance` -- resolved, never launched.
+- `d_prompt` and `d_prompt_len` -- `b * 2048 * 4` bytes of VRAM
+  allocated on every run for a device-side advance path that was never
+  built. Nothing read them.
+- `set_next` -- claimed as wired in an earlier summary, and absent: a
+  revert had removed it.
+
+All four removed. Output and throughput are unchanged: identical
+tokens at batch 1, 4 and 8, and 1740.7 tok/s where the cross-verified
+figure was 1740.6--1741.5.
+
+Three kernels are now unreferenced and each carries a
+`NOT CURRENTLY LAUNCHED` comment saying why it exists:
+`advance_batch` for a step whose per-slot state lives entirely on the
+device, `sample_batch` as the single-setting entry point into the same
+`sample_body`, and `rmsnorm_batch_off` for the measurement recorded
+above it. Deleting correct code to satisfy a grep loses the reason it
+was written.
+
+Worth noting what the check was. "Is CUDA complete?" was answered
+several times by listing features, and every answer missed this,
+because a feature list cannot see a buffer nothing reads. Comparing
+the set of kernels DEFINED against the set LOADED, and the set loaded
+against the set LAUNCHED, finds it in one pass.

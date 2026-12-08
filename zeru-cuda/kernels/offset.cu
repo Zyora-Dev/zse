@@ -1320,6 +1320,12 @@ extern "C" __global__ void q4_matvec_off_h(
 // One block per vector lets the per-layer norms that do not depend on each
 // other go in one launch. `offsets` names where each weight lives, so the
 // caller batches whatever is independent.
+//
+// NOT CURRENTLY LAUNCHED: the batched path uses `rmsnorm_batch`, which
+// norms one vector per sequence. This form batches INDEPENDENT norms
+// instead, which the current layer order has none of -- every norm
+// feeds the next operation. It stays for the measurement above, which
+// is the reason the per-layer norms were batched at all.
 extern "C" __global__ void rmsnorm_batch_off(
     const __half* __restrict__ x,          // [n][d]
     const unsigned char* __restrict__ weights,

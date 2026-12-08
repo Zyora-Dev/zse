@@ -366,9 +366,7 @@ fn main() {
     let f_rope = mdec.function("rope_batch").unwrap();
     let f_router = mdec.function("router_topk_batch").unwrap();
     let f_argmax = mdec.function("argmax_batch").unwrap();
-    let f_sample = mdec.function("sample_batch").unwrap();
     let f_sample_dev = mdec.function("sample_batch_dev").unwrap();
-    let f_advance = mdec.function("advance_batch").unwrap();
 
     // --- buffers, all width-strided -------------------------------------
     let b = width;
@@ -438,11 +436,6 @@ fn main() {
     // Per-slot sampling settings, read by the captured sampler:
     // [temperature, top_k, top_p] x batch.
     let d_params = d.alloc(b * 3 * 4).unwrap();
-    // Each slot's prompt, so `advance_batch` can choose prompt token
-    // versus prediction on device rather than the host doing it.
-    let prompt_stride = 2048usize;
-    let d_prompt = d.alloc(b * prompt_stride * 4).unwrap();
-    let d_prompt_len = d.alloc(b * 4).unwrap();
     let d_tokens = d.alloc(b * 4).unwrap();
     let d_pos = d.alloc(b * 4).unwrap();
     let d_lens = d.alloc(b * 4).unwrap();
