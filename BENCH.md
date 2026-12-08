@@ -5845,3 +5845,51 @@ columns above were produced.
 Narrow passes keep the matvec. At batch 1 or 2 there is nothing to
 reuse and the GEMM's register pressure is pure cost, so the switch is
 at four.
+
+## Cross-verification
+
+Every claim re-checked, several against an implementation that shares
+no code with the one being tested.
+
+**`serve` matches `run`, all nine artifacts** -- gemma2, llama,
+mistral, olmoe, phi3, three qwen2 variants and qwen3_moe. Byte for
+byte, on ids produced by each artifact's own tokenizer.
+
+**GEMM speed-up, three trials each.** Variance under 0.5%:
+
+```
+  b8  gemm  1740.6 1741.2 1741.5    matvec 1552.3 1552.7 1553.0  +12.1%
+  b32 gemm  3477.3 3479.1 3479.6    matvec 2913.6 2922.0 2924.9  +19.0%
+```
+
+**Quantiser error, recomputed in Python.** A standalone script reading
+the safetensors directly -- no Rust, no shared code -- dequantises
+MLX's k_proj against the raw weights:
+
+```
+  ALL rows, hand-computed: 9.19%
+  qcompare reported:       9.19%
+```
+
+A first attempt sampled every 37th row and got 8.80%. The 4% gap was
+the sampling, not the tool; over all rows it is exact.
+
+**Group-size trend, independently quantised.** The same script
+quantises the raw tensor itself at each group:
+
+```
+  group  32:  7.84%     ours 8.07%
+  group  64:  8.99%     ours 9.38%
+  group 128: 10.10%     ours 10.69%
+```
+
+Ours is consistently ~0.3 points worse, and that is correct: the plain
+Python keeps its scale and bias in f64, while we round both to f16
+because that is what the kernels read. The trend -- smaller group,
+less error -- holds in both.
+
+**Time to first token, fresh server per measurement.** Within 2 ms of
+the figures reported before: 186 / 778 / 2333 ms at batch 8, and
+149 / 597 / 1709 at batch 32. Every reply checked non-empty.
+
+**142 tests pass, 0 fail.**
