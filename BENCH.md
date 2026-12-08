@@ -4837,3 +4837,57 @@ would be minutes rather than seconds.
 
 MLX-quantised models are untouched: Qwen3, OLMoE, Gemma 2 and TinyLlama
 all emit the same tokens as before.
+
+## SSE streams token by token
+
+The engine publishes each token the step it is sampled rather than
+handing over the whole vector when the sequence retires. The reply
+channel carries an `Event` -- a `Token` per step, then `Done` -- so a
+streaming client sees text as it is produced and a non-streaming one
+collects until `Done` and answers once, as before.
+
+Measured by timestamping each SSE chunk as it arrives:
+
+```
+92 chunks over 0.306 s, first at 0.000 s, ~3 ms apart
+```
+
+One chunk per decode step. A buffered reply arrives at a single
+timestamp; this does not.
+
+Four concurrent streams through the one batched engine returned four
+distinct replies with no cross-talk, in 0.49 s. One of them ended after
+2 chunks on its own stop token, which is the sequence terminating
+rather than the stream truncating.
+
+## The bug: a character is not a token
+
+The obvious incremental decoder is to decode the growing token prefix
+to a `String` each step and send whatever is new. It passes on English
+and on Japanese and fails on emoji:
+
+```
+non-stream: 'Sure! Here are three emojis and names:\n\n🌟🌟🌟 - 🌓 - | - |...'
+streamed  : 'Sure! Here are three emojis and names:\n\n🌟🌟🌟 - �'
+```
+
+A four-byte character arrives as several tokens. Decoding a prefix
+that ends mid-character repairs the partial bytes to U+FFFD -- and
+that replacement *disappears* once the next token completes the
+character, so the new text is not an extension of the old. The prefix
+diff then finds nothing, the position never advances again, and the
+stream stalls after emitting a replacement character.
+
+The fix diffs bytes, not strings: `decode_bytes` returns the raw bytes
+with no repair, where a prefix stays a prefix. New bytes are held until
+they form whole characters, since SSE carries JSON and JSON must be
+valid UTF-8.
+
+Streaming and non-streaming now agree character for character on all
+four probes, emoji included.
+
+Worth noting what caught this. Timing the chunk arrivals proved the
+tokens were being published per step -- which was the feature -- and
+said nothing about whether the text was right. Comparing the two
+routes against each other is what found the bug, because they decode
+by genuinely different paths and only agree if both are correct.

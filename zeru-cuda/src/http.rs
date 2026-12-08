@@ -28,8 +28,21 @@ pub struct Request {
     pub max_tokens: usize,
     /// Token ids that end the sequence.
     pub stop: Vec<u32>,
-    /// Where the finished tokens go. None for fire-and-forget.
-    pub reply: Option<Sender<Vec<u32>>>,
+    /// Where the generated tokens go. None for fire-and-forget.
+    pub reply: Option<Sender<Event>>,
+}
+
+/// One thing the engine has to say about a sequence.
+///
+/// The engine publishes a `Token` the step it is sampled and `Done`
+/// when the sequence retires, so a streaming client sees a token as
+/// soon as the GPU has produced it rather than at the end. A
+/// non-streaming client collects `Token`s until `Done` and answers
+/// once, which is the same bytes as before over a different channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Token(u32),
+    Done,
 }
 
 /// One parsed HTTP request.
@@ -200,6 +213,10 @@ pub struct Serving {
     /// Text in, token ids out.
     pub encode: Box<dyn Fn(&str) -> Vec<u32> + Send + Sync>,
     pub decode: Box<dyn Fn(&[u32]) -> String + Send + Sync>,
+    /// Ids to raw bytes, with no UTF-8 repair. Streaming diffs these:
+    /// a character can span several tokens, and repaired text is not
+    /// an extension of the repaired text before it.
+    pub decode_bytes: Box<dyn Fn(&[u32]) -> Vec<u8> + Send + Sync>,
     /// Ids that end a generation.
     pub stop: Vec<u32>,
 }
@@ -277,12 +294,7 @@ fn handle(stream: &mut TcpStream, req: &Http, s: &Serving) {
                 return;
             }
 
-            // The engine answers when the sequence retires. A real
-            // token-by-token stream needs the loop to publish each
-            // step; this sends the whole reply as one chunk, which is
-            // protocol-correct and what a client can already consume.
-            let toks = rx.recv().unwrap_or_default();
-            let out = (s.decode)(&toks);
+            let obj = if chat { "chat.completion.chunk" } else { "text_completion" };
 
             if streaming {
                 let _ = write!(
@@ -291,19 +303,78 @@ fn handle(stream: &mut TcpStream, req: &Http, s: &Serving) {
 Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n\
 Connection: close\r\n\r\n"
                 );
-                let obj = if chat { "chat.completion.chunk" } else { "text_completion" };
-                let delta = if chat {
-                    format!("\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}}", esc(&out))
-                } else {
-                    format!("\"text\":\"{}\"", esc(&out))
-                };
-                let _ = write!(
-                    stream,
-                    "data: {{\"id\":\"zeru-{now}\",\"object\":\"{obj}\",\
+                // The first chunk of a chat stream carries the role and
+                // no content, which is what the OpenAI clients expect
+                // before any text arrives.
+                if chat {
+                    let _ = write!(
+                        stream,
+                        "data: {{\"id\":\"zeru-{now}\",\"object\":\"{obj}\",\
+\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\
+\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n",
+                        esc(&s.model)
+                    );
+                }
+                // Decode incrementally, at the byte level.
+                //
+                // A token is not a character. Decoding the growing
+                // prefix to a *string* each time and diffing looks
+                // right and is not: the partial bytes of a character
+                // decode to U+FFFD, which vanishes once the next token
+                // completes it, so the new text is not an extension of
+                // the old. Diffing bytes avoids that, and the new
+                // bytes are then held back until they form whole
+                // characters -- SSE carries JSON, which must be valid
+                // UTF-8.
+                let mut toks: Vec<u32> = Vec::new();
+                let mut sent = 0usize; // bytes already written
+                let mut held: Vec<u8> = Vec::new(); // an incomplete tail
+                let mut flush = |stream: &mut TcpStream, piece: &str| {
+                    let delta = if chat {
+                        format!("\"delta\":{{\"content\":\"{}\"}}", esc(piece))
+                    } else {
+                        format!("\"text\":\"{}\"", esc(piece))
+                    };
+                    write!(
+                        stream,
+                        "data: {{\"id\":\"zeru-{now}\",\"object\":\"{obj}\",\
 \"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,{delta},\
 \"finish_reason\":null}}]}}\n\n",
-                    esc(&s.model)
-                );
+                        esc(&s.model)
+                    )
+                    .is_ok()
+                };
+                while let Ok(ev) = rx.recv() {
+                    match ev {
+                        Event::Token(t) => {
+                            toks.push(t);
+                            let whole = (s.decode_bytes)(&toks);
+                            if whole.len() <= sent {
+                                continue;
+                            }
+                            held.extend_from_slice(&whole[sent..]);
+                            sent = whole.len();
+                            // Emit the valid prefix; keep any trailing
+                            // bytes of a half-finished character for
+                            // the next token.
+                            let good = match std::str::from_utf8(&held) {
+                                Ok(_) => held.len(),
+                                Err(e) => e.valid_up_to(),
+                            };
+                            if good == 0 {
+                                continue;
+                            }
+                            let piece = String::from_utf8_lossy(&held[..good]).into_owned();
+                            held.drain(..good);
+                            if !flush(stream, &piece) {
+                                // Client hung up. Stop writing; the
+                                // engine finishes on its own.
+                                return;
+                            }
+                        }
+                        Event::Done => break,
+                    }
+                }
                 let _ = write!(
                     stream,
                     "data: {{\"id\":\"zeru-{now}\",\"object\":\"{obj}\",\
@@ -312,6 +383,14 @@ Connection: close\r\n\r\n"
                     esc(&s.model)
                 );
             } else {
+                let mut toks: Vec<u32> = Vec::new();
+                while let Ok(ev) = rx.recv() {
+                    match ev {
+                        Event::Token(t) => toks.push(t),
+                        Event::Done => break,
+                    }
+                }
+                let out = (s.decode)(&toks);
                 let choice = if chat {
                     format!(
                         "{{\"index\":0,\"message\":{{\"role\":\"assistant\",\

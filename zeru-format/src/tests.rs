@@ -339,3 +339,81 @@ fn tape_op_slots_filter_correctly() {
     };
     assert!(dyn_op.is_shape_dynamic());
 }
+
+/// A character that spans two tokens must stream correctly.
+///
+/// This is the bug that byte-level decoding exists to prevent. The
+/// four bytes of an emoji arrive as two tokens. Decoding each prefix
+/// to a *String* and diffing fails: the first prefix repairs to
+/// U+FFFD, and once the second token completes the character that
+/// replacement is gone, so the new text is not an extension of the
+/// old. The incremental stream then stalls and emits a replacement
+/// character into otherwise valid output.
+#[test]
+fn streaming_a_split_character() {
+    use crate::tokenizer::{byte_to_unicode, Tokenizer, TOK_MAGIC, TOK_VERSION};
+
+    // Build a ZTOK section whose vocabulary holds the two halves of a
+    // four-byte emoji, written in the byte-level alphabet the decoder
+    // reverses.
+    let map = byte_to_unicode();
+    let enc = |bytes: &[u8]| -> Vec<u8> {
+        let mut s = String::new();
+        for &b in bytes {
+            s.push(map[b as usize]);
+        }
+        s.into_bytes()
+    };
+    let star = "🌟".as_bytes(); // f0 9f 8c 9f
+    let vocab: Vec<Vec<u8>> = vec![enc(&star[..2]), enc(&star[2..]), enc(b"ok")];
+
+    let mut b = Vec::new();
+    b.extend_from_slice(TOK_MAGIC);
+    b.extend_from_slice(&TOK_VERSION.to_le_bytes());
+    b.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // merges
+    b.extend_from_slice(&0u32.to_le_bytes()); // specials
+    for v in &vocab {
+        b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        b.extend_from_slice(v);
+    }
+    let t = Tokenizer::from_bytes(&b).expect("toy tokenizer");
+
+    let ids = [0u32, 1, 2];
+    assert_eq!(t.decode(&ids), "🌟ok", "the whole sequence decodes");
+
+    // Decoding the first token alone cannot produce the character.
+    assert_eq!(t.decode_bytes(&ids[..1]), star[..2].to_vec());
+
+    // Stream it the way the HTTP layer does: diff bytes, emit only
+    // whole characters, hold the rest.
+    let (mut sent, mut held, mut out) = (0usize, Vec::<u8>::new(), String::new());
+    for i in 1..=ids.len() {
+        let whole = t.decode_bytes(&ids[..i]);
+        held.extend_from_slice(&whole[sent..]);
+        sent = whole.len();
+        let good = match std::str::from_utf8(&held) {
+            Ok(_) => held.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        out.push_str(&String::from_utf8_lossy(&held[..good]));
+        held.drain(..good);
+    }
+    assert!(held.is_empty(), "nothing left half-decoded");
+    assert_eq!(out, "🌟ok", "streamed text equals decoded text");
+    assert!(!out.contains('\u{fffd}'), "no replacement character");
+
+    // The string-diff approach this replaced: it loses the emoji.
+    let naive: String = {
+        let (mut sent, mut out) = (String::new(), String::new());
+        for i in 1..=ids.len() {
+            let whole = t.decode(&ids[..i]);
+            if let Some(p) = whole.strip_prefix(sent.as_str()) {
+                out.push_str(p);
+                sent = whole;
+            }
+        }
+        out
+    };
+    assert_ne!(naive, "🌟ok", "string diffing is what broke");
+}

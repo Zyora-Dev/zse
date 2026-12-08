@@ -213,6 +213,20 @@ impl Tokenizer {
 
     /// Decode token ids back to text.
     pub fn decode(&self, ids: &[u32]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+
+    /// Decode to raw bytes, before any UTF-8 repair.
+    ///
+    /// A character can span several tokens, so a prefix of a
+    /// generation is often not valid UTF-8 on its own. `decode`
+    /// replaces those trailing bytes with U+FFFD, which is right for a
+    /// finished sequence and wrong for a growing one: the replacement
+    /// disappears once the next token completes the character, so the
+    /// decoded string is not an extension of what came before. A
+    /// streaming caller diffs these bytes instead, where a prefix stays
+    /// a prefix.
+    pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
         let map = byte_to_unicode();
         // Reverse the byte-level alphabet once per call; 256 entries.
         let mut back = HashMap::with_capacity(256);
@@ -240,7 +254,7 @@ impl Tokenizer {
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
     }
 }
 

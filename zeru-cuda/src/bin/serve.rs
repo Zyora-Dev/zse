@@ -397,11 +397,13 @@ fn main() {
         std::thread::spawn(move || {
             let t = Tokenizer::from_bytes(&sec_bytes).expect("tokenizer");
             let t2 = Tokenizer::from_bytes(&sec_bytes).expect("tokenizer");
+            let t3 = Tokenizer::from_bytes(&sec_bytes).expect("tokenizer");
             let s = Serving {
                 model,
                 tx: txc,
                 encode: Box::new(move |x: &str| t.encode(x)),
                 decode: Box::new(move |x: &[u32]| t2.decode(x)),
+                decode_bytes: Box::new(move |x: &[u32]| t3.decode_bytes(x)),
                 stop,
             };
             if let Err(e) = http::listen(&format!("0.0.0.0:{p}"), s) {
@@ -455,7 +457,7 @@ fn main() {
     let mut lat: Vec<f64> = Vec::new();
     let mut pending: std::collections::VecDeque<Request> =
         std::collections::VecDeque::new();
-    let mut reply: std::collections::HashMap<u64, std::sync::mpsc::Sender<Vec<u32>>> =
+    let mut reply: std::collections::HashMap<u64, std::sync::mpsc::Sender<zeru_cuda::http::Event>> =
         std::collections::HashMap::new();
     let mut stop_at: std::collections::HashMap<u64, Vec<u32>> =
         std::collections::HashMap::new();
@@ -790,6 +792,13 @@ fn main() {
                 }
                 _ => {
                     live.entry(*id).or_default().push(toks[i]);
+                    // Publish the moment the token exists, not when
+                    // the sequence retires. A dead receiver means the
+                    // client disconnected; the sequence still runs to
+                    // completion so its pages are released normally.
+                    if let Some(tx) = reply.get(id) {
+                        let _ = tx.send(zeru_cuda::http::Event::Token(toks[i]));
+                    }
                 }
             }
         }
@@ -807,7 +816,7 @@ fn main() {
             if let Some(tx) = reply.remove(&id) {
                 // The receiver is gone if the client disconnected,
                 // which is normal and not worth reporting.
-                let _ = tx.send(toks.clone());
+                let _ = tx.send(zeru_cuda::http::Event::Done);
             }
             stop_at.remove(&id);
             produced.push((id, toks));
