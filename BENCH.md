@@ -6129,3 +6129,63 @@ Both scripts now resolve the artifact rather than naming it, and the
 sampling probe checks the port before asking. A harness that cannot
 distinguish its own failure from the system's will eventually report
 one as the other.
+
+## Test scripts that can fail, and that resolve what they use
+
+Two faults, both of which produced a false report that was relayed as
+fact:
+
+**A hardcoded artifact path.** Every script named an artifact by its
+full file name, which contains the format version. Today's bump to v3
+invalidated all of them at once: the server failed to start and the
+script reported the ENGINE as broken.
+
+**A probe that could not fail.** `curl | python -c 'except: FAILED'`
+prints the same word for a wrong answer, a dead server, a refusal and
+a typo in the URL. Ten FAILEDs looked like a broken sampler and were a
+stale path.
+
+`scripts/harness.sh` fixes both. `artifact qwen2` resolves the newest
+match in the store and lists what is there when nothing matches.
+`start_server` waits for the port, gives up early if the process has
+already died, and prints the log. `ask` distinguishes NO CONNECTION,
+HTTP nnn, NOT JSON, REFUSED, NO TEXT FIELD and EMPTY REPLY.
+
+`scripts/selftest.sh` checks the harness notices its own failures --
+missing artifact, dead server, wrong port, refusal -- and it earned
+its place immediately by catching a syntax error inside the harness on
+its first run.
+
+`scripts/check.sh` runs every stage in order and stops reporting
+success the moment one fails.
+
+### What the parity script found on its first run
+
+```
+  ok    mistral      0f6469  264,2990,302,21695,28725,8844,28725
+  ok    olmoe        9d8f5e  7785,15,187,187,510,6100,39798
+  ok    phi3         1407af  3681,29889,13,13,13,4013,3229
+  ok    qwen2        e43cf7  7407,304,892,5537,5267,32,13
+  FAIL  qwen3_moe    34797d
+          run: 12095,13,3007,476,895,30,3007
+          b1:  12095,13,15920,315,279,2701,374
+```
+
+Narrowed by bisection:
+
+```
+  run              12095,13,3007,476,895,30,3007
+  b4 with GEMM     12095,13,3007,476,895,30,3007   agrees
+  b4 NO GEMM       12095,13,15920,315,279,2701,374  differs
+  b1               12095,13,15920,315,279,2701,374  differs
+```
+
+So the old `q4_matvec_batch_h` path is wrong on this model and the
+GEMM added today is right -- which is why nothing caught it: the GEMM
+engages at batch 4 and above, leaving only batch 1 on the broken path.
+Dense models are correct on both paths, so it is MoE-specific, and the
+router is the only matvec that is MoE-only.
+
+Pre-existing, not introduced today, and only visible because the
+parity check runs every artifact at several widths instead of one
+model at one width.
