@@ -4379,3 +4379,33 @@ unchanged.
 noticing that the holder had to stay alive for it to hold -- which is
 exactly the kind of gap that only shows up when someone asks for the
 claim to be checked again.
+
+## The holder's socket outlived the holder
+
+Checking the fix found a second half of the same bug. The client now
+reports a stale socket, but the holder was *creating* that state: a
+unix socket file outlives the process that bound it, so every holder
+that exited left a path accepting nothing.
+
+The operator then sees a socket file and reasonably assumes a holder is
+up. It is not, and the only symptom is a cold start five times slower.
+
+The holder now removes its socket on the way out -- on return, and on
+SIGTERM and SIGINT, which is how it is normally stopped. The signal
+handler uses `unlink` and `_exit` directly rather than
+`std::fs::remove_file`, since only async-signal-safe calls are legal
+there.
+
+Full lifecycle, measured end to end:
+
+```
+1. no holder:       uploaded in 912.8 ms
+2. with holder:     uploaded in 173.7 ms
+3. output:          549,220,16,198,422,8093,25,1698,549,220,16
+4. after SIGTERM:   socket removed
+5. client recovers: uploaded in 877.0 ms
+```
+
+**5.3x**, output unchanged, and the engine falls back cleanly when the
+holder goes away. Step 5 is the one that matters: it is silent, because
+a holder that shut down properly leaves nothing behind to warn about.

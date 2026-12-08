@@ -64,6 +64,20 @@ pub fn serve(s: &Served) -> Result<(), String> {
     eprintln!("holding {} ({:.2} GB) on device {}", s.artifact, s.len as f64 / 1e9, s.device);
     eprintln!("socket: {path}");
 
+    // The socket file outlives the process that bound it, so a holder
+    // that exits leaves a path accepting nothing -- the operator sees a
+    // file and assumes a holder is up. `Cleanup` removes it on return,
+    // and the signal handlers below cover SIGTERM and SIGINT, which is
+    // how a holder is normally stopped.
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(path.clone());
+    install_signal_cleanup(&path);
+
     for c in l.incoming() {
         match c {
             Ok(mut stream) => {
@@ -75,6 +89,50 @@ pub fn serve(s: &Served) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Remove the socket on SIGTERM and SIGINT.
+///
+/// A signal handler may only call async-signal-safe functions, so this
+/// uses `unlink` directly rather than `std::fs::remove_file`, and the
+/// path is copied into a static buffer beforehand.
+fn install_signal_cleanup(path: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static mut PATH: [u8; 256] = [0; 256];
+
+    if ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let b = path.as_bytes();
+    if b.len() >= 255 {
+        return;
+    }
+    // SAFETY: written once, before any handler can run, and read only
+    // from the handler as a NUL-terminated C string.
+    unsafe {
+        PATH[..b.len()].copy_from_slice(b);
+        PATH[b.len()] = 0;
+    }
+
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+        fn unlink(path: *const i8) -> i32;
+        fn _exit(code: i32) -> !;
+    }
+    extern "C" fn on_signal(_sig: i32) {
+        // SAFETY: unlink and _exit are async-signal-safe, and PATH was
+        // written before the handler could be installed.
+        unsafe {
+            unlink(core::ptr::addr_of!(PATH) as *const i8);
+            _exit(0)
+        }
+    }
+    // SAFETY: installing a handler for two ordinary termination signals.
+    unsafe {
+        signal(15, on_signal as usize); // SIGTERM
+        signal(2, on_signal as usize); // SIGINT
+    }
 }
 
 fn handle_one(stream: &mut UnixStream, s: &Served) -> Result<(), String> {
