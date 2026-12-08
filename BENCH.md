@@ -4472,3 +4472,68 @@ that has no single-sequence equivalent to fall back on.
 right answer per stage, computed from the artifact. No alignment
 between two engines to establish, so a mismatch is a defect rather than
 a question about what was being compared.
+
+## The bug: the router read f16 bits as f32
+
+Continuing the ground-truth walk into the MoE found it in one step.
+
+The router's **selections** were correct -- top-8 of its own logits,
+matching a host sort exactly. Its **logits** were not:
+
+```
+  rlog[0] got 0.000000  want 1.213738
+  logit range: -0.014 .. 0.000
+```
+
+`q4_matvec_batch_h` writes `__half`; `router_topk_batch` reads
+`const float*`. Reading f16 bits as f32 produced values in
+[-0.014, 0.000] -- small, finite, and ordered, so the selections looked
+sane while being arbitrary. The same shape of bug as the lm_head one
+fixed earlier, in a buffer I had not thought to check.
+
+With two buffers and a widening pass:
+
+```
+  rlog[0] got 1.213867  want 1.213738
+  logit range: -1.106 .. 1.214
+```
+
+## serve matches run
+
+| batch | result |
+|---|---|
+| 1 | **matches `run` exactly** |
+| 2 | matches |
+| 4 | matches |
+| 8 | matches |
+
+`3,3,187,3,1552,310,247,806,14,10816,14511,273` at every width, and all
+sequences within a batch identical to each other.
+
+## Concurrency scales
+
+OLMoE, 32 tokens per sequence:
+
+| batch | aggregate | per user |
+|---|---|---|
+| 1 | 210.2 tok/s | 211.0 |
+| 2 | 349.0 | 175.1 |
+| 4 | 514.2 | 128.9 |
+| 8 | **671.8** | 84.2 |
+
+**3.2x aggregate at batch 8**, with per-user latency degrading
+gracefully rather than collapsing. That is the property batching was
+built for, and it is better than the 1.35x the matvec microbenchmark
+predicted -- the microbenchmark measured one kernel, and a real step
+amortises the whole launch sequence.
+
+## Still failing
+
+**Qwen3-30B emits zeros.** A real defect, not a stated limit, and the
+same ground-truth walk will find it.
+
+**TinyLlama refuses**: `serve needs a quantised embedding; use run`.
+That is a stated limit rather than a bug -- its `embed_tokens` is BF16
+and only `run` has the f16 lookup path.
+
+Qwen2.5 and OLMoE both match `run`.

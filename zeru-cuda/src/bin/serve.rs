@@ -290,6 +290,11 @@ fn main() {
     let proj = d.alloc(b * dm * 4).unwrap();
     let acts = d.alloc(b * na * ffn * 2).unwrap();
     let parts = d.alloc(b * na * dm * 4).unwrap();
+    // Two buffers: the matvec writes __half, router_topk_batch reads
+    // const float*. Reading f16 bits as f32 gave logits in
+    // [-0.014, 0.000] -- small enough to look plausible, which is why
+    // the selections looked sane while being arbitrary.
+    let rlog_h = d.alloc(b * shape.n_experts.max(1) as usize * 2).unwrap();
     let rlog = d.alloc(b * shape.n_experts.max(1) as usize * 4).unwrap();
     let sel = d.alloc(b * na * 4).unwrap();
     let selw = d.alloc(b * na * 4).unwrap();
@@ -660,10 +665,12 @@ fn main() {
                     let mut pr = l.router;
                     let (mut rxs, mut ros) = (dm as u32, shape.n_experts);
                     f_mv.launch((pr.rows, nb, 1), (128, 1, 1), 0, &mut [
-                        art.weights().ptr_arg(), xn.ptr_arg(), rlog.ptr_arg(),
+                        art.weights().ptr_arg(), xn.ptr_arg(), rlog_h.ptr_arg(),
                         arg(&mut pr), arg(&mut nb), arg(&mut rxs), arg(&mut ros),
                     ])
                     .unwrap();
+                    half_to_float(&d, &mdec, &rlog_h, &rlog,
+                                  (n * shape.n_experts as usize) as u32);
                     let mut ntk = l.norm_topk;
                     let rt = shape.n_experts.next_power_of_two().clamp(32, 1024);
                     f_router
@@ -672,6 +679,49 @@ fn main() {
                             arg(&mut nex), arg(&mut ktop), arg(&mut ntk), arg(&mut nb),
                         ])
                         .unwrap();
+                }
+
+                if dump_logits && steps == 0 && li == 0 && !is_dense {
+                    d.sync().unwrap();
+                    let ids: Vec<u32> = sel.download(na).unwrap();
+                    let ws: Vec<f32> = selw.download(na).unwrap();
+                    let rl: Vec<f32> = rlog.download(shape.n_experts as usize).unwrap();
+                    // Top-k of the router logits, computed on the host.
+                    let mut rank: Vec<(usize, f32)> =
+                        rl.iter().copied().enumerate().collect();
+                    rank.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                    let want: Vec<u32> =
+                        rank[..na].iter().map(|(i, _)| *i as u32).collect();
+                    eprintln!("  router got:  {ids:?}");
+                    eprintln!("  router want: {want:?}");
+                    eprintln!("  weights sum: {:.5} (norm_topk={})",
+                              ws.iter().sum::<f32>(), l.norm_topk);
+                    eprintln!("  logit range: {:.3} .. {:.3}",
+                              rl.iter().cloned().fold(f32::INFINITY, f32::min),
+                              rl.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
+                    let xall: Vec<u16> = xn.download(dm).unwrap();
+                    let w = art.weights_host();
+                    let rd32 = |o: usize| u32::from_le_bytes(
+                        [w[o], w[o + 1], w[o + 2], w[o + 3]]);
+                    let rd16 = |o: usize| u16::from_le_bytes([w[o], w[o + 1]]);
+                    let words = dm / 8;
+                    let mut acc = 0.0f32;
+                    for v in 0..words {
+                        let word = rd32(l.router.w as usize + v * 4);
+                        let g = v / (group as usize / 8);
+                        let sv = half_bits_to_f32(rd16(l.router.s as usize + g * 2));
+                        let bv = half_bits_to_f32(rd16(l.router.b as usize + g * 2));
+                        for k in 0..8 {
+                            let nib = (word >> (k * 4)) & 0xf;
+                            acc += (nib as f32 * sv + bv)
+                                * half_bits_to_f32(xall[v * 8 + k]);
+                        }
+                    }
+                    eprintln!("  rlog[0] got {:.6}  want {:.6}", rl[0], acc);
+                    eprintln!("  xn rms {:.6}",
+                        (xall.iter().map(|&h| {
+                            let f = half_bits_to_f32(h); f * f
+                        }).sum::<f32>() / dm as f32).sqrt());
                 }
 
                 let mut om = l.moe;
