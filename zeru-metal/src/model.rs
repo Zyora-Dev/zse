@@ -13,9 +13,15 @@ pub const MODEL_SRC: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
+// Must match `OffQ4` in run.rs field for field. The host sends ONE
+// struct to every offset-addressed kernel, so a field added there and
+// not here shifts `rows`, `cols` and `group` by eight bytes -- the
+// embedding then reads garbage dimensions and writes zeros, with no
+// error anywhere.
 struct OffQ4Embed {
     ulong w, s, b;
-    uint rows, cols, group, _pad;
+    ulong bias;
+    uint rows, cols, group, has_bias;
 };
 
 // Dequantise one row of an MLX-quantised embedding table into f16.

@@ -929,10 +929,14 @@ struct OffQ4 {
     ulong w;        // byte offsets into the weights buffer
     ulong s;
     ulong b;
+    // A learned additive bias on the projection, which Qwen2 carries
+    // on q/k/v. A DIFFERENT tensor from `b` above: that one is the
+    // quantisation bias every matrix has. Zero when absent.
+    ulong bias;
     uint rows;
     uint cols;
     uint group;
-    uint _pad;
+    uint has_bias;
 };
 
 kernel void q4_mlx_matvec_off(
@@ -991,6 +995,9 @@ kernel void q4_mlx_matvec_off(
         const uint nsg = (tcount + 31) / 32;
         float t = 0.0f;
         for (uint i = 0; i < nsg; ++i) t += partial[i];
+        if (p.has_bias) {
+            t += float(((device const half*)(weights + p.bias))[row]);
+        }
         out[row] = t;
     }
 }

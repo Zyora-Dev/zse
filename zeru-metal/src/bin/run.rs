@@ -30,6 +30,8 @@ fn half_to_f32(h: u16) -> f32 {
 
 /// Byte offsets of one quantised tensor within the weights buffer.
 struct Bound {
+    /// Offset of the learned additive bias, or 0 when absent.
+    bias: u64,
     w: u64,
     s: u64,
     b: u64,
@@ -39,6 +41,7 @@ struct Bound {
 
 fn bind(t: &TensorDesc) -> Bound {
     Bound {
+        bias: 0,
         w: t.data_offset,
         s: t.scales_offset,
         b: t.biases_offset,
@@ -124,6 +127,8 @@ fn main() {
     }
     let mut embed: Option<Bound> = None;
     let mut embed_f16 = false;
+    // q/k/v additive biases, when the model has them.
+    let mut pending_bias: (u64, u64, u64) = (0, 0, 0);
     let mut head: Option<Bound> = None;
     let mut final_norm = 0u64;
     let mut pending: Vec<(u64, Bound, Bound, Bound)> = Vec::new(); // norm1,q,k,o
@@ -147,6 +152,7 @@ fn main() {
                     bind(t(1)),
                     bind(t(2)),
                     Bound {
+                        bias: 0,
                         w: 0,
                         s: 0,
                         b: 0,
@@ -160,6 +166,24 @@ fn main() {
             // offset zero, so the FFN read whatever is at the start of
             // the weights section. Attention matched CUDA exactly and
             // the residual did not, which is what pointed here.
+            // imm=2: Qwen2's learned q/k/v biases. They do not fit in
+            // AttnQkv's three tensor slots, so they ride here. Metal
+            // ignored `imm` entirely and treated every Prefetch as the
+            // q/k norms, so these were dropped -- finite output, wrong
+            // activations, no complaint.
+            OpKind::Prefetch if op.imm == 2 => {
+                pending_bias = (
+                    art.tensor(op.tensors[0])
+                        .map(|x| x.data_offset)
+                        .unwrap_or(0),
+                    art.tensor(op.tensors[1])
+                        .map(|x| x.data_offset)
+                        .unwrap_or(0),
+                    art.tensor(op.tensors[2])
+                        .map(|x| x.data_offset)
+                        .unwrap_or(0),
+                );
+            }
             OpKind::Prefetch if op.imm == 1 => {
                 let l = layers.last_mut().expect("FfnDense before its Prefetch");
                 l.down = bind(t(0));
@@ -189,12 +213,25 @@ fn main() {
                     norm2: t(0).data_offset,
                     q_norm: pending_qk.0,
                     k_norm: pending_qk.1,
-                    q,
-                    k,
-                    v: cur_v.take().expect("AttnCore before MoeRoute"),
+                    // The biases arrive on a Prefetch AFTER AttnQkv,
+                    // so they are attached here, where all three
+                    // projections and all three offsets are known.
+                    q: Bound {
+                        bias: pending_bias.0,
+                        ..q
+                    },
+                    k: Bound {
+                        bias: pending_bias.1,
+                        ..k
+                    },
+                    v: Bound {
+                        bias: pending_bias.2,
+                        ..cur_v.take().expect("AttnCore before MoeRoute")
+                    },
                     o,
                     router: bind(t(1)),
                     gate: Bound {
+                        bias: 0,
                         w: 0,
                         s: 0,
                         b: 0,
@@ -202,6 +239,7 @@ fn main() {
                         cols: 0,
                     },
                     up: Bound {
+                        bias: 0,
                         w: 0,
                         s: 0,
                         b: 0,
@@ -209,6 +247,7 @@ fn main() {
                         cols: 0,
                     },
                     down: Bound {
+                        bias: 0,
                         w: 0,
                         s: 0,
                         b: 0,
@@ -230,6 +269,7 @@ fn main() {
             OpKind::FfnDense => {
                 let (n1, q, k, o) = pending.pop().expect("AttnQkv before FfnDense");
                 let zero = || Bound {
+                    bias: 0,
                     w: 0,
                     s: 0,
                     b: 0,
@@ -241,9 +281,21 @@ fn main() {
                     norm2: t(0).data_offset,
                     q_norm: pending_qk.0,
                     k_norm: pending_qk.1,
-                    q,
-                    k,
-                    v: cur_v.take().expect("AttnCore before FfnDense"),
+                    // The biases arrive on a Prefetch AFTER AttnQkv,
+                    // so they are attached here, where all three
+                    // projections and all three offsets are known.
+                    q: Bound {
+                        bias: pending_bias.0,
+                        ..q
+                    },
+                    k: Bound {
+                        bias: pending_bias.1,
+                        ..k
+                    },
+                    v: Bound {
+                        bias: pending_bias.2,
+                        ..cur_v.take().expect("AttnCore before FfnDense")
+                    },
                     o,
                     // No routing: a dense layer has no router tensor.
                     router: zero(),
@@ -361,19 +413,24 @@ fn main() {
         w: u64,
         s: u64,
         b: u64,
+        /// A learned additive bias on the projection, which Qwen2
+        /// carries on q/k/v. A different tensor from `b`, which is the
+        /// quantisation bias every matrix has.
+        bias: u64,
         rows: u32,
         cols: u32,
         group: u32,
-        _p: u32,
+        has_bias: u32,
     }
     let q4 = |bd: &Bound| OffQ4 {
         w: bd.w,
         s: bd.s,
         b: bd.b,
+        bias: bd.bias,
         rows: bd.rows,
         cols: bd.cols,
         group,
-        _p: 0,
+        has_bias: u32::from(bd.bias != 0),
     };
     #[repr(C)]
     #[derive(Clone, Copy)]

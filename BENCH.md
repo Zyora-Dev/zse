@@ -6405,3 +6405,60 @@ arm, the embedding read as nibbles, and this. Each was invisible
 because the failure was fluent -- a crash would have been easier.
 
 CUDA is unaffected: 9/9 parity, 152 tests.
+
+## Metal on a real model: Qwen2.5-0.5B
+
+```
+  metal: 7407,304,892,5537,5267,32,13,58329,763
+  cuda:  7407,304,892,5537,5267,32,13,58329,763
+```
+
+24 layers, 896 d_model, GQA 14/2, tied embeddings, learned attention
+biases. The earlier agreement was on a 1-layer 192-dimension toy,
+which proved very little.
+
+Two more bugs, both found by the stage trace.
+
+**No attention bias.** Qwen2 adds a learned additive bias to q/k/v --
+a different tensor from the `.biases` every quantised matrix carries.
+It rides on `Prefetch imm == 2`, and Metal ignored `imm` the same way
+it ignored `imm == 1` for the dense down_proj. The shader had nowhere
+to put it either, so `OffQ4` gained a `bias` offset and a `has_bias`
+flag.
+
+**One struct, two definitions.** Adding that field to `OffQ4` in
+run.rs and to `OffQ4` in matmul.rs left `OffQ4Embed` in model.rs at
+the old layout. The host sends one struct to every offset-addressed
+kernel, so `rows`, `cols` and `group` shifted eight bytes and the
+embedding read garbage dimensions and wrote zeros:
+
+```
+  metal embed: 0.0, 0.0, 0.0, 0.0, …
+  cuda  embed: -0.031982422, -0.00024414063, …
+```
+
+Every stage downstream was wrong, and the only visible symptom was
+wrong tokens. The shader struct now says in a comment that it must
+match the Rust one field for field, because nothing else enforces it.
+
+With both fixed, every stage agrees and `layer` differs in the fourth
+decimal -- `-0.38012695` against `-0.3803711` -- which is f16 rounding
+between two different GPUs.
+
+TinyLlama still matches, 152 tests pass.
+
+## zeru get reported success on a truncated download
+
+The checkpoint directory held 104 MB of a 950 MB model and `get` said
+"have it", because a file was treated as complete when it was merely
+non-empty. The compiler caught it:
+
+```
+  checkpoint: tensor 'model.layers.13.mlp.down_proj.weight'
+    range 421394944..430111232 outside data of 93217248 bytes
+```
+
+That is the format doing its job, but the message points at a tensor
+when the fault is a half-written file. `get` now reads Content-Length,
+treats a file as complete only when the sizes match, resumes a partial
+with `curl -C -`, and fails loudly when the finished size is wrong.

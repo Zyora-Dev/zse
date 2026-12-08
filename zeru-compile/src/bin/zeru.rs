@@ -290,29 +290,58 @@ fn cmd_get(args: &[String]) {
 /// One file, skipped when already complete. Returns false on 404.
 fn fetch(base: &str, dir: &str, file: &str) -> bool {
     let out = format!("{dir}/{file}");
-    if std::fs::metadata(&out)
-        .map(|m| m.len() > 0)
-        .unwrap_or(false)
-    {
+    let url = format!("{base}/{file}");
+    let have = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+
+    // What the server says the file is. A non-zero local file is not
+    // the same as a complete one: an interrupted download leaves a
+    // valid prefix, and "have it" on a 104 MB piece of a 950 MB
+    // checkpoint sent a truncated model to the compiler, which caught
+    // it only because a tensor ran past the end of the data.
+    let want = Command::new("curl")
+        .args(["-sIL", &url])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                .next_back()
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+
+    if have > 0 && want > 0 && have == want {
         println!("  {file:<42} have it");
         return true;
     }
-    print!("  {file:<42} ");
+    if have > 0 && want > 0 {
+        println!(
+            "  {file:<42} resuming at {:.0}%",
+            100.0 * have as f64 / want as f64
+        );
+    } else {
+        print!("  {file:<42} ");
+    }
     use std::io::Write;
     std::io::stdout().flush().ok();
 
+    // -C - resumes a partial file rather than starting over.
     let ok = Command::new("curl")
-        .args([
-            "-sfL",
-            "--retry",
-            "3",
-            "-o",
-            &out,
-            &format!("{base}/{file}"),
-        ])
+        .args(["-sfL", "--retry", "3", "-C", "-", "-o", &out, &url])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
+
+    // A successful curl that produced the wrong number of bytes is
+    // still a failure, and saying so here is far cheaper than a
+    // confusing error out of the compiler later.
+    let got = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    if ok && want > 0 && got != want {
+        println!("short: {got} of {want} bytes");
+        return false;
+    }
 
     if ok {
         let sz = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
