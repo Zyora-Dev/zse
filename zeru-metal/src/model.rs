@@ -137,6 +137,27 @@ kernel void embed_lookup_off(device const uchar* weights [[buffer(0)]],
     out[i] = half(float(nib) * float(sc[g]) + float(bi[g]));
 }
 
+// Embedding lookup for a table left in full precision.
+//
+// A model with UNTIED embeddings keeps its table in f16: the lookup is
+// a row copy, so quantising it costs accuracy on every token and
+// saves nothing at the head. Reading such a table through
+// `embed_lookup_off` unpacks f16 bytes as 4-bit nibbles and produces
+// a plausible-looking vector of the right shape and entirely wrong
+// values -- which is a divergence from CUDA at the first token, with
+// no crash anywhere.
+kernel void embed_lookup_f16(device const uchar* weights [[buffer(0)]],
+                             device half* out            [[buffer(1)]],
+                             constant OffQ4Embed& p      [[buffer(2)]],
+                             constant uint& token        [[buffer(3)]],
+                             uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x;
+    if (i >= p.cols) return;
+    device const half* w = (device const half*)(weights + p.w);
+    out[i] = w[(ulong)token * p.cols + i];
+}
+
 // Copy f32 -> f16 with optional slice offset on the source.
 kernel void copy_f32_f16_off(device const float* src [[buffer(0)]],
                              device half* dst        [[buffer(1)]],

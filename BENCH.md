@@ -6320,3 +6320,38 @@ accumulated drift. Finding where is the next piece of work, and the
 comparison is exactly the ground truth that found every engine bug on
 the CUDA side -- a second backend makes it available for the kernels
 themselves rather than only for `run` against `serve`.
+
+## Metal: the embedding was read as nibbles
+
+A model with untied embeddings keeps its table in f16 -- the lookup is
+a row copy, so quantising it costs accuracy on every token and saves
+nothing at the head. Metal had only `embed_lookup_off`, which unpacks
+4-bit nibbles, so it read f16 bytes as nibbles and produced a vector
+of the right shape and entirely wrong values. No crash, no warning,
+and a divergence from CUDA at the first token.
+
+`embed_lookup_f16` is the row copy, selected from the artifact: a
+table with zero scales was left in full precision, so the runtime
+never has to guess the family.
+
+Verified against the file rather than against the other backend,
+which is stronger -- both could have been wrong:
+
+```
+  metal embed[0..8] = [-0.001329422, -0.0017366409, -0.0009870529, …]
+  file  embed[0..8] = [-0.001329422, -0.001736641,  -0.000987053,  …]
+```
+
+Also: `eps` and `theta` were hardcoded to 1e-5 and 10000.0, the same
+two literals the CUDA side carried until today. Both now come from the
+header.
+
+The residual moved from 0.193105 to 0.160143 against CUDA's 0.115722,
+so this was one of at least two differences and the stack still
+disagrees. Checked and ruled out by reading: q/k norm is applied, GQA
+is handled, SiLU is correct for this model. Metal has no GELU path at
+all, which is a real gap for Gemma but not this divergence.
+
+Not finished. What would finish it is the method that worked all day:
+a trace at each stage of the layer rather than one at the end, so the
+first stage that differs names itself instead of being guessed at.

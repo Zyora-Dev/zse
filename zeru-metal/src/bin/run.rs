@@ -13,6 +13,21 @@ use zeru_metal::attention::BEST_THREADS_PER_GROUP as ATTN_T;
 use zeru_metal::matmul::BEST_THREADS_PER_GROUP as Q4_T;
 use zeru_metal::*;
 
+/// f16 bits to f32, for the trace only. Same arithmetic as the CUDA
+/// runtime's, so the two numbers are comparable.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    if exp == 0 {
+        return f32::from_bits(sign) + (man as f32) * 5.960_464_5e-8;
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7f80_0000 | (man << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
+}
+
 /// Byte offsets of one quantised tensor within the weights buffer.
 struct Bound {
     w: u64,
@@ -108,6 +123,7 @@ fn main() {
         norm_topk: u32,
     }
     let mut embed: Option<Bound> = None;
+    let mut embed_f16 = false;
     let mut head: Option<Bound> = None;
     let mut final_norm = 0u64;
     let mut pending: Vec<(u64, Bound, Bound, Bound)> = Vec::new(); // norm1,q,k,o
@@ -118,7 +134,13 @@ fn main() {
     for op in art.ops() {
         let t = |i: usize| art.tensor(op.tensors[i]).expect("tensor id in range");
         match op.kind {
-            OpKind::Embed => embed = Some(bind(t(0))),
+            OpKind::Embed => {
+                // Zero scales means the table was left in full
+                // precision -- the artifact says which, so the
+                // runtime never has to guess the model family.
+                embed_f16 = t(0).scales_len == 0;
+                embed = Some(bind(t(0)));
+            }
             OpKind::AttnQkv => {
                 pending.push((
                     t(0).data_offset,
@@ -267,6 +289,7 @@ fn main() {
     let p_rope = d.pipeline(&lm, "rope_inplace").unwrap();
     let p_kvw = d.pipeline(&lm, "kv_write").unwrap();
     let p_embed = d.pipeline(&lm, "embed_lookup_off").unwrap();
+    let p_embed_f16 = d.pipeline(&lm, "embed_lookup_f16").unwrap();
     let p_argmax = d.pipeline(&lm, "argmax").unwrap();
     let p_gu = d.pipeline(&lmoe, "moe_gate_up_off").unwrap();
     let p_dn = d.pipeline(&lmoe, "moe_down_off").unwrap();
@@ -363,8 +386,13 @@ fn main() {
         d_rows: u32,
     }
 
-    let eps = 1e-5f32;
-    let theta = 10000.0f32;
+    // From the artifact, not assumed. The CUDA side carried the same
+    // two literals until today: Qwen2.5 and Qwen3 want a RoPE base of
+    // 1e6 where Llama wants 1e4, and three of five models want an
+    // epsilon of 1e-6 rather than 1e-5. A wrong constant here keeps
+    // the output fluent while getting the arithmetic wrong.
+    let eps = h.shape.rms_eps;
+    let theta = h.shape.rope_theta;
     let mut out_tokens: Vec<u32> = Vec::new();
     let mut all = tokens.clone();
     let t0 = std::time::Instant::now();
@@ -385,12 +413,32 @@ fn main() {
         let e = cb.encoder();
 
         let eb = q4(&embed);
-        e.set_pipeline(&p_embed);
+        // A table with no scales was left in full precision, which is
+        // what untied embeddings compile to. The artifact says so by
+        // recording zero scales, so the runtime does not have to be
+        // told which family this is.
+        e.set_pipeline(if embed_f16 { &p_embed_f16 } else { &p_embed });
         e.set_buffer(0, w);
         e.set_buffer(1, &x);
         e.set_bytes(2, &eb);
         e.set_bytes(3, &tok);
         e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+
+        // ZERU_TRACE_EMBED stops after the lookup, so the embedding
+        // can be compared across backends on its own. Everything
+        // downstream reads this vector, so a difference here explains
+        // every later one.
+        if std::env::var("ZERU_TRACE_EMBED").is_ok() && step == 0 {
+            e.end();
+            cb.commit_and_wait();
+            // SAFETY: x is Shared and holds dm f16 values, written by
+            // the command buffer that has just completed.
+            let v: &[u16] = unsafe { core::slice::from_raw_parts(x.contents() as *const u16, dm) };
+            let n = dm.min(8);
+            let vals: Vec<f32> = v[..n].iter().map(|&b| half_to_f32(b)).collect();
+            eprintln!("    embed[0..{n}] = {vals:?}");
+            return;
+        }
 
         for (li, l) in layers.iter().enumerate() {
             e.set_pipeline(&p_norm);
@@ -600,6 +648,28 @@ fn main() {
         e.dispatch((1, 1, 1), (256, 1, 1));
         e.end();
         cb.commit_and_wait();
+
+        // ZERU_TRACE_LAYERS prints the residual's RMS after the whole
+        // stack, in the same form the CUDA runtime prints it. One
+        // number per token, comparable across backends: if they agree
+        // the stack agrees and the difference is in the head, and if
+        // they do not the search is inside the layers.
+        if std::env::var("ZERU_TRACE_LAYERS").is_ok() {
+            // SAFETY: x is Shared and holds dm f16 values, written by
+            // the command buffer that has just completed.
+            let v: &[u16] = unsafe { core::slice::from_raw_parts(x.contents() as *const u16, dm) };
+            let n = dm.min(256);
+            let r: f32 = (v[..n]
+                .iter()
+                .map(|&b| {
+                    let f = half_to_f32(b);
+                    f * f
+                })
+                .sum::<f32>()
+                / n as f32)
+                .sqrt();
+            eprintln!("    step {step} residual rms: {r:.6}");
+        }
 
         // SAFETY: Shared buffer, GPU work complete.
         let nt: &[u32] = unsafe { ntok.as_slice() };
