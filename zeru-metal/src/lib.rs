@@ -18,7 +18,11 @@ pub use attention::{
     PAGED_ATTENTION_SRC,
 };
 pub use decode::{LayerShape, DECODE_SRC};
-pub use device::{Buffer, CommandBuffer, Device, Encoder, Library, Pipeline};
+// `Storage` is re-exported because the binaries construct buffers with
+// it. It was removed once to silence an unused-import warning in the
+// library -- the library does not name it, five binaries do, and the
+// warning was about the import rather than the export.
+pub use device::{Buffer, CommandBuffer, Device, Encoder, Library, Pipeline, Storage};
 pub use expert_store::{ExpertSizes, ExpertSpan, Residency, SlotMap};
 pub use matmul::BEST_THREADS_PER_GROUP as Q4_BEST_THREADS;
 pub use matmul::{

@@ -14,7 +14,7 @@
 //! keeps the per-tensor upload but drives it from the artifact's tensor
 //! table instead of from tensor names.
 
-use crate::device::{Buffer, Device, Storage};
+use crate::device::{Buffer, Device};
 use zeru_format::header::Header;
 use zeru_format::plan::MemoryPlan;
 use zeru_format::tape::{Op, TapeHeader, TensorDesc, TensorId};
