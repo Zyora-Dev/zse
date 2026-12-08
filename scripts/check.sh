@@ -19,8 +19,7 @@ stage() { # $1 name, $2.. command
 }
 
 stage harness  bash scripts/selftest.sh
-stage unit     bash -c 'cargo test --release 2>&1 | grep -E "^test result" |
-                        awk "{s+=\$4;f+=\$6} END {printf \"  %d passed, %d failed\n\", s, f; exit (f>0)}"'
+stage unit     bash scripts/unit.sh
 stage parity   bash scripts/parity.sh
 stage sampling bash scripts/sampling.sh
 stage hostile  bash scripts/hostile.sh

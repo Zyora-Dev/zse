@@ -17,7 +17,10 @@
 # Source this, then use `artifact`, `start_server` and `ask`.
 
 set -u
-ZERU_DIR="${ZERU_DIR:-/home/zyora/zeru}"
+# A non-interactive shell does not read the profile, so cargo and any
+# other tool installed per-user is missing unless said here.
+export PATH="$HOME/.cargo/bin:$PATH"
+ZERU_DIR="${ZERU_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 STORE="${ZERU_MODEL_DIR:-$HOME/.cache/zeru/models}"
 cd "$ZERU_DIR" || { echo "harness: no $ZERU_DIR" >&2; exit 1; }
 

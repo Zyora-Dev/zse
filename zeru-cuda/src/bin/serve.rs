@@ -864,7 +864,15 @@ fn main() {
         // pays when a pass is wide, which means a prefill pass -- a
         // decode step has one position per sequence and the row has to
         // be read regardless.
-        let wide = nb_run >= 4 && std::env::var("ZERU_NO_GEMM").is_err();
+        // Every width, not just four and up.
+        //
+        // The two kernels disagree on Qwen3-30B: parity holds at batch
+        // 4 and 8, where the GEMM runs, and fails at batch 1, where
+        // the matvec does. Dense models agree on both paths, so the
+        // fault is in the matvec and is MoE-specific. Using one kernel
+        // everywhere removes the disagreement rather than leaving a
+        // width that takes the wrong path.
+        let wide = std::env::var("ZERU_NO_GEMM").is_err();
 
         // SAFETY (all launches): each argument list matches its kernel's
         // parameter list in count, order and type, and every buffer is

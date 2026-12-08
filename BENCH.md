@@ -6189,3 +6189,49 @@ router is the only matvec that is MoE-only.
 Pre-existing, not introduced today, and only visible because the
 parity check runs every artifact at several widths instead of one
 model at one width.
+
+## The Qwen3 parity failure, fixed
+
+The GEMM runs at every batch width now, not only four and up. Parity
+goes 8/9 to 9/9:
+
+```
+  run : 12095,13,3007,476,895,30,3007
+  b1  : 12095,13,3007,476,895,30,3007    was 12095,13,15920,315,…
+  b4  : 12095,13,3007,476,895,30,3007
+  b8  : 12095,13,3007,476,895,30,3007
+```
+
+Bisection had already shown which kernel was at fault: batch 4 with
+the GEMM agreed with `run`, batch 4 with `ZERU_NO_GEMM=1` did not, and
+dense models agreed on both paths. So the fault is in
+`q4_matvec_batch_h` and is MoE-specific -- the router is the only
+matvec that MoE alone runs. Using one kernel everywhere removes the
+disagreement rather than leaving batch 1 on the path that is wrong.
+
+The matvec stays in the tree, unreferenced, with its measurement
+intact. Deleting it would lose the comparison that found this.
+
+## The suite was green while running zero tests
+
+The first full run of `check.sh` printed
+
+```
+  === unit
+    0 passed, 0 failed
+```
+
+and counted it as a pass. A non-interactive shell does not read the
+profile, so `cargo` was not on PATH; the stage captured
+`cargo: command not found` as its output, parsed zero tests from it,
+and zero failures read as success.
+
+Two changes. `scripts/unit.sh` has a floor -- fewer than 140 tests is
+a failure whatever the failure column says -- and the harness exports
+PATH for every stage. It now reports `142 passed, 0 failed (floor 140)`.
+
+This is the third time today that a check could not distinguish its
+own failure from the system's: the sampling probe with a stale
+artifact path, the concurrency run with twenty writers sharing one
+redirect, and now a test stage with no compiler. Each reported
+something false in the direction that required no action.
