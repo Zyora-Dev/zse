@@ -218,6 +218,15 @@ impl Artifact {
         self.tensors.get(id as usize)
     }
 
+    /// A section's bytes, from the mapping.
+    ///
+    /// The tokenizer travels in the artifact, so text in and text out
+    /// need no Python and no checkpoint beside the file.
+    pub fn section(&self, s: zeru_format::header::SectionRef) -> &[u8] {
+        // SAFETY: open() checked every section lies inside the file.
+        unsafe { core::slice::from_raw_parts(self.base.add(s.offset as usize), s.len as usize) }
+    }
+
     /// CPU view of a tensor's bytes, for verification.
     pub fn tensor_bytes(&self, id: TensorId) -> Option<&[u8]> {
         let t = self.tensors.get(id as usize)?;

@@ -322,9 +322,16 @@ fn main() {
         // read has to end and commit it. That is why this stops
         // rather than continuing -- the alternative is restructuring
         // the encoder for a diagnostic.
+        let mut cur_layer: usize = 0;
+        // Which layer a stage dump fires on, so the two backends can be
+        // compared at a layer other than the first.
+        let stage_layer: usize = std::env::var("ZERU_STAGE_LAYER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         macro_rules! stage {
             ($name:literal, $buf:expr, $len:expr) => {
-                if stage_stop.as_deref() == Some($name) {
+                if stage_stop.as_deref() == Some($name) && cur_layer == stage_layer {
                     e.end();
                     cb.commit_and_wait();
                     // SAFETY: the buffer is Shared and holds $len f16
@@ -351,6 +358,7 @@ fn main() {
         stage!("embed", x, dm);
 
         for (li, l) in layers.iter().enumerate() {
+            cur_layer = li;
             // Gemma 2 alternates windowed and full layers 1:1; Gemma 3
             // runs five windowed then one full. The last layer of each
             // period is the full one, so a layer is windowed unless
@@ -507,6 +515,8 @@ fn main() {
                 e.set_bytes(5, &eps);
                 e.dispatch((1, 1, 1), (256, 1, 1));
             }
+
+            stage!("ffn_in", xn, dm);
 
             // Routing only where there are experts to route to. A
             // dense model has sel = [0] and selw = [1.0] written once

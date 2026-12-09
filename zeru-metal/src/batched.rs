@@ -76,7 +76,10 @@ kernel void rmsnorm_batch(device const half* x        [[buffer(0)]],
 // Residual add fused with the norm of the result, per sequence.
 // `residual += src`, then `out = norm(residual)`.
 kernel void accum_rmsnorm_batch(device half* residual      [[buffer(0)]],
-                                device const half* src     [[buffer(1)]],
+                                // f32: the projection that feeds this
+                                // is written f32, and rounding it to
+                                // half first loses ~1e-6 a layer.
+                                device const float* src    [[buffer(1)]],
                                 device const uchar* weights[[buffer(2)]],
                                 device half* out           [[buffer(3)]],
                                 constant ulong& w_off      [[buffer(4)]],
@@ -94,14 +97,22 @@ kernel void accum_rmsnorm_batch(device half* residual      [[buffer(0)]],
     if (seq >= batch) return;
     device const half* weight = (device const half*)(weights + w_off);
     device half* rs = residual + (ulong)seq * d;
-    device const half* ss = src + (ulong)seq * d;
+    device const float* ss = src + (ulong)seq * d;
     device half* os = out + (ulong)seq * d;
     const uint tid = tid3.x, n = tpg.x;
 
+    // Write the residual as half FIRST, then read it back for the sum.
+    //
+    // Keeping `v` in f32 for the sum is more accurate and does not
+    // match: `run` stores the residual (accum_scaled) and norms it in a
+    // separate kernel, so its sum sees the ROUNDED value. The
+    // difference is ~1e-6 per layer, invisible at layer 0 and enough,
+    // over sixteen, to flip an argmax between two close logits. The
+    // fused kernel has to round where the unfused pair rounds.
     float sum = 0.0f;
     for (uint i = tid; i < d; i += n) {
-        const float v = float(rs[i]) + float(ss[i]);
-        rs[i] = half(v);
+        rs[i] = half(float(rs[i]) + ss[i]);
+        const float v = float(rs[i]);
         sum += v * v;
     }
     sum = simd_sum(sum);
@@ -120,6 +131,27 @@ kernel void accum_rmsnorm_batch(device half* residual      [[buffer(0)]],
     for (uint i = tid; i < d; i += n) {
         os[i] = half(float(rs[i]) * sc * norm_weight(weight[i], offset_one));
     }
+}
+
+// Residual accumulate across a batch: residual += w * src.
+//
+// Separate from the norm that follows it, matching `run`. Fusing the
+// two is faster and does NOT give the same answer: fused, each thread
+// sums the value it just computed; unfused, the norm re-reads a
+// residual that has been through half. The difference is one ULP of
+// f16 per element, which is nothing at one layer and moved the argmax
+// by layer sixteen.
+kernel void accum_scaled_batch(device half* dst        [[buffer(0)]],
+                               device const float* src [[buffer(1)]],
+                               constant float& w       [[buffer(2)]],
+                               constant uint& n        [[buffer(3)]],
+                               constant uint& batch    [[buffer(4)]],
+                               uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x, seq = gid.y;
+    if (i >= n || seq >= batch) return;
+    const ulong o = (ulong)seq * n + i;
+    dst[o] = half(float(dst[o]) + w * src[o]);
 }
 
 // Gemma's sandwich norm across a batch: norm `src`, add into residual.
@@ -291,9 +323,15 @@ kernel void rope_batch(device half* x            [[buffer(0)]],
     const uint seq = gid.z;
     if (j >= half_dim || head >= n_heads || seq >= batch) return;
 
-    const float p = float(pos[seq]);
-    const float inv = 1.0f / pow(theta, (2.0f * float(j)) / float(head_dim));
-    const float ang = p * inv;
+    // pow with a NEGATIVE exponent, not 1/pow with a positive one.
+    // The two are equal in real arithmetic and differ in float: the
+    // reciprocal rounds a second time, and that error rides every
+    // position's angle. It survived four models and showed up on the
+    // fifth as an argmax that flipped between two close logits around
+    // position 8 -- fluent output that slowly stops tracking order.
+    // Must stay identical to rope_inplace in model.rs.
+    const float freq = pow(theta, -float(2 * j) / float(head_dim));
+    const float ang = float(pos[seq]) * freq;
     const float c = cos(ang), s = sin(ang);
 
     device half* h = x + ((ulong)seq * n_heads + head) * head_dim;
