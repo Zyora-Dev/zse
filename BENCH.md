@@ -6604,3 +6604,33 @@ shared by both backends, and needs no kernel work.
 Separately: paged_attention_batch launches 32 threads per block
 (serve.rs:1061). On an A100 that leaves most of each SM idle;
 FlashAttention uses 128-256. Independent of the above.
+
+### Batched prefill: tried, measured, reverted
+
+The diagnosis above said the ~184 ms stall was idle slots during
+prefill, and that packing several sequences into one pass would remove
+it. It was implemented, verified byte-identical, and measured:
+
+  batch 32 solo     p50  91,688 us  p90 409,801 us  agg 212.3 tok/s
+  batch 32 packed   p50 418,809 us  p90 421,228 us  agg  84.1 tok/s
+
+2.5x WORSE. And the shape of the failure refutes the diagnosis: the
+tail did not fall toward the median, the MEDIAN rose to meet the tail.
+Idle slots cost nothing to fill; what actually costs is a pass that
+spans many sequences' KV pages at once, and packing made every pass pay
+what one pass in thirty-two used to.
+
+Reverted to one sequence per pass. The packed path remains behind
+ZERU_BATCH_PREFILL=1 so the result can be re-measured rather than
+re-argued.
+
+A second, worse finding: the SOLO baseline moved 2.4x between runs of
+the same binary with the same flag --
+
+  earlier   p50  38,009 us  p90 185,591 us  agg 314.6
+  later     p50  91,688 us  p90 409,801 us  agg 212.3
+
+So the original diagnosis rested on numbers that do not reproduce. No
+further optimisation should be attempted here until a baseline is run
+several times and its spread is known. Measuring once and building on
+it is how this change got made.

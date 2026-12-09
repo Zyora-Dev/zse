@@ -752,7 +752,14 @@ fn main() {
         // 1.01 at batch 8 where the waste is small.
         //
         // ZERU_SOLO_PREFILL restores the old behaviour for comparison.
-        let solo = std::env::var("ZERU_SOLO_PREFILL").is_ok();
+        // Default: one sequence per pass. Packing several MEASURED
+        // WORSE -- 212 -> 84 tok/s at batch 32 on a 7B -- because the
+        // median step rose to meet the tail (92 ms -> 419 ms) rather
+        // than the tail falling. The ~184 ms was never idle slots; it
+        // is what a pass costs when it spans many KV pages, and
+        // packing made every pass pay it. ZERU_BATCH_PREFILL=1 opts
+        // back in so the number can be re-measured, not re-argued.
+        let solo = std::env::var("ZERU_BATCH_PREFILL").is_err();
         // Cap per sequence so one long prompt cannot take the pass
         // while the others wait behind it.
         let per_seq = if solo { b } else { b.div_ceil(2).max(1) };
