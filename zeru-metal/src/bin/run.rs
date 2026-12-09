@@ -124,15 +124,24 @@ fn main() {
         up: Bound,
         down: Bound,
         norm_topk: u32,
+        // Gemma 2/3's sandwich norms. 0 on every other family, which is
+        // what `sandwich` below keys off -- the runtime never asks what
+        // model this is, only what the artifact carries.
+        pre_ffn: u64,
+        post_ffn: u64,
     }
     let mut embed: Option<Bound> = None;
     let mut embed_f16 = false;
     // q/k/v additive biases, when the model has them.
     let mut pending_bias: (u64, u64, u64) = (0, 0, 0);
+    let mut dense_gelu = false;
     let mut head: Option<Bound> = None;
     let mut final_norm = 0u64;
     let mut pending: Vec<(u64, Bound, Bound, Bound)> = Vec::new(); // norm1,q,k,o
     let mut pending_qk: (u64, u64) = (0, 0);
+    // Gemma 2/3's pre- and post-feedforward norms, carried on a
+    // Prefetch marked imm=3 because no op has three spare tensor slots.
+    let mut pend_ffn_norms: (u64, u64) = (0, 0);
     let mut layers: Vec<LayerBind> = Vec::new();
     let mut cur_v: Option<Bound> = None;
 
@@ -171,6 +180,10 @@ fn main() {
             // ignored `imm` entirely and treated every Prefetch as the
             // q/k norms, so these were dropped -- finite output, wrong
             // activations, no complaint.
+            // imm=3: Gemma 2/3's feedforward norms.
+            OpKind::Prefetch if op.imm == 3 => {
+                pend_ffn_norms = (t(0).data_offset, t(1).data_offset);
+            }
             OpKind::Prefetch if op.imm == 2 => {
                 pending_bias = (
                     art.tensor(op.tensors[0])
@@ -257,6 +270,8 @@ fn main() {
                     // The flag the artifact carries so the runtime does not
                     // have to know which model family this is.
                     norm_topk: op.imm,
+                    pre_ffn: pend_ffn_norms.0,
+                    post_ffn: pend_ffn_norms.1,
                 });
             }
             // A dense layer: one FFN instead of a stack of experts, and
@@ -267,6 +282,10 @@ fn main() {
             // `down` arrives in the Prefetch that follows, the same way
             // it does for MoE, so it is left zero for now.
             OpKind::FfnDense => {
+                // GeLU vs SiLU, carried in the artifact. Gemma is
+                // GeLU; running SiLU instead gives individually
+                // plausible tokens and collectively degenerate text.
+                dense_gelu = op.imm == 1;
                 let (n1, q, k, o) = pending.pop().expect("AttnQkv before FfnDense");
                 let zero = || Bound {
                     bias: 0,
@@ -303,6 +322,8 @@ fn main() {
                     up: bind(t(2)),
                     down: zero(),
                     norm_topk: 0,
+                    pre_ffn: pend_ffn_norms.0,
+                    post_ffn: pend_ffn_norms.1,
                 });
             }
             OpKind::MoeExpert => {
@@ -315,7 +336,10 @@ fn main() {
                 final_norm = t(0).data_offset;
                 head = Some(bind(t(1)));
             }
-            _ => {}
+            // No catch-all: every OpKind is handled above, so a variant
+            // added later becomes a compile error here rather than a
+            // silently ignored op. Metal has diverged from CUDA three
+            // times already by quietly skipping a tape op.
         }
     }
     let embed = embed.expect("tape has no Embed op");
@@ -352,6 +376,14 @@ fn main() {
     let p_embed = d.pipeline(&lm, "embed_lookup_off").unwrap();
     let p_embed_f16 = d.pipeline(&lm, "embed_lookup_f16").unwrap();
     let p_argmax = d.pipeline(&lm, "argmax").unwrap();
+    // Gemma 2/3: offset-one norm weights, sandwich norms, the sqrt(d_model)
+    // embedding scale and the final logit cap. Compiled for every model --
+    // the cost is compile time only -- and dispatched only where the
+    // artifact's flags say the model needs them.
+    let p_norm1 = d.pipeline(&ld, "rmsnorm_off1").unwrap();
+    let p_norm_accum = d.pipeline(&ld, "norm_then_accum").unwrap();
+    let p_scale_embed = d.pipeline(&ld, "scale_embed").unwrap();
+    let p_softcap = d.pipeline(&ld, "softcap_logits").unwrap();
     let p_gu = d.pipeline(&lmoe, "moe_gate_up_off").unwrap();
     let p_dn = d.pipeline(&lmoe, "moe_down_off").unwrap();
     let p_rd = d.pipeline(&lmoe2, "moe_reduce").unwrap();
@@ -450,6 +482,10 @@ fn main() {
         n_active: u32,
         e_rows: u32,
         d_rows: u32,
+        /// 1 for GeLU, 0 for SiLU. Must match `OffMoe` in the shader
+        /// field for field: the host sends one struct, and a field
+        /// here and not there shifts everything after it.
+        gelu: u32,
     }
 
     // From the artifact, not assumed. The CUDA side carried the same
@@ -460,6 +496,31 @@ fn main() {
     let stage_stop = std::env::var("ZERU_STAGE").ok();
     let eps = h.shape.rms_eps;
     let theta = h.shape.rope_theta;
+    // Behavioural flags ride in the artifact so the runtime never infers
+    // the family from a model name.
+    use zeru_format::header::flags as hf;
+    let sandwich = h.flags & hf::SANDWICH_NORMS != 0;
+    // ZERU_WINDOW shrinks the sliding window so the windowed path can be
+    // exercised in a short run. Gemma 2's real window is 4096, which a
+    // handful of tokens never reaches, leaving the one path the other
+    // stages cannot cover untested. Testing only; unset in normal use.
+    let win_override: Option<u32> = std::env::var("ZERU_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let norm_offset_one = h.flags & hf::NORM_OFFSET_ONE != 0;
+    let scale_embeddings = h.flags & hf::SCALE_EMBEDDINGS != 0;
+    // The norm kernel to use everywhere a plain pre-norm is wanted.
+    let p_nrm = if norm_offset_one { &p_norm1 } else { &p_norm };
+    // bf16 has 8 exponent and 7 mantissa bits: round-to-nearest-even on
+    // the top 16 bits of the f32. The reference computes this scalar in
+    // f32 then casts it to the weight dtype, so matching it means
+    // rounding here too.
+    let embed_scale = {
+        let v = (dm as f32).sqrt();
+        let b = v.to_bits();
+        let lsb = (b >> 16) & 1;
+        f32::from_bits((b + 0x7fff + lsb) & 0xffff_0000)
+    };
     let mut out_tokens: Vec<u32> = Vec::new();
     let mut all = tokens.clone();
     let t0 = std::time::Instant::now();
@@ -473,8 +534,15 @@ fn main() {
         };
         // SAFETY: Shared buffer, no GPU work in flight.
         unsafe { *(bl.contents() as *mut u32) = pos + 1 };
-        let ap =
-            AttnParams::new(1, shape.n_heads, shape.n_kv_heads, hd as u32, page, pages).unwrap();
+        let mut ap =
+            AttnParams::new(1, shape.n_heads, shape.n_kv_heads, hd as u32, page, pages)
+                .unwrap_or_else(|e| panic!("attention params rejected: {e}"));
+        // Constant across layers; the window is not, and is set below.
+        ap.softcap = shape.attn_softcap;
+        // The softmax denominator is head_dim on every family except the
+        // 27B Gemmas, where it is 144 and 168. The artifact carries the
+        // value, so the runtime never assumes it equals head_dim.
+        ap.scale = 1.0 / shape.attn_scalar.max(1.0).sqrt();
 
         let cb = d.command_buffer();
         let e = cb.encoder();
@@ -518,10 +586,32 @@ fn main() {
                 }
             };
         }
+        // Gemma multiplies the embedding by sqrt(d_model) before the
+        // first layer. The flag comes from the artifact.
+        if scale_embeddings {
+            e.set_pipeline(&p_scale_embed);
+            e.set_buffer(0, &x);
+            e.set_bytes(1, &(dm as u32));
+            e.set_bytes(2, &embed_scale);
+            e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+        }
         stage!("embed", x, dm);
 
         for (li, l) in layers.iter().enumerate() {
-            e.set_pipeline(&p_norm);
+            // Gemma 2 alternates windowed and full layers 1:1; Gemma 3
+            // runs five windowed then one full. The last layer of each
+            // period is the full one, so a layer is windowed unless
+            // (li + 1) is a multiple of the period. period 0 -- every
+            // other family -- means full attention everywhere.
+            ap.window = if shape.sliding_period == 0
+                || (li as u32 + 1).is_multiple_of(shape.sliding_period)
+            {
+                0
+            } else {
+                win_override.unwrap_or(shape.window)
+            };
+
+            e.set_pipeline(p_nrm);
             e.set_buffer(0, &x);
             e.set_buffer(1, w);
             e.set_buffer(2, &xn);
@@ -622,21 +712,48 @@ fn main() {
             e.dispatch((dm, 1, 1), (Q4_T, 1, 1));
 
             let one = 1.0f32;
-            e.set_pipeline(&p_accum);
-            e.set_buffer(0, &x);
-            e.set_buffer(1, &proj);
-            e.set_bytes(2, &one);
-            e.set_bytes(3, &(dm as u32));
-            e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+            if sandwich {
+                // Gemma 2/3: norm2 normalises the attention OUTPUT, which
+                // is then added to the residual -- not the residual on the
+                // way in. The MLP input comes from a separate
+                // pre-feedforward norm, so these are two distinct norms
+                // where every other family has one.
+                let off1 = u32::from(norm_offset_one);
+                e.set_pipeline(&p_norm_accum);
+                e.set_buffer(0, &x);
+                e.set_buffer(1, &proj);
+                e.set_buffer(2, w);
+                e.set_bytes(3, &l.norm2);
+                e.set_bytes(4, &(dm as u32));
+                e.set_bytes(5, &eps);
+                e.set_bytes(6, &off1);
+                e.dispatch((1, 1, 1), (256, 1, 1));
 
-            e.set_pipeline(&p_norm);
-            e.set_buffer(0, &x);
-            e.set_buffer(1, w);
-            e.set_buffer(2, &xn);
-            e.set_bytes(3, &l.norm2);
-            e.set_bytes(4, &(dm as u32));
-            e.set_bytes(5, &eps);
-            e.dispatch((1, 1, 1), (256, 1, 1));
+                e.set_pipeline(p_nrm);
+                e.set_buffer(0, &x);
+                e.set_buffer(1, w);
+                e.set_buffer(2, &xn);
+                e.set_bytes(3, &l.pre_ffn);
+                e.set_bytes(4, &(dm as u32));
+                e.set_bytes(5, &eps);
+                e.dispatch((1, 1, 1), (256, 1, 1));
+            } else {
+                e.set_pipeline(&p_accum);
+                e.set_buffer(0, &x);
+                e.set_buffer(1, &proj);
+                e.set_bytes(2, &one);
+                e.set_bytes(3, &(dm as u32));
+                e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+
+                e.set_pipeline(p_nrm);
+                e.set_buffer(0, &x);
+                e.set_buffer(1, w);
+                e.set_buffer(2, &xn);
+                e.set_bytes(3, &l.norm2);
+                e.set_bytes(4, &(dm as u32));
+                e.set_bytes(5, &eps);
+                e.dispatch((1, 1, 1), (256, 1, 1));
+            }
 
             // Routing only where there are experts to route to. A
             // dense model has sel = [0] and selw = [1.0] written once
@@ -680,6 +797,7 @@ fn main() {
                 n_active: na as u32,
                 e_rows: l.gate.rows,
                 d_rows: l.down.rows,
+                gelu: u32::from(dense_gelu),
             };
             e.set_pipeline(&p_gu);
             e.set_buffer(0, w);
@@ -697,22 +815,42 @@ fn main() {
             e.set_bytes(4, &om);
             e.dispatch((dm.div_ceil(2), na, 1), (32, 1, 1));
 
-            e.set_pipeline(&p_rd);
-            let mpr = MoeParams {
-                d_model: dm as u32,
-                ffn_dim: ffn as u32,
-                group_size: group,
-                n_active: na as u32,
-            };
-            e.set_buffer(0, &parts);
-            e.set_buffer(1, &selw);
-            e.set_buffer(2, &x);
-            e.set_bytes(3, &mpr);
-            e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+            if sandwich {
+                // Gemma 2/3 norm the FFN OUTPUT before adding it to the
+                // residual, the same shape as the attention side.
+                // `moe_reduce` sums the partials straight into the
+                // residual, so the norm replaces it here rather than
+                // following it. Reading `parts` without the router
+                // weights is correct because every sandwich-norm family
+                // is dense: one expert, weight 1.0.
+                let off1 = u32::from(norm_offset_one);
+                e.set_pipeline(&p_norm_accum);
+                e.set_buffer(0, &x);
+                e.set_buffer(1, &parts);
+                e.set_buffer(2, w);
+                e.set_bytes(3, &l.post_ffn);
+                e.set_bytes(4, &(dm as u32));
+                e.set_bytes(5, &eps);
+                e.set_bytes(6, &off1);
+                e.dispatch((1, 1, 1), (256, 1, 1));
+            } else {
+                e.set_pipeline(&p_rd);
+                let mpr = MoeParams {
+                    d_model: dm as u32,
+                    ffn_dim: ffn as u32,
+                    group_size: group,
+                    n_active: na as u32,
+                };
+                e.set_buffer(0, &parts);
+                e.set_buffer(1, &selw);
+                e.set_buffer(2, &x);
+                e.set_bytes(3, &mpr);
+                e.dispatch((dm.div_ceil(256), 1, 1), (256, 1, 1));
+            }
             stage!("layer", x, dm);
         }
 
-        e.set_pipeline(&p_norm);
+        e.set_pipeline(p_nrm);
         e.set_buffer(0, &x);
         e.set_buffer(1, w);
         e.set_buffer(2, &xn);
@@ -728,6 +866,17 @@ fn main() {
         e.set_buffer(2, &logits);
         e.set_bytes(3, &ph);
         e.dispatch((vocab, 1, 1), (Q4_T, 1, 1));
+
+        // Gemma 2's final-logit cap. Monotone, so argmax is unaffected,
+        // but applied anyway so a sampler added later reads the
+        // distribution the model was trained to produce.
+        if shape.final_softcap != 0.0 {
+            e.set_pipeline(&p_softcap);
+            e.set_buffer(0, &logits);
+            e.set_bytes(1, &(vocab as u32));
+            e.set_bytes(2, &shape.final_softcap);
+            e.dispatch((vocab.div_ceil(256), 1, 1), (256, 1, 1));
+        }
 
         e.set_pipeline(&p_argmax);
         e.set_buffer(0, &logits);

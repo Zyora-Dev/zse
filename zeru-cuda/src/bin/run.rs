@@ -519,6 +519,12 @@ fn main() {
 
     // Reused per layer so the fetch path allocates nothing.
     let sandwich = h.flags & zeru_format::header::flags::SANDWICH_NORMS != 0;
+    // ZERU_WINDOW shrinks the sliding window so the windowed path can be
+    // exercised in a short run: Gemma 2's real window is 4096, which a
+    // handful of tokens never reaches. Testing only; unset in normal use.
+    let win_override: Option<u32> = std::env::var("ZERU_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok());
     let scale_embeddings =
         h.flags & zeru_format::header::flags::SCALE_EMBEDDINGS != 0;
     // bf16 has 8 exponent and 7 mantissa bits: round-to-nearest-even on
@@ -665,7 +671,7 @@ fn main() {
                 } else if (li as u32 + 1) % shape.sliding_period == 0 {
                     0
                 } else {
-                    shape.window
+                    win_override.unwrap_or(shape.window)
                 };
                 let mut n1 = l.norm1;
                 let fnm = if norm_offset_one { &f_norm1 } else { &f_norm };

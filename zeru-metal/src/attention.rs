@@ -24,6 +24,12 @@ pub const PAGED_ATTENTION_SRC: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
+// Largest head_dim the per-thread accumulators can hold. Llama, Qwen and
+// Mistral are 64 or 128; Gemma 2 is 256. These are stack arrays, so every
+// kernel below checks head_dim against this and returns rather than
+// writing past the end.
+#define ATTN_MAX_HEAD_DIM 256
+
 struct AttnParams {
     uint n_seqs;
     uint n_heads;        // query heads
@@ -32,6 +38,12 @@ struct AttnParams {
     uint page_size;      // KV entries per page
     uint max_pages;      // pages per sequence in the block table
     float scale;         // 1/sqrt(head_dim)
+    // Attend only the last `window` tokens. 0 means full attention, which
+    // is every layer of every model but Gemma 2 and 3.
+    uint window;
+    // tanh cap on the attention logits, applied after the scale and
+    // before the softmax. 0 means no cap. Gemma 2 uses 50.0.
+    float softcap;
 };
 
 // One threadgroup per (sequence, query head).
@@ -58,6 +70,14 @@ kernel void paged_attention(
 
     const uint len = seq_lens[seq];
     if (len == 0) return;
+    // acc[] below is a fixed stack array: a larger head_dim would write
+    // past it and corrupt the frame. Refuse instead.
+    if (p.head_dim > ATTN_MAX_HEAD_DIM) return;
+
+    // A windowed layer attends only the last `window` tokens. Gemma 2
+    // alternates windowed and full layers 1:1; `window == 0` means full
+    // attention, which is every layer of every other model.
+    const uint first = (p.window != 0 && len > p.window) ? (len - p.window) : 0u;
 
     // GQA mapping: contiguous groups of query heads share one KV head.
     const uint group    = p.n_heads / p.n_kv_heads;
@@ -70,12 +90,14 @@ kernel void paged_attention(
     // subset of positions, then the group reduces.
     float m_i = -INFINITY;   // running max
     float l_i = 0.0f;        // running sum of exp
-    // Per-thread accumulator over head_dim. 128 is the common head_dim and
-    // the largest we support without spilling.
-    float acc[128];
+    // Per-thread accumulator over head_dim. 128 is the common head_dim,
+    // but Gemma 2 is 256 -- and this is a stack array, so a head_dim past
+    // the bound corrupts whatever follows rather than failing cleanly.
+    // ATTN_MAX_HEAD_DIM sizes it; the guard above rejects anything larger.
+    float acc[ATTN_MAX_HEAD_DIM];
     for (uint d = 0; d < hd; ++d) acc[d] = 0.0f;
 
-    for (uint pos = tid; pos < len; pos += tcount) {
+    for (uint pos = first + tid; pos < len; pos += tcount) {
         const uint page_idx  = block_table[seq * p.max_pages + pos / p.page_size];
         const uint slot      = pos % p.page_size;
         const uint base      = ((page_idx * p.page_size + slot) * p.n_kv_heads + kv_head) * hd;
@@ -91,6 +113,8 @@ kernel void paged_attention(
             dotv += float4(qv4[d]) * float4(kv4[d]);
         }
         float dot = (dotv.x + dotv.y + dotv.z + dotv.w) * p.scale;
+        // Gemma 2's logit cap, after the scale and before the softmax.
+        if (p.softcap != 0.0f) dot = p.softcap * tanh(dot / p.softcap);
 
         // Online update: rescale the accumulator when the max moves.
         const float m_new = max(m_i, dot);
@@ -133,7 +157,11 @@ kernel void paged_attention(
     const uint MAX_SLOTS = 8;
     threadgroup float sh_m[8];
     threadgroup float sh_l[8];
-    threadgroup float sh_acc[8][128];
+    // Second extent is ATTN_MAX_HEAD_DIM, not 128: the loops below run to
+    // the RUNTIME head_dim, so a 256-dim head (Gemma 2) silently wrote
+    // through one slot and into the next when this was fixed at 128.
+    // At 8 x 256 floats this is 8 KB of the 32 KB threadgroup budget.
+    threadgroup float sh_acc[8][ATTN_MAX_HEAD_DIM];
 
     for (uint s = tid; s < MAX_SLOTS; s += tcount) {
         sh_m[s] = -INFINITY;
@@ -165,7 +193,7 @@ kernel void paged_attention(
     // Thread 0 folds the slots and writes out.
     if (tid == 0) {
         float m_f = -INFINITY, l_f = 0.0f;
-        float out_acc[128];
+        float out_acc[ATTN_MAX_HEAD_DIM];
         for (uint d = 0; d < hd; ++d) out_acc[d] = 0.0f;
 
         for (uint s = 0; s < MAX_SLOTS; ++s) {
@@ -214,6 +242,8 @@ struct AttnSplitParams {
     uint max_pages;
     uint n_chunks;
     float scale;
+    uint window;
+    float softcap;
 };
 
 kernel void paged_attention_split(
@@ -237,9 +267,14 @@ kernel void paged_attention_split(
     const uint tid = tid3.x, tcount = tpg.x;
     const uint len = seq_lens[0];
     const uint hd = p.head_dim;
+    if (hd > ATTN_MAX_HEAD_DIM) return;
 
-    const uint per_chunk = (len + p.n_chunks - 1) / p.n_chunks;
-    const uint start = chunk * per_chunk;
+    // Chunk over the WINDOWED span, not the whole sequence: the chunks
+    // must partition exactly the positions this layer may attend to.
+    const uint first = (p.window != 0 && len > p.window) ? (len - p.window) : 0u;
+    const uint span  = len - first;
+    const uint per_chunk = (span + p.n_chunks - 1) / p.n_chunks;
+    const uint start = first + chunk * per_chunk;
     const uint end   = min(start + per_chunk, len);
     const uint out_base = (head * p.n_chunks + chunk) * hd;
 
@@ -257,7 +292,7 @@ kernel void paged_attention_split(
     device const half* qv = q + head * hd;
 
     float m_i = -INFINITY, l_i = 0.0f;
-    float acc[128];
+    float acc[ATTN_MAX_HEAD_DIM];
     for (uint d = 0; d < hd; ++d) acc[d] = 0.0f;
 
     for (uint pos = start + tid; pos < end; pos += tcount) {
@@ -270,7 +305,9 @@ kernel void paged_attention_split(
         const uint hd4 = hd >> 2;
         float4 dotv = float4(0.0f);
         for (uint d = 0; d < hd4; ++d) dotv += float4(qv4[d]) * float4(kv4[d]);
-        const float dot_s = (dotv.x+dotv.y+dotv.z+dotv.w) * p.scale;
+        const float dot_s0 = (dotv.x+dotv.y+dotv.z+dotv.w) * p.scale;
+        const float dot_s = (p.softcap != 0.0f)
+            ? p.softcap * tanh(dot_s0 / p.softcap) : dot_s0;
 
         const float m_new = max(m_i, dot_s);
         const float corr = exp(m_i - m_new);
@@ -314,7 +351,7 @@ kernel void paged_attention_split(
 
     if (tid == 0) {
         float m_f = -INFINITY, l_f = 0.0f;
-        float out_acc[128];
+        float out_acc[ATTN_MAX_HEAD_DIM];
         for (uint d = 0; d < hd; ++d) out_acc[d] = 0.0f;
         for (uint s = 0; s < SLOTS; ++s) {
             if (sh_m[s] == -INFINITY) continue;
@@ -343,9 +380,10 @@ kernel void attention_merge(
     const uint head = gid.x;
     if (head >= p.n_heads || tid3.x != 0) return;
     const uint hd = p.head_dim;
+    if (hd > ATTN_MAX_HEAD_DIM) return;
 
     float m_f = -INFINITY, l_f = 0.0f;
-    float acc[128];
+    float acc[ATTN_MAX_HEAD_DIM];
     for (uint d = 0; d < hd; ++d) acc[d] = 0.0f;
 
     for (uint c = 0; c < p.n_chunks; ++c) {
@@ -378,6 +416,8 @@ pub struct AttnSplitParams {
     pub max_pages: u32,
     pub n_chunks: u32,
     pub scale: f32,
+    pub window: u32,
+    pub softcap: f32,
 }
 
 impl AttnSplitParams {
@@ -391,9 +431,19 @@ impl AttnSplitParams {
             max_pages: p.max_pages,
             n_chunks,
             scale: p.scale,
+            window: p.window,
+            softcap: p.softcap,
         }
     }
 }
+
+/// Largest `head_dim` the attention kernels accept.
+///
+/// Must equal `ATTN_MAX_HEAD_DIM` in the shader source above: the kernels
+/// size their per-thread accumulators as stack arrays of this length, so a
+/// larger head_dim would write past them. Llama/Qwen/Mistral use 64 or
+/// 128; Gemma 2 uses 256.
+pub const MAX_HEAD_DIM: u32 = 256;
 
 /// Must match `AttnParams` in the shader exactly.
 #[repr(C)]
@@ -406,6 +456,10 @@ pub struct AttnParams {
     pub page_size: u32,
     pub max_pages: u32,
     pub scale: f32,
+    /// Attend only the last `window` tokens. 0 = full attention.
+    pub window: u32,
+    /// tanh cap on the attention logits. 0 = no cap. Gemma 2 uses 50.
+    pub softcap: f32,
 }
 
 /// Threads per threadgroup that measured fastest for this kernel.
@@ -433,6 +487,9 @@ impl AttnParams {
         page_size: u32,
         max_pages: u32,
     ) -> Result<Self, String> {
+        // `window` and `softcap` default to off here and are set per
+        // layer by the caller: on Gemma they vary layer to layer, and
+        // every other family leaves both at zero.
         if n_kv_heads == 0 || n_heads == 0 {
             return Err("head counts must be non-zero".into());
         }
@@ -441,10 +498,10 @@ impl AttnParams {
                 "n_heads {n_heads} must be a multiple of n_kv_heads {n_kv_heads}"
             ));
         }
-        if head_dim == 0 || head_dim > 128 {
+        if head_dim == 0 || head_dim > MAX_HEAD_DIM {
             return Err(format!(
-                "head_dim {head_dim} must be in 1..=128 \
-(the kernel's per-thread accumulator is fixed at 128)"
+                "head_dim {head_dim} must be in 1..={MAX_HEAD_DIM} \
+(the kernel's per-thread accumulator is a fixed-size stack array)"
             ));
         }
         if !head_dim.is_multiple_of(4) {
@@ -464,6 +521,8 @@ loads half4 vectors. Real models use 64/80/128, all divisible by 4."
             page_size,
             max_pages,
             scale: 1.0 / (head_dim as f32).sqrt(),
+            window: 0,
+            softcap: 0.0,
         })
     }
 

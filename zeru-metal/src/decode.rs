@@ -96,6 +96,119 @@ kernel void rmsnorm_off(device const half* x       [[buffer(0)]],
     }
 }
 
+// RMSNorm with the weight read as (1 + w).
+//
+// Gemma stores its norm weights centred on zero and the reference adds
+// one at use; Llama and Qwen store them centred on one. Reading the
+// wrong convention scales every activation by roughly the wrong factor,
+// so the artifact carries NORM_OFFSET_ONE and the host picks the kernel.
+kernel void rmsnorm_off1(device const half* x       [[buffer(0)]],
+                         device const uchar* weights[[buffer(1)]],
+                         device half* out           [[buffer(2)]],
+                         constant ulong& w_off      [[buffer(3)]],
+                         constant uint& d           [[buffer(4)]],
+                         constant float& eps        [[buffer(5)]],
+                         uint3 tid3 [[thread_position_in_threadgroup]],
+                         uint3 tpg  [[threads_per_threadgroup]],
+                         uint lane  [[thread_index_in_simdgroup]],
+                         uint sgid  [[simdgroup_index_in_threadgroup]])
+{
+    device const half* weight = (device const half*)(weights + w_off);
+    const uint tid = tid3.x, n = tpg.x;
+    float sum = 0.0f;
+    for (uint i = tid; i < d; i += n) {
+        const float v = float(x[i]);
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[32];
+    threadgroup float scale_sh;
+    if (lane == 0) partial[sgid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0.0f;
+        const uint nsg = (n + 31) / 32;
+        for (uint i = 0; i < nsg; ++i) total += partial[i];
+        scale_sh = rsqrt(total / float(d) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s = scale_sh;
+    for (uint i = tid; i < d; i += n) {
+        out[i] = half(float(x[i]) * s * (1.0f + float(weight[i])));
+    }
+}
+
+// Normalise `src`, then ADD it into the residual: Gemma's sandwich norms.
+//
+// Llama norms a sub-layer's INPUT on the way in; Gemma 2/3 additionally
+// norms its OUTPUT on the way out, and that output is what gets added to
+// the residual. Both of Gemma's uses -- after attention and after the
+// FFN -- have this shape, so one kernel serves both. `src` is f32
+// because the FFN reduce writes f32 partials.
+kernel void norm_then_accum(device half* residual    [[buffer(0)]],
+                            device const float* src  [[buffer(1)]],
+                            device const uchar* weights [[buffer(2)]],
+                            constant ulong& w_off    [[buffer(3)]],
+                            constant uint& d         [[buffer(4)]],
+                            constant float& eps      [[buffer(5)]],
+                            constant uint& offset_one[[buffer(6)]],
+                            uint3 tid3 [[thread_position_in_threadgroup]],
+                            uint3 tpg  [[threads_per_threadgroup]],
+                            uint lane  [[thread_index_in_simdgroup]],
+                            uint sgid  [[simdgroup_index_in_threadgroup]])
+{
+    device const half* weight = (device const half*)(weights + w_off);
+    const uint tid = tid3.x, n = tpg.x;
+    float sum = 0.0f;
+    for (uint i = tid; i < d; i += n) {
+        const float v = src[i];
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[32];
+    threadgroup float scale_sh;
+    if (lane == 0) partial[sgid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float total = 0.0f;
+        const uint nsg = (n + 31) / 32;
+        for (uint i = 0; i < nsg; ++i) total += partial[i];
+        scale_sh = rsqrt(total / float(d) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sc = scale_sh;
+    for (uint i = tid; i < d; i += n) {
+        const float w = offset_one ? (1.0f + float(weight[i]))
+                                   : float(weight[i]);
+        residual[i] = half(float(residual[i]) + src[i] * sc * w);
+    }
+}
+
+// Scale the embedding by sqrt(d_model), in place.
+//
+// Gemma folds this into the embedding lookup. Kept separate so the
+// shared lookup kernel stays identical for every model.
+kernel void scale_embed(device half* x        [[buffer(0)]],
+                        constant uint& d      [[buffer(1)]],
+                        constant float& mul   [[buffer(2)]],
+                        uint gid [[thread_position_in_grid]])
+{
+    if (gid >= d) return;
+    x[gid] = half(float(x[gid]) * mul);
+}
+
+// Gemma 2's final-logit cap. Monotone, so argmax is unaffected, but
+// applied anyway so a sampler added later reads the distribution the
+// model was actually trained to produce.
+kernel void softcap_logits(device float* logits [[buffer(0)]],
+                           constant uint& n     [[buffer(1)]],
+                           constant float& cap  [[buffer(2)]],
+                           uint gid [[thread_position_in_grid]])
+{
+    if (cap == 0.0f || gid >= n) return;
+    logits[gid] = cap * tanh(logits[gid] / cap);
+}
+
 // Router: softmax over ALL experts, then top-k of the probabilities.
 //
 // Two details verified against mlx_lm/models/olmoe.py:

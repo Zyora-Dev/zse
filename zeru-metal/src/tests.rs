@@ -421,9 +421,16 @@ fn attention_params_validate() {
         "32 % 5 != 0"
     );
     assert!(AttnParams::new(1, 32, 4, 0, 16, 8).is_err(), "head_dim 0");
+    // 256 is Gemma 2's head_dim and the largest the kernels' fixed-size
+    // accumulators hold; anything past MAX_HEAD_DIM must be refused
+    // rather than silently writing past the end of a stack array.
     assert!(
-        AttnParams::new(1, 32, 4, 256, 16, 8).is_err(),
-        "head_dim > 128"
+        AttnParams::new(1, 32, 4, crate::attention::MAX_HEAD_DIM, 16, 8).is_ok(),
+        "head_dim == MAX_HEAD_DIM is Gemma 2 and must be accepted"
+    );
+    assert!(
+        AttnParams::new(1, 32, 4, crate::attention::MAX_HEAD_DIM + 4, 16, 8).is_err(),
+        "head_dim past MAX_HEAD_DIM"
     );
     assert!(AttnParams::new(1, 32, 4, 128, 0, 8).is_err(), "page_size 0");
     let p = AttnParams::new(1, 32, 4, 128, 16, 8).unwrap();

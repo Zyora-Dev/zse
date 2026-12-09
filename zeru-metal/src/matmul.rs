@@ -1015,7 +1015,26 @@ struct OffMoe {
     uint d_model, ffn_dim, group_size, n_active;
     uint e_rows;   // rows per expert in gate/up (= ffn_dim)
     uint d_rows;   // rows per expert in down   (= d_model)
+    // 1 for GeLU, 0 for SiLU. Gemma uses GeLU where Llama and Qwen use
+    // SiLU; the compiler reads which from the checkpoint and the
+    // artifact carries it, so the runtime never has to know the family.
+    uint gelu;
 };
+
+// The reference uses the TANH approximation, not exact erf-GeLU.
+// Substituting one for the other shifts every FFN output slightly and
+// the error compounds over layers -- which is a model that reads as
+// subtly worse rather than broken.
+inline float ffn_act(float v, uint gelu)
+{
+    if (gelu) {
+        // 0.7978845608 = sqrt(2/pi)
+        const float c = 0.7978845608028654f;
+        const float inner = c * (v + 0.044715f * v * v * v);
+        return 0.5f * v * (1.0f + tanh(inner));
+    }
+    return v / (1.0f + exp(-v));
+}
 
 inline float q4_dot8_off(uint word, device const half* xp, float s, float b)
 {
@@ -1088,7 +1107,7 @@ kernel void moe_gate_up_off(
         const uint nsg = (tcount + 31) / 32;
         float tg = 0.0f, tu = 0.0f;
         for (uint i = 0; i < nsg; ++i) { tg += gs_sh[i]; tu += us_sh[i]; }
-        acts[slot * p.ffn_dim + row] = half((tg / (1.0f + exp(-tg))) * tu);
+        acts[slot * p.ffn_dim + row] = half(ffn_act(tg, p.gelu) * tu);
     }
 }
 
