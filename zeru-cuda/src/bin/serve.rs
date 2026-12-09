@@ -741,27 +741,58 @@ fn main() {
         // token per pass through the ordinary decode path. With one
         // request in flight -- the case that matters for
         // time-to-first-token -- slot 0 is where it is.
-        let prefill = sched
-            .seqs()
-            .first()
-            .filter(|q| q.prefilling() && q.finished.is_none())
-            .map(|_| ())
-            .and_then(|_| sched.take_prefill(b));
-        let nb_run = if let Some((id, toks, base)) = &prefill {
+        // Every sequence with prompt left shares the pass, packed end
+        // to end.
+        //
+        // One sequence per pass -- what take_prefill alone gives -- is
+        // the fastest path to first token with a single request, and
+        // badly wrong at width: admitting 32 costs 32 passes with 31 of
+        // 32 slots idle. Measured on a 7B at batch 32 as a ~184 ms
+        // stall and about 63% of throughput, against a tail ratio of
+        // 1.01 at batch 8 where the waste is small.
+        //
+        // ZERU_SOLO_PREFILL restores the old behaviour for comparison.
+        let solo = std::env::var("ZERU_SOLO_PREFILL").is_ok();
+        // Cap per sequence so one long prompt cannot take the pass
+        // while the others wait behind it.
+        let per_seq = if solo { b } else { b.div_ceil(2).max(1) };
+        let chunks: Vec<(u64, Vec<u32>, u32, usize)> = if solo {
+            sched
+                .seqs()
+                .first()
+                .filter(|q| q.prefilling() && q.finished.is_none())
+                .map(|_| ())
+                .and_then(|_| sched.take_prefill(b))
+                .map(|(id, toks, base)| vec![(id, toks, base, 0usize)])
+                .unwrap_or_default()
+        } else {
+            sched.take_prefill_batch(b, per_seq)
+        };
+        let prefill = if chunks.is_empty() { None } else { Some(()) };
+        let nb_run = if prefill.is_some() {
             let pps = pages_per_seq as usize;
-            let i = sched.seqs().iter().position(|q| q.id == *id).expect("live");
             let all = sched.block_tables(pps);
-            let row = all[i * pps..][..pps].to_vec();
 
             let mut t = vec![0u32; b];
             let mut ln = vec![1u32; b];
             let mut ps = vec![0u32; b];
             let mut tb = vec![0u32; b * pps];
-            for (k, tok) in toks.iter().enumerate() {
-                t[k] = *tok;
-                ps[k] = base + k as u32;
-                ln[k] = base + 1 + k as u32;
-                tb[k * pps..][..pps].copy_from_slice(&row);
+            let mut used = 0usize;
+            for (id, toks, base, off) in chunks.iter() {
+                // Each chunk carries its OWN sequence's page table: the
+                // slots in one pass no longer belong to one sequence,
+                // so a shared row would write every sequence's KV into
+                // the first one's pages.
+                let i = sched.seqs().iter().position(|q| q.id == *id).expect("live");
+                let row = &all[i * pps..][..pps];
+                for (k, tok) in toks.iter().enumerate() {
+                    let slot = off + k;
+                    t[slot] = *tok;
+                    ps[slot] = base + k as u32;
+                    ln[slot] = base + 1 + k as u32;
+                    tb[slot * pps..][..pps].copy_from_slice(row);
+                }
+                used = used.max(off + toks.len());
             }
             d.copy_in(&d_tokens, &t).unwrap();
             d.copy_in(&d_lens, &ln).unwrap();
@@ -769,13 +800,13 @@ fn main() {
             d.copy_in(&d_tables, &tb).unwrap();
             if trace_layers {
                 eprintln!(
-                    "    PREFILL id={id} base={base} n={} pages={:?} row={:?}",
-                    toks.len(),
-                    sched.seqs().iter().find(|q| q.id == *id).map(|q| q.pages.clone()),
-                    &row[..4.min(row.len())]
+                    "    PREFILL {} seqs, {} slots: {:?}",
+                    chunks.len(),
+                    used,
+                    chunks.iter().map(|(i, t, b, o)| (i, t.len(), b, o)).collect::<Vec<_>>()
                 );
             }
-            toks.len() as u32
+            used as u32
         } else {
             d.copy_in(&d_tokens, &sched.tokens()).unwrap();
             // +1: the token written this step is part of its own context.
@@ -1330,19 +1361,25 @@ fn main() {
         // A prefill pass belongs to one sequence and yields one useful
         // number: the prediction from its LAST slot, which follows the
         // whole prompt written so far.
-        if let Some((id, toks, _)) = &prefill {
-            let sampled: Vec<u32> = out_tok.download(toks.len()).unwrap();
-            let next = *sampled.last().expect("a pass has at least one slot");
-            let done = sched.finish_prefill(*id, toks.len() as u32, next);
-            if done {
-                // The prompt is resident, so that prediction is the
-                // first real output token.
-                live.entry(*id).or_default().push(next);
-                if let Some(tx) = reply.get(id) {
-                    let _ = tx.send(zeru_cuda::http::Event::Token(next));
-                }
-                if stop_at.get(id).map(|v| v.contains(&next)).unwrap_or(false) {
-                    sched.stop(*id);
+        if prefill.is_some() {
+            // One download for the whole pass. Each sequence's useful
+            // prediction is the one from the LAST slot it occupied,
+            // which follows all of its prompt written so far.
+            let sampled: Vec<u32> = out_tok.download(nb_run as usize).unwrap();
+            for (id, toks, _, off) in chunks.iter() {
+                let last = off + toks.len() - 1;
+                let next = sampled[last];
+                let done = sched.finish_prefill(*id, toks.len() as u32, next);
+                if done {
+                    // The prompt is resident, so that prediction is the
+                    // first real output token.
+                    live.entry(*id).or_default().push(next);
+                    if let Some(tx) = reply.get(id) {
+                        let _ = tx.send(zeru_cuda::http::Event::Token(next));
+                    }
+                    if stop_at.get(id).map(|v| v.contains(&next)).unwrap_or(false) {
+                        sched.stop(*id);
+                    }
                 }
             }
             for (rid, _why) in sched.retire() {

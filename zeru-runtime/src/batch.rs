@@ -231,6 +231,56 @@ impl Batch {
         Some((s.id, toks, s.len))
     }
 
+    /// Every sequence that still has prompt to write, each with the
+    /// chunk it would take, packed to fill ONE pass of `width` slots.
+    ///
+    /// `take_prefill` hands the whole pass to a single sequence. That is
+    /// right when one request is in flight -- it is the fastest path to
+    /// first token -- and badly wrong at width: admitting 32 sequences
+    /// costs 32 passes with 31 of 32 slots idle, measured as a ~184 ms
+    /// stall and about 63% of throughput at batch 32 on a 7B model.
+    /// Batch 8 showed no such tail, which is the control.
+    ///
+    /// Each entry is `(id, tokens, first_position, slot_offset)`: the
+    /// caller writes `tokens[k]` of that sequence at slot
+    /// `slot_offset + k`, position `first_position + k`, against that
+    /// sequence's own block table row.
+    ///
+    /// Sequences are taken in order and each is given at most
+    /// `per_seq` slots, so one long prompt cannot starve the rest.
+    pub fn take_prefill_batch(
+        &self,
+        width: usize,
+        per_seq: usize,
+    ) -> Vec<(u64, Vec<u32>, u32, usize)> {
+        let mut out = Vec::new();
+        let mut used = 0usize;
+        if width == 0 || per_seq == 0 {
+            return out;
+        }
+        for s in self.seqs.iter() {
+            if used >= width {
+                break;
+            }
+            if !s.prefilling() || s.finished.is_some() {
+                continue;
+            }
+            // next_token plus as much pending as fits, bounded by the
+            // per-sequence cap and by what is left in the pass.
+            let room = (width - used).min(per_seq);
+            if room == 0 {
+                break;
+            }
+            let mut toks = vec![s.next_token];
+            let take = s.pending.len().min(room.saturating_sub(1));
+            toks.extend_from_slice(&s.pending[..take]);
+            let n = toks.len();
+            out.push((s.id, toks, s.len, used));
+            used += n;
+        }
+        out
+    }
+
     /// Record a finished prefill pass.
     ///
     /// `wrote` positions are now resident. `sampled` is the prediction
@@ -371,6 +421,61 @@ mod tests {
 
     fn never_stop(_: u32) -> bool {
         false
+    }
+
+    /// Several sequences share one prefill pass, packed end to end.
+    ///
+    /// The bug this guards: `take_prefill` gives the whole pass to one
+    /// sequence, so admitting N costs N passes with N-1 slots idle.
+    #[test]
+    fn prefill_batch_packs_several_sequences() {
+        let mut b = Batch::new(64, 16, 8);
+        for _ in 0..3 {
+            b.admit_prompt(&[1, 2, 3], 0, 64).unwrap();
+        }
+        let got = b.take_prefill_batch(8, 3);
+        assert_eq!(got.len(), 3, "all three should share the pass");
+
+        // Slot offsets must tile the pass with no gap and no overlap:
+        // two sequences writing the same slot would mix their KV.
+        let mut expect = 0usize;
+        for (_, toks, pos, off) in &got {
+            assert_eq!(*off, expect, "slots must be contiguous");
+            assert_eq!(*pos, 0, "a fresh sequence starts at position 0");
+            expect += toks.len();
+        }
+        assert!(expect <= 8, "must not exceed the pass width");
+    }
+
+    /// One long prompt cannot take the whole pass when others wait.
+    #[test]
+    fn prefill_batch_caps_each_sequence() {
+        let mut b = Batch::new(64, 16, 8);
+        b.admit_prompt(&(1..=20).collect::<Vec<u32>>(), 0, 64).unwrap();
+        b.admit_prompt(&[7, 8], 0, 64).unwrap();
+        let got = b.take_prefill_batch(8, 4);
+        assert_eq!(got.len(), 2, "the short prompt must still get a slot");
+        assert_eq!(got[0].1.len(), 4, "the long prompt is capped at per_seq");
+    }
+
+    /// A decoding sequence has nothing to prefill and must not appear.
+    #[test]
+    fn prefill_batch_skips_decoding_sequences() {
+        let mut b = Batch::new(64, 16, 8);
+        let id = b.admit_prompt(&[1], 0, 64).unwrap();
+        // One token of prompt: admitting it leaves `pending` empty, so
+        // the sequence is already decoding.
+        assert!(b.take_prefill_batch(8, 4).is_empty());
+        let _ = id;
+    }
+
+    /// Width zero yields nothing rather than panicking.
+    #[test]
+    fn prefill_batch_handles_zero_width() {
+        let mut b = Batch::new(64, 16, 8);
+        b.admit_prompt(&[1, 2, 3], 0, 64).unwrap();
+        assert!(b.take_prefill_batch(0, 4).is_empty());
+        assert!(b.take_prefill_batch(8, 0).is_empty());
     }
 
     #[test]
