@@ -6511,3 +6511,63 @@ the captured output and has not reproduced.
 Recording it rather than dropping it. A test that fails once and then
 passes is either contention or a real race, and "I could not reproduce
 it" is the honest state, not "152 tests pass".
+
+---
+
+## Head-to-head against vLLM 0.35.0 (2026-12-09)
+
+A100 80GB PCIe, CUDA 12.0. Both engines int4, serialised on an idle GPU,
+aggregate tok/s, best of 2 after a warm-up.
+
+### Qwen2.5-0.5B -- vLLM with enforce_eager (CUDA graphs OFF)
+
+  batch      zeru      vllm
+      1     446.8      35.6
+      8    1587.9     282.6
+     32    2684.7    1105.9
+
+### Mistral-7B-v0.3 -- vLLM with CUDA graphs ON
+
+  batch      zeru      vllm
+      1     116.4     215.9
+      8     178.3    1629.9
+     32     245.8    4937.2
+
+We lose at 7B and the gap widens with batch. From batch 1 to 32 vLLM
+gains 22.9x; we gain 2.1x. The finding is not that we are slower -- it
+is that our batching barely scales at 7B. We are not keeping the GPU fed.
+
+The 0.5B table flatters us twice over: enforce_eager cripples vLLM, and
+at 0.5B per-step overhead dominates, which is the regime our design is
+built for. Neither holds at scale.
+
+### What does hold, at any size
+
+  cold start   0.26s vs 17.7s          68x
+  install      1.2 MB vs 9,596 MB   7,997x
+  packages     0 vs 201
+
+Both architectural: ahead-of-time compilation and no dependencies. No
+amount of vLLM tuning changes either.
+
+### Correctness, both int4, both sizes
+
+  0.5B  zeru " Paris, and the capital of the United States is"
+        vllm " Paris. The capital of the United States is Washington"
+  7B    zeru "Paris"
+        vllm " Paris, but the capital of the French Republic is"
+
+### Method notes, learned the hard way
+
+Four claims were made and withdrawn during this benchmark, every one a
+measurement error rather than an engine fault:
+
+  - "our output is wrong"      compared our int4 against vLLM's bf16
+  - "throughput inverts"       read per-user tok/s as aggregate
+  - "21x slower than vLLM"     both of the above at once
+  - a 7B run discarded         nvidia-smi showed two processes at 100%
+
+Rules the harness now enforces: every row states both engines'
+precision; a crash prints FAILED rather than a time; the idle gate asks
+nvidia-smi rather than pgrep, which matched the script's own command
+line and deadlocked the run at 0% GPU.
