@@ -367,6 +367,13 @@ fn main() {
     let f_merge = moff.function("attention_merge_batch").unwrap();
     let f_gu = moff.function("moe_gate_up_batch").unwrap();
     let f_dn = moff.function("moe_down_batch").unwrap();
+    // Tiled FFN: one weight load serves FFN_TILE sequences instead of
+    // one. Only valid when every sequence in a tile picked the same
+    // expert, which a dense model always satisfies (n_active == 1,
+    // expert 0). An MoE batch takes the per-sequence kernels above.
+    let f_gu_tile = moff.function("moe_gate_up_tile").unwrap();
+    let f_dn_tile = moff.function("moe_down_tile").unwrap();
+    const FFN_TILE: u32 = 16;
     let f_rd = moff.function("moe_reduce_batch").unwrap();
     let f_norm_accum = moff.function("norm_then_accum_batch").unwrap();
     let f_scale_embed = moff.function("scale_embed_batch").unwrap();
@@ -1211,6 +1218,33 @@ fn main() {
 
                 let mut om = l.moe;
                 let mut gelu = dense_gelu as i32;
+                // A dense model's whole batch shares one expert, so a
+                // tile can read each weight word once and accumulate it
+                // against every sequence in the tile. The per-sequence
+                // kernels re-read the lot per sequence: 2.8 GB of
+                // weights times 32 is 90 GB a step on a 7B, which is
+                // the bandwidth wall under a measured 183 ms p50 and
+                // the reason batch 1 -> 32 gained 1.4x where vLLM
+                // gained 22x.
+                //
+                // ZERU_NO_FFN_TILE falls back for comparison.
+                let tiled = is_dense
+                    && nb > 1
+                    && std::env::var("ZERU_NO_FFN_TILE").is_err();
+                if tiled {
+                    f_gu_tile.launch(
+                        (ffn as u32, ktop, nb.div_ceil(FFN_TILE)), (64, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(), xn.ptr_arg(), sel.ptr_arg(),
+                        acts.ptr_arg(), arg(&mut om), arg(&mut gelu), arg(&mut nb),
+                    ])
+                    .unwrap();
+                    f_dn_tile.launch(
+                        (dm as u32, ktop, nb.div_ceil(FFN_TILE)), (64, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(), acts.ptr_arg(), sel.ptr_arg(),
+                        parts.ptr_arg(), arg(&mut om), arg(&mut nb),
+                    ])
+                    .unwrap();
+                } else {
                 f_gu.launch((ffn as u32, ktop, nb), (64, 1, 1), 0, &mut [
                     art.weights().ptr_arg(), xn.ptr_arg(), sel.ptr_arg(),
                     acts.ptr_arg(), arg(&mut om), arg(&mut gelu), arg(&mut nb),
@@ -1221,6 +1255,7 @@ fn main() {
                     parts.ptr_arg(), arg(&mut om), arg(&mut nb),
                 ])
                 .unwrap();
+                }
                 if sandwich {
                     // Gemma norms the FFN OUTPUT before adding it to
                     // the residual, the same shape as the attention

@@ -762,6 +762,102 @@ extern "C" __global__ void attention_merge_fast(
 // read is NOT shared across sequences unless they happen to pick the
 // same expert, which is why batching helps MoE less than it helps a
 // dense model.
+// Gate+up over a TILE of sequences, reading each weight word once.
+//
+// moe_gate_up_batch below takes one sequence per block (blockIdx.z), so
+// every sequence re-reads and re-dequantises the same weight row. On a
+// dense 7B at batch 32 that is 2.8 GB of weights read 32 times -- 90 GB
+// per step against an A100's ~2 TB/s, which is the 45 ms floor under a
+// measured 183 ms p50, and the whole reason throughput was flat in the
+// batch dimension (batch 1 -> 32 gained 1.4x where vLLM gained 22x).
+//
+// This is the same trick q4_gemm_batch_h already uses on the attention
+// projections: load the word once, dequantise once, and accumulate it
+// against FFN_TILE sequences' activations. The weight traffic becomes
+// independent of the tile width, so the batch dimension costs
+// arithmetic rather than bandwidth.
+#define FFN_TILE 16
+
+extern "C" __global__ void moe_gate_up_tile(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    const unsigned int* __restrict__ sel,
+    __half* __restrict__ acts,
+    OffMoe p,
+    int gelu,
+    unsigned int batch)
+{
+    const unsigned int row  = blockIdx.x;
+    const unsigned int slot = blockIdx.y;
+    const unsigned int base = blockIdx.z * FFN_TILE;
+    if (row >= p.ffn_dim || slot >= p.n_active || base >= batch) return;
+    const unsigned int n = min((unsigned int)FFN_TILE, batch - base);
+
+    // The tile shares one weight row only when every sequence in it
+    // picked the same expert. A dense model has n_active == 1 and
+    // expert 0 for all, which is the case this kernel is for; an MoE
+    // batch whose experts differ falls back to the per-sequence kernel
+    // on the host side.
+    const unsigned int expert = sel[(size_t)base * p.n_active + slot];
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.d_model >> 3;
+    const unsigned int groups_per_row = p.d_model / p.group_size;
+    const unsigned int words_per_group = p.group_size >> 3;
+
+    const size_t wrow = (size_t)expert * p.e_rows + row;
+    const unsigned int* wg =
+        reinterpret_cast<const unsigned int*>(weights + p.gw) + wrow*words_per_row;
+    const unsigned int* wu =
+        reinterpret_cast<const unsigned int*>(weights + p.uw) + wrow*words_per_row;
+    const __half* sg = reinterpret_cast<const __half*>(weights + p.gs) + wrow*groups_per_row;
+    const __half* bg = reinterpret_cast<const __half*>(weights + p.gb) + wrow*groups_per_row;
+    const __half* su = reinterpret_cast<const __half*>(weights + p.us) + wrow*groups_per_row;
+    const __half* bu = reinterpret_cast<const __half*>(weights + p.ub) + wrow*groups_per_row;
+
+    float acc_g[FFN_TILE], acc_u[FFN_TILE];
+    #pragma unroll
+    for (int j = 0; j < FFN_TILE; ++j) { acc_g[j] = 0.0f; acc_u[j] = 0.0f; }
+
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        // ONE load and one dequantise, reused across the tile.
+        const unsigned int gw_ = wg[v];
+        const unsigned int uw_ = wu[v];
+        const float sgv = __half2float(sg[g]), bgv = __half2float(bg[g]);
+        const float suv = __half2float(su[g]), buv = __half2float(bu[g]);
+        for (unsigned int j = 0; j < n; ++j) {
+            const __half* xp = x + (size_t)(base + j) * p.d_model + (v << 3);
+            acc_g[j] += q4_dot8_off(gw_, xp, sgv, bgv);
+            acc_u[j] += q4_dot8_off(uw_, xp, suv, buv);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        #pragma unroll
+        for (int j = 0; j < FFN_TILE; ++j) {
+            acc_g[j] += __shfl_down_sync(0xffffffff, acc_g[j], off);
+            acc_u[j] += __shfl_down_sync(0xffffffff, acc_u[j], off);
+        }
+    }
+    __shared__ float gs_sh[32][FFN_TILE], us_sh[32][FFN_TILE];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < FFN_TILE; ++j) { gs_sh[warp][j] = acc_g[j]; us_sh[warp][j] = acc_u[j]; }
+    }
+    __syncthreads();
+    if (tid < n) {
+        const unsigned int j = tid;
+        float tg = 0.0f, tu = 0.0f;
+        const unsigned int nw = (tcount + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) { tg += gs_sh[i][j]; tu += us_sh[i][j]; }
+        acts[((size_t)(base + j) * p.n_active + slot) * p.ffn_dim + row] =
+            __float2half(ffn_act(tg, gelu) * tu);
+    }
+}
+
 extern "C" __global__ void moe_gate_up_batch(
     const unsigned char* __restrict__ weights,
     const __half* __restrict__ x,
@@ -820,6 +916,72 @@ extern "C" __global__ void moe_gate_up_batch(
 
 // MoE down projection across a batch, two rows per block as the
 // single-sequence version does.
+// Down-projection over a TILE of sequences, same reason as
+// moe_gate_up_tile: one weight load serves the whole tile instead of
+// one sequence. One row per block here rather than two, because the
+// per-sequence accumulators already cost registers.
+extern "C" __global__ void moe_down_tile(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ acts,
+    const unsigned int* __restrict__ sel,
+    float* __restrict__ partials,
+    OffMoe p,
+    unsigned int batch)
+{
+    const unsigned int row  = blockIdx.x;
+    const unsigned int slot = blockIdx.y;
+    const unsigned int base = blockIdx.z * FFN_TILE;
+    if (row >= p.d_model || slot >= p.n_active || base >= batch) return;
+    const unsigned int n = min((unsigned int)FFN_TILE, batch - base);
+
+    const unsigned int expert = sel[(size_t)base * p.n_active + slot];
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.ffn_dim >> 3;
+    const unsigned int groups_per_row = p.ffn_dim / p.group_size;
+    const unsigned int words_per_group = p.group_size >> 3;
+
+    const size_t wrow = (size_t)expert * p.d_rows + row;
+    const unsigned int* wd =
+        reinterpret_cast<const unsigned int*>(weights + p.dw) + wrow*words_per_row;
+    const __half* sd = reinterpret_cast<const __half*>(weights + p.ds) + wrow*groups_per_row;
+    const __half* bd = reinterpret_cast<const __half*>(weights + p.db) + wrow*groups_per_row;
+
+    float acc[FFN_TILE];
+    #pragma unroll
+    for (int j = 0; j < FFN_TILE; ++j) acc[j] = 0.0f;
+
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        const unsigned int w_ = wd[v];
+        const float sv = __half2float(sd[g]), bv = __half2float(bd[g]);
+        for (unsigned int j = 0; j < n; ++j) {
+            const __half* a = acts + ((size_t)(base + j) * p.n_active + slot) * p.ffn_dim;
+            acc[j] += q4_dot8_off(w_, a + (v << 3), sv, bv);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        #pragma unroll
+        for (int j = 0; j < FFN_TILE; ++j)
+            acc[j] += __shfl_down_sync(0xffffffff, acc[j], off);
+    }
+    __shared__ float sh[32][FFN_TILE];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < FFN_TILE; ++j) sh[warp][j] = acc[j];
+    }
+    __syncthreads();
+    if (tid < n) {
+        const unsigned int j = tid;
+        float t = 0.0f;
+        const unsigned int nw = (tcount + 31) >> 5;
+        for (unsigned int i = 0; i < nw; ++i) t += sh[i][j];
+        partials[((size_t)(base + j) * p.n_active + slot) * p.d_model + row] = t;
+    }
+}
+
 extern "C" __global__ void moe_down_batch(
     const unsigned char* __restrict__ weights,
     const __half* __restrict__ acts,
