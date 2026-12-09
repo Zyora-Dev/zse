@@ -1154,7 +1154,7 @@ MLX cannot do this -- it loads the whole model or fails.
 
 # CUDA backend: first contact (2026-12-06)
 
-Hardware: Azure `vasanth`, 2x A100 80GB PCIe, driver 580.178.04, CUDA 12.0.
+Hardware: Azure, 2x A100 80GB PCIe, driver 580.178.04, CUDA 12.0.
 Both GPUs idle; two of the owner's processes were running (a `tp_nccl.py`
 and a `llama-server`) and were left alone.
 

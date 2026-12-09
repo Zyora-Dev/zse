@@ -18,3 +18,7 @@ trace-capture/.venv/
 .DS_Store
 __pycache__/
 *.pyc
+
+# Downloaded checkpoints. `zeru get` puts them in model-*/ and they are
+# someone else's to distribute, tokenizer included.
+model-*/
