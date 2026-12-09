@@ -95,6 +95,37 @@ register layout, so no permutation is needed yet.
 Risk: shared-memory pressure limits occupancy. Mitigation: tile K, which
 is what the staging is for.
 
+### Stage 1 RESULT — stop condition hit (measured)
+
+Built, measured, and it does not pay. Two geometries:
+
+| | TFLOPS | correctness |
+|---|---:|---|
+| 16x16 tile, dequantise per k-step | 3.52 | half the output zero |
+| WKTILE=64, batch in 2 tiles of 16 | 3.05 | max rel diff 0.0010, correct |
+| (FMA kernel it would replace) | 2.26 | — |
+| (plain fp16 WMMA, same shape) | 12.29 | — |
+
+Deeper K tiling made it SLOWER, which kills the "amortise the unpack"
+theory: if dequantise frequency were the problem, reusing each slab
+over four mma.sync instead of one would have helped.
+
+The 4x gap to plain fp16 WMMA is the dequantise PATH, not its
+frequency. Per weight: a strided global read of the packed word, shift
+and mask, two f16->f32 converts for scale and bias, an fma, an
+f32->f16 convert, a shared-memory store. Eight operations to produce
+one half that the tensor core eats in a fraction of a cycle.
+
+Marlin avoids all of it: bit tricks that emit f16 pairs straight from
+the packed word (mask, OR with a magic exponent, subtract), written to
+REGISTERS in fragment order rather than through shared memory. The
+offline permutation is what makes the register write possible.
+
+**So stage 2 is not an optimisation of stage 1 -- it is where the win
+lives.** Stage 1 alone is 35% over FMA, under the 8 TFLOPS gate, and
+not worth shipping. The kernel stays in the tree unwired, behind no
+flag, as the starting point for stage 2.
+
 ### Stage 2 — offline permutation, raw mma.sync (1 week)
 
 Replace WMMA with the raw instruction and remove the shuffles by

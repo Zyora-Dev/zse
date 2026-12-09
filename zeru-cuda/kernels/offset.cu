@@ -1348,6 +1348,134 @@ extern "C" __global__ void q4_matvec_batch_h(
 // on the batch fitting.
 #define GEMM_MAXN 16
 
+// int4 GEMM on TENSOR CORES.
+//
+// The CUDA cores this engine uses peak at 19.5 TFLOPS on an A100. The
+// tensor cores on the same chip run mma.sync at a measured 261. At
+// batch 32 a Mistral-7B FFN matmul reads 29.4 MB of int4 weights, so at
+// the measured 1935 GB/s bandwidth allows 248 TFLOPS -- compute and
+// memory meet at ~250 and neither idles. That balance is why int4 and
+// tensor cores belong together: the same matmul in fp16 caps at 62.
+//
+// THE TILE SHAPE IS THE WHOLE DESIGN. A first version dequantised a
+// 16x16 weight tile every k-step and measured 3.52 TFLOPS -- barely
+// above the 2.26 of the FMA kernel it replaced, and far below the
+// 12.29 a plain fp16 WMMA kernel reaches on the same shape. The matmul
+// was never the bottleneck: unpacking 256 nibbles through shared memory
+// to feed 4096 FLOP of tensor-core work leaves the tensor core idle
+// most of the time, and each dequantised weight was reused only 16
+// times.
+//
+// So the tile is wide enough in N to cover the whole batch at once, and
+// deep enough in K that one dequantise feeds several mma.sync calls.
+// That is what "reuse across the batch" actually means, and it is the
+// property Marlin is built around.
+#include <mma.h>
+#define WM 16                 // rows of weights per warp tile
+#define WN 16                 // batch columns per tile
+#define WK 16                 // k per mma.sync
+#define WKTILE 64             // k dequantised at once: 4 mma.sync per unpack
+#define WMMA_WARPS 4
+
+extern "C" __global__ void q4_gemm_wmma(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    OffQ4 p,
+    unsigned int batch,
+    unsigned int x_stride,
+    unsigned int out_stride)
+{
+#if __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    const unsigned int warp = threadIdx.x / 32;
+    const unsigned int lane = threadIdx.x % 32;
+    const unsigned int row0 = (blockIdx.x * WMMA_WARPS + warp) * WM;
+    if (row0 >= p.rows) return;
+
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+
+    const unsigned int* wr =
+        reinterpret_cast<const unsigned int*>(weights + p.w);
+    const __half* scb = reinterpret_cast<const __half*>(weights + p.s);
+    const __half* bib = reinterpret_cast<const __half*>(weights + p.b);
+
+    // One WKTILE-deep slab of dequantised weights per warp, reused by
+    // every mma.sync over that slab and by every batch tile.
+    __shared__ __half Wt[WMMA_WARPS][WM * WKTILE];
+    __shared__ __half Xt[WMMA_WARPS][WN * WKTILE];
+
+    // The batch is covered in ceil(batch/WN) tiles; each keeps its own
+    // accumulator so the k loop runs once for all of them.
+    const unsigned int ntile = (batch + WN - 1) / WN;
+    wmma::fragment<wmma::accumulator, WM, WN, WK, float> acc[2];
+    for (unsigned int t = 0; t < 2; ++t) wmma::fill_fragment(acc[t], 0.0f);
+
+    for (unsigned int k0 = 0; k0 < p.cols; k0 += WKTILE) {
+        // --- dequantise WM x WKTILE once ---
+        for (unsigned int i = lane; i < WM * WKTILE; i += 32) {
+            const unsigned int r = i / WKTILE, kk = i % WKTILE;
+            const unsigned int row = row0 + r, kidx = k0 + kk;
+            __half v = __float2half(0.0f);
+            if (row < p.rows && kidx < p.cols) {
+                const unsigned int word = wr[(size_t)row * words_per_row + (kidx >> 3)];
+                const unsigned int nib = (word >> (4 * (kidx & 7))) & 0xF;
+                const unsigned int g = (kidx >> 3) / words_per_group;
+                const size_t gi = (size_t)row * groups_per_row + g;
+                v = __float2half((float)nib * __half2float(scb[gi])
+                                 + __half2float(bib[gi]));
+            }
+            Wt[warp][i] = v;
+        }
+
+        for (unsigned int t = 0; t < ntile && t < 2; ++t) {
+            // --- stage this batch tile's activations, col_major ---
+            for (unsigned int i = lane; i < WN * WKTILE; i += 32) {
+                const unsigned int j = i / WKTILE, kk = i % WKTILE;
+                const unsigned int col = t * WN + j, kidx = k0 + kk;
+                __half v = __float2half(0.0f);
+                if (col < batch && kidx < p.cols)
+                    v = x[(size_t)col * x_stride + kidx];
+                Xt[warp][j * WKTILE + kk] = v;
+            }
+            __syncwarp();
+            // --- several mma.sync over the SAME dequantised slab ---
+            for (unsigned int kk = 0; kk < WKTILE; kk += WK) {
+                wmma::fragment<wmma::matrix_a, WM, WN, WK, __half, wmma::row_major> fw;
+                wmma::fragment<wmma::matrix_b, WM, WN, WK, __half, wmma::col_major> fx;
+                wmma::load_matrix_sync(fw, Wt[warp] + kk, WKTILE);
+                wmma::load_matrix_sync(fx, Xt[warp] + kk, WKTILE);
+                wmma::mma_sync(acc[t], fw, fx, acc[t]);
+            }
+            __syncwarp();
+        }
+    }
+
+    __shared__ float Ct[WMMA_WARPS][WM * WN];
+    for (unsigned int t = 0; t < ntile && t < 2; ++t) {
+        wmma::store_matrix_sync(Ct[warp], acc[t], WN, wmma::mem_row_major);
+        __syncwarp();
+        for (unsigned int i = lane; i < WM * WN; i += 32) {
+            const unsigned int r = i / WN, j = i % WN;
+            const unsigned int row = row0 + r, col = t * WN + j;
+            if (row >= p.rows || col >= batch) continue;
+            float v = Ct[warp][i];
+            if (p.has_bias)
+                v += __half2float(reinterpret_cast<const __half*>(weights + p.bias)[row]);
+            out[(size_t)col * out_stride + row] = __float2half(v);
+        }
+        __syncwarp();
+    }
+#else
+    // Tensor cores need sm_80. Older targets get an empty kernel; the
+    // host selects this only where they exist.
+    (void)weights; (void)x; (void)out; (void)p;
+    (void)batch; (void)x_stride; (void)out_stride;
+#endif
+}
+
 extern "C" __global__ void q4_gemm_batch_h(
     const unsigned char* __restrict__ weights,
     const __half* __restrict__ x,
