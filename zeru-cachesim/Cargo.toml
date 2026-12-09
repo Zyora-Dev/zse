@@ -1,0 +1,11 @@
+[package]
+name = "zeru-cachesim"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+
+[[bin]]
+name = "cachesim"
+path = "src/main.rs"

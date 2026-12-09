@@ -1,96 +1,24 @@
-# ── Internal / private (never commit) ─────────────────────────────────
-CLAUDE.md
-run_litellm.sh
-litellm_config.yaml
-do/
-tmp/
-.claude/
-.benchmarks/
-PROGRESS.md
-NOTES.md
-TODO.md
-*.private.md
-/memories/
+# Build artifacts
+target/
+**/target/
 
-# ── Local benchmark artifacts ─────────────────────────────────────────
-*.json
-!tests/fixtures/*.json
-!zse-engine/zse_engine/**/*.json
-!zse-compiler/zse_compiler/**/*.json
-*.log
-/tmp/
-
-# ── Models / data (large, never commit) ───────────────────────────────
-*.zse
-*.zse-lora
-*.zpf
+# Model weights and checkpoints: gigabytes, and not ours to redistribute.
+trace-capture/model-olmoe/
+trace-capture/model/
+trace-capture/.venv/
 *.safetensors
+*.zeru
 *.bin
-*.gguf
-*.pt
-*.pth
-*.onnx
-models/
-checkpoints/
-hf_cache/
 
-# ── Python ────────────────────────────────────────────────────────────
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-*.dylib
-*.dll
-.Python
-build/
-dist/
-*.egg
-*.egg-info/
-.eggs/
-pip-wheel-metadata/
-MANIFEST
+# ...but the captured routing trace is small and is a real result.
+!trace-capture/trace-olmoe.bin
 
-# ── Virtual envs ──────────────────────────────────────────────────────
-.venv/
-venv/
-env/
-ENV/
-.python-version
-
-# ── Test / coverage ───────────────────────────────────────────────────
-.pytest_cache/
-.coverage
-.coverage.*
-htmlcov/
-.tox/
-.nox/
-coverage.xml
-*.cover
-.hypothesis/
-
-# ── Editor / OS ───────────────────────────────────────────────────────
+# Logs and scratch
+*.log
 .DS_Store
-.idea/
-.vscode/
-*.swp
-*.swo
-*~
-.vim/
-*.iml
+__pycache__/
+*.pyc
 
-# ── Compiled kernel cache ─────────────────────────────────────────────
-.cache/
-~/.cache/zse/
-*.cubin
-*.ptx
-*.hipfb
-*.metallib
-
-# ── Secrets ───────────────────────────────────────────────────────────
-.env
-.env.local
-.env.*.local
-*.key
-*.pem
-!aws-keys/*.pem
-secrets/
+# Downloaded checkpoints. `zeru get` puts them in model-*/ and they are
+# someone else's to distribute, tokenizer included.
+model-*/

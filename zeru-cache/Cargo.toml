@@ -1,0 +1,8 @@
+[package]
+name = "zeru-cache"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "Expert cache: keeps hot MoE experts resident, streams the rest."
+
+[dependencies]

@@ -1,0 +1,105 @@
+name: CI
+
+# NOTE ON COVERAGE
+#
+# GitHub Actions has no runner with a Metal GPU. The macOS runners are VMs
+# without GPU access, so none of the zeru-metal tests, none of the kernel
+# benchmarks, and not the generation correctness check can run here.
+#
+# What this workflow does verify:
+#   - every crate builds on macOS and Linux
+#   - the CPU-only test suites pass (format, cache, cachesim)
+#   - zeru-metal still COMPILES, which catches most refactor breakage
+#   - formatting and lints
+#
+# The GPU tests are run locally. A change that passes CI can still be wrong
+# on the GPU -- CI is a lower bound, not a guarantee.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test-cpu:
+    name: CPU tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      # zeru-metal links Metal and Foundation, so it only builds on macOS.
+      - name: Build portable crates
+        run: cargo build --release -p zeru-format -p zeru-runtime -p zeru-cache -p zeru-cachesim
+
+      - name: Test portable crates
+        run: cargo test --release -p zeru-format -p zeru-runtime -p zeru-cache -p zeru-cachesim
+
+      - name: Build Metal backend (macOS only)
+        if: runner.os == 'macOS'
+        run: cargo build --release -p zeru-metal
+
+      # Deliberately NOT `cargo test -p zeru-metal`: every test there needs
+      # a real GPU and would fail on a runner without one.
+      - name: Note on Metal tests
+        if: runner.os == 'macOS'
+        run: |
+          echo "zeru-metal compiled. Its 36 tests need a Metal GPU and are"
+          echo "run locally; GitHub's macOS runners have no GPU access."
+
+  lint:
+    name: Format and clippy
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+  no-deps:
+    name: Zero third-party dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The project's premise is owning the whole stack. This fails the
+      # build if anyone adds a crate dependency, which is easier to catch
+      # here than in review.
+      - name: Assert no external crates
+        run: |
+          cargo metadata --format-version 1 --no-deps > /dev/null
+          EXTERNAL=$(cargo metadata --format-version 1 \
+            | python3 -c "
+          import json,sys
+          m = json.load(sys.stdin)
+          local = {p['name'] for p in m['packages'] if p['source'] is None}
+          ext = sorted({p['name'] for p in m['packages'] if p['source'] is not None})
+          print('\n'.join(ext))
+          ")
+          if [ -n "$EXTERNAL" ]; then
+            echo "External dependencies found:"
+            echo "$EXTERNAL"
+            echo ""
+            echo "Zeru has no third-party dependencies by design."
+            echo "See DECISIONS.md."
+            exit 1
+          fi
+          echo "No external dependencies. Good."

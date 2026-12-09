@@ -1,0 +1,13 @@
+[package]
+name = "zeru-compile"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "Reads a checkpoint, emits a .zeru artifact."
+
+[dependencies]
+zeru-format = { path = "../zeru-format" }
+
+[[bin]]
+name = "zeruc"
+path = "src/main.rs"

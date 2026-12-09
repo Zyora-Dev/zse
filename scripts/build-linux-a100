@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# The supported Linux/CUDA build. One command, checked in, so a benchmark
+# can say how its binary was produced instead of guessing.
+#
+#   ./scripts/build-linux-a100            build
+#   ./scripts/build-linux-a100 --check    build, then prove the binaries work
+#
+# The --check path compiles a tiny fixture end to end. That is the
+# regression test for the failure that motivated this script: a workspace
+# that omitted zeru-compile. It needs no checkpoint and no GPU.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Cargo is often only on the login shell's PATH; a non-interactive ssh or
+# a CI step will not have it otherwise.
+[[ -d "$HOME/.cargo/bin" ]] && PATH="$HOME/.cargo/bin:$PATH"
+[[ -d /usr/local/cuda/bin ]] && PATH="/usr/local/cuda/bin:$PATH"
+export PATH
+
+command -v cargo >/dev/null || { echo "cargo not on PATH" >&2; exit 1; }
+
+ARCH="${ZERU_CUDA_ARCH:-sm_80}"     # A100
+PKGS=(zeru-cuda zeru-compile)
+
+# Linux needs the workspace without zeru-metal.
+if [[ "$(uname -s)" == "Linux" && -f Cargo-linux.toml ]]; then
+  if ! cmp -s Cargo-linux.toml Cargo.toml; then
+    cp Cargo.toml .Cargo.toml.host 2>/dev/null || true
+    cp Cargo-linux.toml Cargo.toml
+  fi
+fi
+
+echo "zeru build"
+echo "  host:      $(uname -s) $(uname -m)"
+echo "  rustc:     $(rustc --version)"
+echo "  cargo:     $(cargo --version)"
+if command -v nvcc >/dev/null 2>&1; then
+  echo "  nvcc:      $(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p')"
+fi
+echo "  gpu arch:  $ARCH"
+echo "  packages:  ${PKGS[*]}"
+echo "  workspace: $(sed -n '/members/,/]/p' Cargo.toml | tr -d ' \n')"
+echo "  model dir: ${ZERU_MODEL_DIR:-$HOME/.cache/zeru/models}"
+echo "  commit:    $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo
+
+for p in "${PKGS[@]}"; do
+  cargo build --release -p "$p"
+done
+
+echo
+echo "binaries:"
+for b in zeruc run trace_report; do
+  [[ -x "target/release/$b" ]] && echo "  target/release/$b"
+done
+
+if [[ "${1:-}" == "--check" ]]; then
+  echo
+  echo "=== check ==="
+  # Every binary this build is supposed to produce must exist. A missing
+  # workspace member shows up here as an absent zeruc.
+  for b in zeruc run; do
+    if [[ ! -x "target/release/$b" ]]; then
+      echo "FAIL: target/release/$b was not built" >&2
+      exit 1
+    fi
+  done
+  # Fail the build if any test fails, and show the unit-test line rather
+  # than the trailing doc-test summary.
+  cargo test --release -p zeru-compile 2>&1 | grep -E "^test result" | head -1
+  [[ ${PIPESTATUS[0]} -eq 0 ]] || { echo "FAIL: zeru-compile tests" >&2; exit 1; }
+  ./target/release/zeruc --list >/dev/null
+  echo "ok: binaries present, fixture round-trips, store reachable"
+fi

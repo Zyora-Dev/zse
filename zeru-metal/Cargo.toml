@@ -1,0 +1,11 @@
+[package]
+name = "zeru-metal"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+description = "Metal backend. Objective-C runtime bindings written by hand, no crates."
+
+[dependencies]
+zeru-format = { path = "../zeru-format" }
+zeru-runtime = { path = "../zeru-runtime" }
+zeru-cache = { path = "../zeru-cache" }

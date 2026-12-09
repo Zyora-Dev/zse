@@ -1,0 +1,33 @@
+# Workspace for Linux/CUDA hosts.
+#
+# Same as Cargo.toml minus `zeru-metal`, which does not build off macOS,
+# plus `zeru-cuda`, which needs the CUDA driver. Copy it over Cargo.toml
+# before building -- the README says so, because a developer who skips
+# this step gets a build with no CUDA engine in it and no error saying so.
+#
+# Kept in step with Cargo.toml by hand. Anything added to one belongs in
+# the other.
+[workspace]
+resolver = "2"
+members = [
+    "zeru-format",
+    "zeru-runtime",
+    "zeru-cache",
+    "zeru-cachesim",
+    "zeru-cuda",
+    "zeru-compile",
+]
+
+# Inherited by every member with `edition.workspace = true`. Setting
+# them here and ALSO in each crate is what cargo warns about: the
+# workspace values would then be dead, and a later change to one would
+# silently not apply.
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

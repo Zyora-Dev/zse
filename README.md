@@ -1,303 +1,177 @@
 <div align="center">
 
-# ZSE — Zero-dependency Server Engine for LLM Inference
+# ZSE — Zyora Server Engine
 
-**The fastest cold start. The smallest memory footprint. On every GPU.**
+**An LLM inference engine with no third-party dependencies.**
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.11%2B-brightgreen)](https://www.python.org/downloads/)
-[![Dependencies](https://img.shields.io/badge/dependencies-zero-success)](#)
-[![Backends](https://img.shields.io/badge/backends-CUDA%20%7C%20ROCm%20%7C%20Metal-orange)](#hardware-validated)
-[![Tests](https://img.shields.io/badge/tests-447%20passing-success)](#)
+[![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org/)
+[![Dependencies](https://img.shields.io/badge/dependencies-zero-success)](#no-dependencies-means-no-dependencies)
+[![Backends](https://img.shields.io/badge/backends-CUDA%20%7C%20Metal-informational)](#backends)
 
-[Website](https://zllm.in) · [Docs](docs/) · [Hugging Face](https://huggingface.co/zse-zllm) · [Sponsor](https://github.com/sponsors/Zyora-Dev)
+[Website](https://zllm.in) · [Sponsor](https://github.com/sponsors/Zyora-Dev)
 
 </div>
 
 ---
 
-## What is ZSE?
+ZSE compiles a HuggingFace checkpoint into a single mapped artifact and
+executes it. No PyTorch, no ggml, no ONNX, no candle. The GPU APIs are
+hand-bound: the CUDA driver API through its C ABI, Metal through
+`objc_msgSend`. The quantiser, the tokenizer, the kernels, the scheduler
+and the HTTP server are all in this repository.
 
-ZSE is a production LLM inference engine that owns the full stack — **no PyTorch, no Triton, no bitsandbytes, no transformers**. Just pure Python, ctypes, and a kernel compiler that emits CUDA, ROCm (HIP), and Metal directly.
+Three things it is built for: **fast cold start**, **running models
+larger than memory**, and **throughput**.
 
-The result: **models load in seconds, not minutes**, and serve at a fraction of the memory other engines need.
+## Quick start
 
 ```bash
-pip install zse-engine   # one package, zero transitive ML deps
-zse serve qwen-7b.zse    # 7-second cold start. 5.8 GB on a T4.
+cargo build --release
+
+./target/release/zeru get Qwen/Qwen2.5-0.5B-Instruct   # fetch a checkpoint
+./target/release/zeru build model-qwen2.5-0.5b-instruct # compile it
+./target/release/zeru chat qwen2 "What is the capital of France?"
 ```
 
----
+```
+The capital of France is Paris.
+```
 
-## Headline Numbers
+Serving speaks the OpenAI API, so existing clients work unchanged:
 
-> Verified on Modal (T4, L4, A10G, A100), DigitalOcean (MI300X), and Apple M1. ZSE INT4 vs vLLM AWQ INT4, Qwen2.5-7B / 14B / 32B.
+```bash
+./target/release/zeru serve qwen2 --port 8080
+```
 
-### Cold start — every GPU, every model size
+```bash
+curl localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m","messages":[{"role":"user","content":"Name one colour."}]}'
+```
 
-| GPU | Model | ZSE | vLLM | **Speedup** |
-|---|---|---:|---:|---:|
-| NVIDIA T4 (16 GB) | Qwen2.5-7B | **7.25s** | 218.96s | **30.2×** |
-| NVIDIA L4 (24 GB) | Qwen2.5-7B | **5.58s** | 145.22s | **26.0×** |
-| NVIDIA A10G (24 GB) | Qwen2.5-7B | **6.01s** | 193.05s | **32.1×** |
-| NVIDIA A100-80GB | Qwen2.5-14B | **6.29s** | 127.02s | **20.2×** |
-| AMD MI300X (192 GB) | Qwen2.5-32B | **3.14s** | 42.65s | **13.6×** |
+## Commands
 
-### VRAM — fits where others can't
+| | |
+|---|---|
+| `zeru ls` | what is on this machine |
+| `zeru get <org/model>` | fetch a checkpoint from HuggingFace |
+| `zeru build <dir>` | compile a checkpoint into an artifact |
+| `zeru serve <name>` | serve it, OpenAI-compatible |
+| `zeru chat <name>` | one prompt, one answer |
+| `zeru show <name>` | what is inside an artifact |
+| `zeru rm <name>` | delete an artifact |
 
-| GPU | Model | ZSE | vLLM | **Reduction** |
-|---|---|---:|---:|---:|
-| NVIDIA T4 | Qwen2.5-7B | **5.79 GB** | ~14 GB | **~2.5×** |
-| NVIDIA A100-80GB | Qwen2.5-14B | **12.28 GB** | 71.45 GB | **5.82×** |
-| AMD MI300X | Qwen2.5-32B | **22.07 GB** | 161.77 GB | **7.33×** |
+A `<name>` is any unambiguous prefix: `zeru serve qwen` is enough.
 
-ZSE runs **32B INT4 in 22 GB of VRAM** — on a single MI300X with room for 8 more models. vLLM's PyTorch allocator + KV slab grabs the entire GPU regardless of quantization.
+## Backends
 
-### Single-sequence throughput — matches or beats vLLM on data-center GPUs
-
-| GPU | Model | ZSE | vLLM | Ratio |
-|---|---|---:|---:|---:|
-| NVIDIA A100-80GB | Qwen2.5-14B | **37.0 tok/s** | 26.5 | **1.40×** |
-| NVIDIA A10G | Qwen2.5-7B | 48.6 tok/s | 50.9 | 0.95× |
-| NVIDIA L4 | Qwen2.5-7B | 36.3 tok/s | 47.3 | 0.77× |
-| AMD MI300X | Qwen2.5-32B | 38.4 tok/s | 56.4 | 0.68× |
-| NVIDIA T4 | Qwen2.5-7B | 18.8 tok/s | 35.2 | 0.53× |
-
----
-
-## Why ZSE
-
-| | vLLM | **ZSE** |
+| | CUDA | Metal |
 |---|---|---|
-| Cold start (7B) | 30s – 4 min | **5–7s** |
-| VRAM (14B INT4) | 71 GB | **12 GB** |
-| Dependencies | PyTorch + Triton + CUDA toolkit (~12 GB) | **Zero** |
-| Pip install size | ~3 GB | **~5 MB** |
-| Backends | CUDA primarily | **CUDA + ROCm + Metal** |
-| Model format | safetensors (deserialize on load) | **`.zse`** (mmap, pre-quantized, instant) |
-| KV cache | Fixed 16-token blocks, LRU eviction | **Adaptive blocks, token-level smart eviction** |
-| Model conversion | None — runtime quant | **One-time, ~600× faster than pure Python** |
-| Built-in RAG | ❌ | **✅ (hybrid retrieval + cross-encoder rerank + ZPF compression)** |
-| Built-in auth + rate limiting | ❌ | **✅ (SQLite-backed)** |
-| LoRA hot-swap | ✅ (S-LoRA) | **✅** |
+| single-sequence decode | ✅ | ✅ |
+| batched serving | ✅ | ✅ |
+| continuous batching | ✅ | ✅ |
+| OpenAI HTTP API | ✅ | ✅ |
+| sampling (temperature / top-k / top-p / seed) | ✅ | ✅ |
+| paged attention | ✅ | ✅ |
+| chunked prefill | ✅ | — |
+| multi-GPU | ✅ | — |
+| CUDA graphs | ✅ | n/a |
 
----
+ROCm is not supported.
 
-## Hardware Validated
+## Verified
 
-| Hardware | Vendor | Arch | Status |
-|---|---|---|---|
-| NVIDIA T4 | NVIDIA | Turing (sm_75) | ✅ |
-| NVIDIA L4 | NVIDIA | Ada (sm_89) | ✅ |
-| NVIDIA A10G | NVIDIA | Ampere (sm_86) | ✅ |
-| NVIDIA A100 (40 GB, 80 GB) | NVIDIA | Ampere DC (sm_80) | ✅ |
-| NVIDIA H100 / H200 | NVIDIA | Hopper (sm_90) | ✅ |
-| AMD Instinct MI300X (192 GB) | AMD | CDNA3 (gfx942) | ✅ |
-| Apple M1 | Apple | Apple Silicon | ✅ |
+Every architecture below is checked by comparing `serve` against `run`
+on the same artifact, at batch widths 1, 4 and 8, asserting on the token
+ids rather than on whether a reply arrived.
 
-A new arch usually works on day one — the compiler queries compute capability at runtime and emits the correct PTX / GCN / MSL automatically.
+**CUDA** (A100, 11 artifacts): llama, mistral, phi3, gemma2, qwen2,
+qwen3_moe, olmoe.
 
----
+**Metal** (Apple Silicon, 4 artifacts): llama, gemma2, qwen2, olmoe —
+each producing token-for-token identical output to the CUDA runtime on
+the same bytes.
 
-## Install
+```
+./scripts/check.sh
+
+  harness     6 passed     the test harness can detect its own failures
+  unit      169 passed
+  parity     11 passed     serve == run, every artifact, every width
+  sampling    7 passed     seeds reproduce, top-k/top-p actually cut
+  hostile     7 passed     malformed JSON, oversized bodies, 20 concurrent
+  all stages passed
+```
+
+## How it works
+
+A checkpoint is compiled once, ahead of time, into a `.zeru` artifact: a
+header, a flat op tape, a tensor table and the quantised weights. At run
+time the engine opens the file, validates the header, maps it, and
+executes the tape. There is no graph construction, no module tree and no
+Python at startup — the work a conventional engine does on every launch
+has already happened.
+
+**Quantisation** is 4-bit MLX-style affine: `value = nibble * scale +
+bias`, eight nibbles to a `u32`, group size 64 by default. `qcompare`
+measures our error against MLX's on the same weights, dequantising both
+against the original BF16 rather than judging by sample completions:
 
 ```bash
-pip install zse-engine
+cargo run --release --bin qcompare -- <raw-checkpoint> <mlx-checkpoint>
 ```
 
-Requirements:
-- Python 3.11+
-- One of: NVIDIA driver + CUDA runtime, AMD ROCm 6+, or Apple Silicon
-- That's it. No PyTorch. No Triton. No transformers.
+**Behaviour travels in the artifact, not in the code.** Whether a model
+uses GeLU or SiLU, offset-one norm weights, sandwich norms, sliding
+windows, logit softcapping or additive attention biases is read from the
+checkpoint by the compiler and recorded as flags. The runtime never asks
+what family a model belongs to, so a new model is a compiler change
+rather than a runtime one.
 
----
+**The KV cache is paged** — fixed-size blocks plus a per-sequence block
+table — which is what lets many sequences share one pool without each
+reserving its worst case. Sequences are admitted and retired every step,
+so a finished request frees its slot immediately rather than the whole
+batch waiting for its slowest member.
 
-## Quick Start
+## No dependencies means no dependencies
 
-### 1. Get a model
-
-```bash
-# Pull a pre-converted model (instant)
-zse pull qwen-7b              # 5.18 GB
-zse pull qwen-32b             # 17.9 GB
-zse pull mistral-7b           # 3.86 GB
-
-# Or convert any HuggingFace model yourself
-zse convert Qwen/Qwen2.5-7B-Instruct qwen-7b.zse --quant int4
+```toml
+[dependencies]
 ```
 
-### 2. Serve
+That is the whole dependency section of every crate in this workspace.
+The CUDA driver API is bound through its C ABI and the PTX is compiled
+by `nvcc` at build time; Metal is bound through `objc_msgSend` with the
+shaders inline as MSL source. Safetensors parsing, BPE and SentencePiece
+tokenisation, the quantiser and the HTTP server are all implemented
+here.
 
-```bash
-zse serve qwen-7b.zse --port 8000
-```
+## Layout
 
-OpenAI-compatible API at `http://localhost:8000/v1`:
+| | |
+|---|---|
+| `zeru-format/` | the artifact format: header, tape, tensor table, tokenizer |
+| `zeru-compile/` | checkpoint → artifact, the quantiser, and the `zeru` CLI |
+| `zeru-runtime/` | mapping, the continuous-batching scheduler, the HTTP layer |
+| `zeru-cuda/` | the CUDA backend and its kernels |
+| `zeru-metal/` | the Metal backend and its shaders |
+| `zeru-cache/` | the expert cache, for models larger than memory |
+| `zeru-cachesim/` | replaying traces against cache policies, offline |
+| `scripts/` | the test suite — `./scripts/check.sh` runs all of it |
 
-```python
-import openai
+`zeru-runtime` holds what both backends share. The scheduler and the
+HTTP layer live there rather than in a backend, so a fix to continuous
+batching lands on CUDA and Metal at once.
 
-client = openai.OpenAI(base_url="http://localhost:8000/v1", api_key="zse")
-response = client.chat.completions.create(
-    model="default",
-    messages=[{"role": "user", "content": "Explain mixture of experts in one paragraph."}],
-    stream=True,
-)
-for chunk in response:
-    print(chunk.choices[0].delta.content or "", end="", flush=True)
-```
+## Requirements
 
-### 3. Multi-GPU (optional)
-
-```bash
-zse serve qwen-72b.zse --tp 4 --port 8000        # tensor parallel
-```
-
----
-
-## Features
-
-**Inference engine**
-- OpenAI-compatible API (`/v1/chat/completions`, `/v1/completions`, `/v1/models`)
-- Continuous batching with disaggregated prefill/decode scheduling
-- SLO-aware request ordering, predictive memory budgeting, chunked prefill
-- Speculative decoding (n-gram + self-draft, lossless accept/reject)
-- CUDA Graphs + HIP Graphs for low-latency decode
-- Tensor parallelism (NCCL/RCCL, multi-process weight sharding)
-- LoRA hot-swap — 100s of adapters per GPU, per-request routing
-
-**Model format (`.zse`)**
-- Pre-quantized INT4 / INT8 / FP16, mmap-friendly
-- One file = weights + tokenizer + config + kernel cache
-- Architectures supported out of the box: Llama, Mistral, Qwen2, Gemma2, Phi3
-
-**Built-in RAG**
-- Hybrid retrieval: BM25 + TF-IDF + dense embeddings (mean-pooled LLM hidden states — no extra model)
-- Reciprocal Rank Fusion + LLM cross-encoder reranker
-- ZPF compressed document format — 25% fewer LLM tokens at 100% retrieval accuracy
-- PDF parser handles encrypted (RC4 / AES-128 / AES-256), multi-column reflow, /ObjStm, OCR hook
-
-**Server**
-- API key management + per-key RPM/TPM rate limiting (SQLite)
-- Admin API, LoRA management API, RAG ingest API
-- Web dashboard for chat + session management
-- SSE streaming, pure asyncio, zero web framework dependency
-
-**Kernel compiler (`zse-compiler`)**
-- Write GPU kernels in pure Python with `@zse.kernel`
-- Emits CUDA C, HIP C, and Metal Shading Language
-- Auto-tuning, kernel fusion, WMMA / MFMA matrix-core intrinsics
-- Standalone — `pip install zse-compiler` works on its own
-
----
-
-## Architecture
-
-```
-┌───────────────────────────────────────────────────────────────────┐
-│  HTTP / SSE  ·  OpenAI API  ·  Web dashboard  ·  API key + RAG   │
-├───────────────────────────────────────────────────────────────────┤
-│           ZStreamer — continuous batching, scheduling             │
-├───────────────────────────────────────────────────────────────────┤
-│   Orchestrator   │   KV Cache (PagedAttention)   │   LoRA Mgr    │
-│   29 GPU kernels │   adaptive blocks · token-evict│  hot-swap     │
-├───────────────────────────────────────────────────────────────────┤
-│  .zse format    │  VRAM allocator (unified)  │  CUDA/HIP Graphs  │
-├───────────────────────────────────────────────────────────────────┤
-│         ZSE Kernel Compiler — Python DSL → GPU code               │
-│   ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐   │
-│   │  CUDA C     │    │   HIP C     │    │  Metal Shading Lang │   │
-│   │  (nvrtc)    │    │  (hiprtc)   │    │  (Metal compiler)   │   │
-│   └─────────────┘    └─────────────┘    └─────────────────────┘   │
-└───────────────────────────────────────────────────────────────────┘
-              No PyTorch · No Triton · No transformers
-```
-
----
-
-## Honest Limitations
-
-We believe in numbers, not marketing. Things ZSE does **not** beat vLLM on yet:
-
-- **Concurrent throughput at N≥4 on INT4.** vLLM's hand-tuned AWQ Marlin kernels hit memory bandwidth ceilings we haven't matched yet on NVIDIA. Closed to 2.12× on AMD via our wave-64 bgemv rewrite; NVIDIA-side equivalent is the next throughput lever. See [CLAUDE.md](CLAUDE.md) Gap #6 for the full story.
-- **Apple Silicon full inference.** Kernel-level validated on M1 (E2E vector_add: 0/1024 mismatches). Full transformer inference path needs a hardware run — wired and ready.
-- **Tensor parallelism on socket-restricted environments.** All NCCL primitives validated multi-GPU on Modal; full TP inference works on bare-metal multi-GPU servers but the worker bootstrap needs real network access (not a code bug — Modal's sandbox blocks `AF_UNIX` sockets used by `ncclCommInitRank` in child processes).
-
-If steady-state batched throughput is your only metric and you have ~50× the VRAM budget — use vLLM. If you care about cold start, footprint, vendor lock-in, or running on anything other than an H100 — use ZSE.
-
----
-
-## Benchmark Reproduction
-
-All numbers in this README are reproducible. Scripts live in [`tests/`](tests/):
-
-```bash
-modal run tests/test_modal_benchmark_7b_rtx.py        # T4, L4, A10G  vs vLLM AWQ
-modal run tests/test_modal_bench_vs_vllm.py           # A100-80GB     vs vLLM AWQ + FP16
-python tests/bench_zse_mi300x_v3.py                   # MI300X
-```
-
-Raw JSON outputs for every run are committed alongside the scripts.
-
----
-
-## What's Inside
-
-```
-zse-compiler/        Pure-Python kernel compiler. Standalone, pip-installable.
-  ast_parser/        Python AST → IR
-  ir/                25+ IR node types, fusion pass, type inference
-  codegen/           CUDA · HIP · Metal backends
-  runtime/           NVRTC · HIPRTC · Metal · NCCL/RCCL · auto-tune · profiler
-
-zse-engine/          Production inference engine.
-  format/            .zse binary format, quantization, conversion CLI
-  orchestrator/      29 GPU kernels, model runner, sampler, VRAM allocator
-  cache/             PagedAttention, dedup, smart eviction, COW forking
-  zstreamer/         Continuous batching, SLO scheduling, spec-decode
-  server/            HTTP, OpenAI API, auth, rate limit, admin, LoRA, RAG
-  rag/               Hybrid retrieval, reranker, ZPF, PDF parser (full PDF spec)
-```
-
-~40,600 lines of code. **Zero third-party dependencies.**
-
----
+- Rust (stable)
+- For CUDA: an NVIDIA driver and the CUDA toolkit for `nvcc`. The PTX is
+  built for `sm_80` by default; set `ZERU_CUDA_ARCH` for another target.
+- For Metal: Apple Silicon
 
 ## License
 
-Apache 2.0 — see [LICENSE](LICENSE).
-
-## Acknowledgments
-
-<p>This project is supported by:</p>
-<p>
-  <a href="https://m.do.co/c/0c4e7c5fbe61">
-    <img src="https://opensource.nyc3.cdn.digitaloceanspaces.com/attribution/assets/SVG/DO_Logo_horizontal_blue.svg" width="201px">
-  </a>
-</p>
-
-ZSE's AMD MI300X validation, the 32B-parameter benchmarks, and a large share of our ROCm
-kernel development work was made possible by [**DigitalOcean's Open Source Sponsorship
-Program**](https://www.digitalocean.com/open-source/credits-for-projects), which provides
-cloud GPU credits to independent open-source projects. The MI300X numbers throughout this
-README — cold start, VRAM, throughput, the wave-64 INT4 GEMV rewrite — were all measured
-on DigitalOcean infrastructure. Thank you to the DigitalOcean team for backing zero-dep
-infrastructure work.
-
-If you maintain an open-source project that needs serious GPU time, apply here:
-https://www.digitalocean.com/open-source/credits-for-projects
-
-## Contact
-
-- Website: [zllm.in](https://zllm.in)
-- Company: [Zyora Labs](https://zyoralabs.com)
-- Email: `zse@zyoralabs.com`
-- Sponsor: [github.com/sponsors/Zyora-Dev](https://github.com/sponsors/Zyora-Dev)
-
----
-
-<div align="center">
-
-**Built in Nagercoil, India. Run anywhere a GPU runs.**
-
-</div>
+Apache-2.0.

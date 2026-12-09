@@ -1,0 +1,16 @@
+[package]
+name = "zeru-runtime"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+zeru-format = { path = "../zeru-format" }
+
+[[bin]]
+# `zeru` is the user-facing CLI in zeru-compile. This is the internal
+# tool it was named before that existed: synth makes a test artifact,
+# open measures the cold-start path. Two binaries of the same name in
+# one workspace collide silently -- cargo writes whichever links last.
+name = "zeru-dev"
+path = "src/main.rs"
