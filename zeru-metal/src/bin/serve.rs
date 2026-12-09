@@ -380,6 +380,7 @@ fn main() {
             );
         }
 
+
         let cb = d.command_buffer();
         let e = cb.encoder();
 
@@ -448,6 +449,7 @@ fn main() {
             e.set_bytes(7, &offset_one);
             e.dispatch((n, 1, 1), (256, 1, 1));
 
+
             // --- q, k, v -------------------------------------------
             for (bd, dst, outn) in
                 [(&l.q, &qb, qdim), (&l.k, &kb, kvdim), (&l.v, &vb, kvdim)]
@@ -463,6 +465,7 @@ fn main() {
                 e.set_bytes(6, &(outn as u32));
                 e.dispatch((bd.rows as usize, n, 1), (matmul::BEST_THREADS_PER_GROUP, 1, 1));
 
+
                 e.set_pipeline(&p_cast);
                 e.set_buffer(0, &tmp);
                 e.set_buffer(1, dst);
@@ -472,6 +475,7 @@ fn main() {
                 e.set_bytes(5, &nb_u);
                 e.dispatch((outn, n, 1), (64, 1, 1));
             }
+
 
             // --- q/k norms, where the artifact carries them --------
             //
@@ -510,9 +514,14 @@ fn main() {
             // projections where it does not.
             let (qsrc, ksrc) = if l.q_norm != 0 { (&qn, &kn) } else { (&qb, &kb) };
 
+
             // --- RoPE, at each sequence's own position -------------
+            // qsrc/ksrc, NOT qb/kb: on a family with q/k norms the
+            // normalised projections live in qn/kn, and roping the raw
+            // ones rotates a buffer nothing downstream reads while the
+            // KV write and attention see unrotated vectors.
             e.set_pipeline(&p_rope);
-            e.set_buffer(0, &qb);
+            e.set_buffer(0, qsrc);
             e.set_buffer(1, &posb);
             e.set_bytes(2, &shape.n_heads);
             e.set_bytes(3, &(hd as u32));
@@ -521,13 +530,14 @@ fn main() {
             e.dispatch((hd / 2, shape.n_heads as usize, n), (32, 1, 1));
 
             e.set_pipeline(&p_rope);
-            e.set_buffer(0, &kb);
+            e.set_buffer(0, ksrc);
             e.set_buffer(1, &posb);
             e.set_bytes(2, &shape.n_kv_heads);
             e.set_bytes(3, &(hd as u32));
             e.set_bytes(4, &theta);
             e.set_bytes(5, &nb_u);
             e.dispatch((hd / 2, shape.n_kv_heads as usize, n), (32, 1, 1));
+
 
             // --- write this token's KV, then attend ----------------
             e.set_pipeline(&p_kv);
@@ -543,6 +553,7 @@ fn main() {
             e.set_bytes(9, &pages_per_seq);
             e.set_bytes(10, &nb_u);
             e.dispatch((kvdim, n, 1), (64, 1, 1));
+
 
             e.set_pipeline(&p_attn);
             e.set_buffer(0, qsrc);
@@ -592,6 +603,7 @@ fn main() {
             }
 
             // --- output projection ---------------------------------
+
             // Straight into `proj` as f32, with no cast: `run` does the
             // same and the residual accumulate below reads f32.
             let po = q4(&l.o);
@@ -754,19 +766,9 @@ fn main() {
                 e.dispatch((dm, n, 1), (64, 1, 1));
             }
 
+
             // ZERU_SERVE_LAYER=<n> dumps the residual after layer n,
             // the same point and the same form as run's stage!("layer").
-            if std::env::var("ZERU_SERVE_LAYER").ok().and_then(|v| v.parse::<usize>().ok())
-                == Some(li)
-            {
-                e.end();
-                cb.commit_and_wait();
-                let v: &[u16] =
-                    unsafe { core::slice::from_raw_parts(x.contents() as *const u16, dm) };
-                let vals: Vec<f32> = v[..8].iter().map(|&b| half_to_f32(b)).collect();
-                eprintln!("  layer{li} {vals:?}");
-                std::process::exit(0);
-            }
         }
 
         // --- final norm, head, cap, argmax -------------------------
@@ -813,26 +815,6 @@ fn main() {
         // ZERU_DUMP_STEP=<n> prints the residual's RMS and the top
         // logits at that step, in the same form `run` prints them, so
         // the two paths can be compared at the exact step they diverge.
-        if std::env::var("ZERU_DUMP_STEP").ok().and_then(|v| v.parse::<usize>().ok())
-            == Some(steps)
-        {
-            let xs: &[u16] =
-                unsafe { core::slice::from_raw_parts(x.contents() as *const u16, dm) };
-            let r: f32 = (xs.iter().map(|&v| {
-                let f = half_to_f32(v);
-                f * f
-            }).sum::<f32>() / dm as f32).sqrt();
-            let lg: &[f32] =
-                unsafe { core::slice::from_raw_parts(logits.contents() as *const f32, vocab) };
-            let mut top: Vec<(usize, f32)> = lg.iter().copied().enumerate().collect();
-            top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-            eprintln!(
-                "  step {steps} fed {:?} pos {:?} residual rms {r:.6} top {:?}",
-                &tk[..n.min(4)],
-                &pos[..n.min(4)],
-                &top[..5]
-            );
-        }
 
         let sampled: Vec<u32> = unsafe {
             core::slice::from_raw_parts(ntok.contents() as *const u32, n).to_vec()

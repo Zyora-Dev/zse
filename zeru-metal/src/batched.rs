@@ -857,28 +857,43 @@ kernel void router_topk_batch(device const float* logits [[buffer(0)]],
     // Softmax over ALL experts, then top-k of the probabilities. The
     // weight is softmax(logits)[expert], not exp(logit): the
     // normalisation runs over every expert, including unselected ones.
-    threadgroup float sh[256];
+    // The reduction order must match `router_topk` in decode.rs: thread 0
+    // folds the partials in index order, NOT a pairwise tree.
+    //
+    // Both orders are correct and they do not give the same float. The
+    // tree version differed from the sequential one in the low bits of
+    // the softmax denominator, which moved every expert weight by ~1 ULP
+    // -- 2 of 2048 residual elements at layer 0, 399 by layer 1, and a
+    // different token by layer 16. The experts chosen were identical
+    // throughout, so this never looked like a routing bug.
+    threadgroup float sh_max[64];
+    threadgroup float sh_sum[64];
+    threadgroup float maxl_sh;
+    threadgroup float denom_sh;
+
     float m = -INFINITY;
     for (uint i = tid; i < n_experts; i += nt) m = max(m, ls[i]);
-    sh[tid] = m;
+    sh_max[min(tid, 63u)] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float mm = -INFINITY;
+        for (uint i = 0; i < min(nt, 64u); ++i) mm = max(mm, sh_max[i]);
+        maxl_sh = mm;
     }
-    const float mx = sh[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mx = maxl_sh;
 
     float e = 0.0f;
     for (uint i = tid; i < n_experts; i += nt) e += exp(ls[i] - mx);
-    sh[tid] = e;
+    sh_sum[min(tid, 63u)] = e;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) sh[tid] += sh[tid + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float dsum = 0.0f;
+        for (uint i = 0; i < min(nt, 64u); ++i) dsum += sh_sum[i];
+        denom_sh = dsum;
     }
-    const float sum = sh[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sum = denom_sh;
 
     // Serial top-k on one thread: k is 2-8 and n_experts 64-128, so a
     // parallel selection costs more in barriers than it saves.
