@@ -2607,3 +2607,262 @@ extern "C" __global__ void q4_matvec_batch_wide(
         out[(size_t)seq * out_stride + row] = __float2half(t);
     }
 }
+
+// Several rows per block, with the activations staged in shared memory.
+//
+// q4_gemm_batch_h gives each weight row its own block of 128 threads.
+// On a Mistral FFN that is 14336 blocks each reading 2 KB of weight,
+// and -- the part that actually costs -- re-reading the activation
+// vector from global memory in the innermost loop, once per sequence
+// per word. Measured, it is 3% SLOWER than the matvec it was written
+// to beat, and step time scales linearly with batch although weights
+// are read once per step.
+//
+// Two changes. Each block now covers GEMM_ROWS rows, so the launch is
+// an eighth the size and each block holds enough work to become
+// bandwidth-bound rather than launch-bound. And the activations are
+// staged in shared memory a K-chunk at a time, so the inner loop reads
+// them from there instead of from HBM n*words_per_row times over.
+//
+// MEASURED, AND IT LOSES. Mistral-7B on an A100, cuBLAS off, so this
+// kernel is the step:
+//
+//   batch   q4_gemm_batch_h   this   ratio
+//       1              9102  16563   0.54x
+//       4             20250  33261   0.60x
+//       8             35104  56123   0.62x
+//      16             65690 110883   0.59x
+//
+// Output is correct at every width; it is purely slower. The cause is
+// the row loop inside the word loop: with nrow=8, a thread touches
+// eight widely separated weight rows per iteration, so a warp no
+// longer reads contiguous addresses within one row and the weight
+// loads stop coalescing. Saving the activation re-read cost more in
+// weight traffic than it saved, and weights are the larger stream by
+// far.
+//
+// Kept unwired, behind ZERU_TILED_GEMM, as the record of what this
+// shape costs. Fixing it means tiling rows ACROSS warps rather than
+// inside a thread, so each warp still walks one row contiguously.
+//
+// The chunk is what makes this fit: a whole activation row would be
+// n*cols*2 bytes -- 448 KB for a Mistral FFN at batch 16, against a
+// 48 KB block limit -- while a chunk is n*KCHUNK*2 and independent of
+// cols.
+#define GEMM_ROWS 8
+#define GEMM_KCHUNK 512
+
+extern "C" __global__ void q4_gemm_batch_tiled(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    OffQ4 p,
+    unsigned int batch,
+    unsigned int x_stride,
+    unsigned int out_stride)
+{
+    const unsigned int row0 = blockIdx.x * GEMM_ROWS;
+    const unsigned int tile = blockIdx.y * GEMM_MAXN;
+    if (row0 >= p.rows || tile >= batch) return;
+    const unsigned int n = min(GEMM_MAXN, batch - tile);
+    const unsigned int nrow = min((unsigned int)GEMM_ROWS, p.rows - row0);
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+
+    extern __shared__ __half xsh[];
+
+    float acc[GEMM_ROWS][GEMM_MAXN];
+    #pragma unroll
+    for (unsigned int r = 0; r < GEMM_ROWS; ++r)
+        #pragma unroll
+        for (unsigned int j = 0; j < GEMM_MAXN; ++j) acc[r][j] = 0.0f;
+
+    // Walk K in chunks. Each chunk is staged once and consumed by every
+    // row this block owns, which is where the reuse comes from.
+    for (unsigned int c0 = 0; c0 < p.cols; c0 += GEMM_KCHUNK) {
+        const unsigned int clen = min((unsigned int)GEMM_KCHUNK, p.cols - c0);
+        __syncthreads();
+        for (unsigned int j = 0; j < n; ++j) {
+            const __half* src = x + (size_t)(tile + j) * x_stride + c0;
+            for (unsigned int c = tid; c < clen; c += tcount)
+                xsh[j * GEMM_KCHUNK + c] = src[c];
+        }
+        __syncthreads();
+
+        const unsigned int w0 = c0 >> 3, wlen = clen >> 3;
+        for (unsigned int vv = tid; vv < wlen; vv += tcount) {
+            const unsigned int v = w0 + vv;
+            const unsigned int g = v / words_per_group;
+            const unsigned int base = vv << 3;
+            for (unsigned int r = 0; r < nrow; ++r) {
+                const unsigned int row = row0 + r;
+                const unsigned int w =
+                    reinterpret_cast<const unsigned int*>(weights + p.w)
+                    [(size_t)row * words_per_row + v];
+                const float s_v = __half2float(
+                    reinterpret_cast<const __half*>(weights + p.s)
+                    [(size_t)row * groups_per_row + g]);
+                const float b_v = __half2float(
+                    reinterpret_cast<const __half*>(weights + p.b)
+                    [(size_t)row * groups_per_row + g]);
+                float d[8];
+                #pragma unroll
+                for (int k = 0; k < 8; ++k)
+                    d[k] = (float)((w >> (4 * k)) & 0xf) * s_v + b_v;
+                for (unsigned int j = 0; j < n; ++j) {
+                    const __half* xs = xsh + j * GEMM_KCHUNK + base;
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k)
+                        t = fmaf(d[k], __half2float(xs[k]), t);
+                    acc[r][j] += t;
+                }
+            }
+        }
+    }
+
+    // One reduction per (row, sequence) pair this block owns. The
+    // shared scratch aliases the staging buffer, which is dead by now.
+    __shared__ float ws[32][GEMM_MAXN];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    const unsigned int nw = (tcount + 31) >> 5;
+    for (unsigned int r = 0; r < nrow; ++r) {
+        __syncthreads();
+        for (unsigned int j = 0; j < n; ++j) {
+            float a = acc[r][j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                a += __shfl_down_sync(0xffffffff, a, off);
+            if (lane == 0) ws[warp][j] = a;
+        }
+        __syncthreads();
+        if (tid < n) {
+            float t = 0.0f;
+            for (unsigned int i = 0; i < nw; ++i) t += ws[i][tid];
+            if (p.has_bias) {
+                t += __half2float(
+                    reinterpret_cast<const __half*>(weights + p.bias)[row0 + r]);
+            }
+            out[(size_t)(tile + tid) * out_stride + row0 + r] = __float2half(t);
+        }
+    }
+}
+
+// Rows across WARPS, which is what q4_gemm_batch_tiled got wrong.
+//
+// That version looped over rows inside each thread, so one thread
+// touched eight separated rows per iteration and the warp's loads
+// stopped coalescing -- 0.6x. Here warp w owns row row0+w and walks it
+// with its 32 lanes, so every load inside a warp is contiguous exactly
+// as in q4_gemm_batch_h. The block still covers GEMM_ROWS rows, so the
+// launch shrinks and the staged activation chunk is shared by all of
+// them.
+//
+// MEASURED: it recovers the coalescing, and that is all. Against
+// q4_gemm_batch_h, cuBLAS off, Mistral-7B on an A100:
+//
+//   batch   orig   warprow   ratio
+//       1   9101     10745   0.84x
+//       4  20262     20910   0.96x
+//       8  35100     34896   1.00x
+//      16  65669     63700   1.03x
+//
+// So the diagnosis that sent us here was wrong. Removing the
+// per-sequence activation re-read buys nothing, because the kernel was
+// never waiting on that memory: all three variants converge on about
+// 4.3 ms per added sequence, which is the FMA loop on CUDA cores --
+// the 2.26 TFLOPS in PLAN-TENSORCORE.md against cuBLAS's 45.96.
+//
+// Both tiled kernels stay unwired. The default remains
+// q4_gemm_batch_h, and the way past 4.3 ms/sequence is tensor cores or
+// cuBLAS, not a better memory shape for a compute-bound loop.
+extern "C" __global__ void q4_gemm_batch_warprow(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    OffQ4 p,
+    unsigned int batch,
+    unsigned int x_stride,
+    unsigned int out_stride)
+{
+    const unsigned int row0 = blockIdx.x * GEMM_ROWS;
+    const unsigned int tile = blockIdx.y * GEMM_MAXN;
+    if (row0 >= p.rows || tile >= batch) return;
+    const unsigned int n = min(GEMM_MAXN, batch - tile);
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    const unsigned int row = row0 + warp;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+
+    extern __shared__ __half xsh[];
+
+    float acc[GEMM_MAXN];
+    #pragma unroll
+    for (unsigned int j = 0; j < GEMM_MAXN; ++j) acc[j] = 0.0f;
+
+    const bool live = row < p.rows;
+    const unsigned int* wr = reinterpret_cast<const unsigned int*>(weights + p.w)
+        + (size_t)(live ? row : 0) * words_per_row;
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s)
+        + (size_t)(live ? row : 0) * groups_per_row;
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b)
+        + (size_t)(live ? row : 0) * groups_per_row;
+
+    for (unsigned int c0 = 0; c0 < p.cols; c0 += GEMM_KCHUNK) {
+        const unsigned int clen = min((unsigned int)GEMM_KCHUNK, p.cols - c0);
+        __syncthreads();
+        // The whole block stages the chunk, every warp consumes it.
+        for (unsigned int j = 0; j < n; ++j) {
+            const __half* src = x + (size_t)(tile + j) * x_stride + c0;
+            for (unsigned int c = tid; c < clen; c += blockDim.x)
+                xsh[j * GEMM_KCHUNK + c] = src[c];
+        }
+        __syncthreads();
+        if (!live) continue;
+
+        const unsigned int w0 = c0 >> 3, wlen = clen >> 3;
+        // 32 lanes walking one row: contiguous, as the original was.
+        for (unsigned int vv = lane; vv < wlen; vv += 32) {
+            const unsigned int v = w0 + vv;
+            const unsigned int g = v / words_per_group;
+            const float s_v = __half2float(sc[g]);
+            const float b_v = __half2float(bi[g]);
+            const unsigned int w = wr[v];
+            float d[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                d[k] = (float)((w >> (4 * k)) & 0xf) * s_v + b_v;
+            const unsigned int base = vv << 3;
+            for (unsigned int j = 0; j < n; ++j) {
+                const __half* xs = xsh + j * GEMM_KCHUNK + base;
+                float t = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k)
+                    t = fmaf(d[k], __half2float(xs[k]), t);
+                acc[j] += t;
+            }
+        }
+    }
+
+    // Each warp reduces its own row within itself, so no cross-warp
+    // scratch and no further barrier is needed.
+    if (!live) return;
+    for (unsigned int j = 0; j < n; ++j) {
+        float a = acc[j];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            a += __shfl_down_sync(0xffffffff, a, off);
+        if (lane == 0) {
+            if (p.has_bias)
+                a += __half2float(
+                    reinterpret_cast<const __half*>(weights + p.bias)[row]);
+            out[(size_t)(tile + j) * out_stride + row] = __float2half(a);
+        }
+    }
+}

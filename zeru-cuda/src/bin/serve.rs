@@ -370,7 +370,33 @@ fn main() {
     // has one position per sequence and gains nothing; a prefill pass
     // has many positions of one sequence, and there the matvec reads
     // the whole weight row once per position.
-    let f_gemm = moff.function("q4_gemm_batch_h").unwrap();
+    // One block per weight row leaves each block with 2 KB of weights
+    // and too little work to saturate memory, which is why the reuse
+    // it was written for never showed up. The tiled version covers
+    // GEMM_ROWS rows per block and stages activations in shared
+    // memory. Behind a flag until measured on the real path.
+    let gemm_tiled = std::env::var("ZERU_TILED_GEMM").is_ok();
+    let f_gemm = if std::env::var("ZERU_WARPROW_GEMM").is_ok() {
+        moff.function("q4_gemm_batch_warprow").unwrap()
+    } else if gemm_tiled {
+        moff.function("q4_gemm_batch_tiled").unwrap()
+    } else {
+        moff.function("q4_gemm_batch_h").unwrap()
+    };
+    // Matches GEMM_ROWS / GEMM_KCHUNK / GEMM_MAXN in the kernel.
+    const GEMM_ROWS: u32 = 8;
+    const GEMM_KCHUNK: u32 = 512;
+    let gemm_warprow = std::env::var("ZERU_WARPROW_GEMM").is_ok();
+    let gemm_tiled = gemm_tiled || gemm_warprow;
+    // warprow gives each row its own warp, so the block needs exactly
+    // GEMM_ROWS warps. The other two kernels divide the row across all
+    // threads and keep the original 128.
+    let gemm_threads = if gemm_warprow { GEMM_ROWS * 32 } else { 128 };
+    let gemm_shmem = if gemm_tiled {
+        GEMM_MAXN * GEMM_KCHUNK * 2
+    } else {
+        0
+    };
     let f_attn = moff.function("paged_attention_batch").unwrap();
     let f_merge = moff.function("attention_merge_batch").unwrap();
     let f_gu = moff.function("moe_gate_up_batch").unwrap();
@@ -1127,7 +1153,7 @@ fn main() {
                         }
                     } else if wide {
                         f_gemm
-                            .launch((pp.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
+                            .launch((if gemm_tiled { pp.rows.div_ceil(GEMM_ROWS) } else { pp.rows }, nb.div_ceil(GEMM_MAXN), 1), (gemm_threads, 1, 1), gemm_shmem, &mut [
                         art.weights().ptr_arg(), xn.ptr_arg(), out.ptr_arg(),
                         arg(&mut pp), arg(&mut nb), arg(&mut xs), arg(&mut os),
 
@@ -1275,7 +1301,7 @@ fn main() {
                     }
                 } else if wide {
                     f_gemm
-                        .launch((po2.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
+                            .launch((if gemm_tiled { po2.rows.div_ceil(GEMM_ROWS) } else { po2.rows }, nb.div_ceil(GEMM_MAXN), 1), (gemm_threads, 1, 1), gemm_shmem, &mut [
                     art.weights().ptr_arg(), ao.ptr_arg(), oh.ptr_arg(),
                     arg(&mut po2), arg(&mut nb), arg(&mut xs), arg(&mut os),
 
@@ -1338,7 +1364,7 @@ fn main() {
                     let (mut rxs, mut ros) = (dm as u32, shape.n_experts);
                     if wide {
                         f_gemm
-                            .launch((pr.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
+                            .launch((if gemm_tiled { pr.rows.div_ceil(GEMM_ROWS) } else { pr.rows }, nb.div_ceil(GEMM_MAXN), 1), (gemm_threads, 1, 1), gemm_shmem, &mut [
                         art.weights().ptr_arg(), xn.ptr_arg(), rlog_h.ptr_arg(),
                         arg(&mut pr), arg(&mut nb), arg(&mut rxs), arg(&mut ros),
 
@@ -1528,7 +1554,7 @@ fn main() {
             let (mut hxs, mut hos) = (dm as u32, vocab as u32);
             if wide {
                 f_gemm
-                    .launch((ph.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
+                            .launch((if gemm_tiled { ph.rows.div_ceil(GEMM_ROWS) } else { ph.rows }, nb.div_ceil(GEMM_MAXN), 1), (gemm_threads, 1, 1), gemm_shmem, &mut [
                 art.weights().ptr_arg(), xn.ptr_arg(), logits_h.ptr_arg(),
                 arg(&mut ph), arg(&mut nb), arg(&mut hxs), arg(&mut hos),
 
