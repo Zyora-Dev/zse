@@ -3,6 +3,7 @@
 //! Driver API bound by hand, no crates -- the same decision as the Metal
 //! backend, for the same reason.
 
+pub mod cublas;
 pub mod artifact;
 pub mod device;
 pub mod model;

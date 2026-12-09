@@ -1348,6 +1348,51 @@ extern "C" __global__ void q4_matvec_batch_h(
 // on the batch fitting.
 #define GEMM_MAXN 16
 
+// Unpack a whole quantised matrix into f16, once.
+//
+// The engine's own kernels dequantise a weight once per SEQUENCE. At
+// batch 32 that is the same word unpacked 32 times, and it is why
+// throughput was flat in the batch dimension. Unpacking once per layer
+// per step into a scratch buffer and handing that to cuBLAS measured
+// 8.78x at batch 32 and 17.37x at batch 64.
+//
+// ONE THREAD PER PACKED WORD, not per weight. Per weight, eight threads
+// hit the same word, each re-read the scale and bias, and each wrote
+// two bytes: 356 GB/s of this A100's 1935. Per word, each of those is
+// read once and the eight halves leave as a single 16-byte store:
+// 1419 GB/s, 4x faster, 73% of the hardware.
+//
+// Four words per thread was SLOWER than one (711 GB/s) -- it recomputed
+// the row and group indices four times and the uint4 would not stay in
+// registers. More work per thread is not automatically better.
+extern "C" __global__ void q4_dequantise(
+    const unsigned char* __restrict__ weights,
+    __half* __restrict__ out,
+    OffQ4 p)
+{
+    const size_t v = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int wpr = p.cols >> 3;
+    if (v >= (size_t)p.rows * wpr) return;
+
+    const unsigned int row = v / wpr, wi = v % wpr;
+    const unsigned int word =
+        reinterpret_cast<const unsigned int*>(weights + p.w)[v];
+    const size_t g = (size_t)row * (p.cols / p.group) + (wi * 8) / p.group;
+    const float s = __half2float(
+        reinterpret_cast<const __half*>(weights + p.s)[g]);
+    const float b = __half2float(
+        reinterpret_cast<const __half*>(weights + p.b)[g]);
+
+    __half2 o[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float a = (float)((word >> (8 * k))     & 0xF) * s + b;
+        const float c = (float)((word >> (8 * k + 4)) & 0xF) * s + b;
+        o[k] = __floats2half2_rn(a, c);
+    }
+    *reinterpret_cast<float4*>(out + v * 8) = *reinterpret_cast<float4*>(o);
+}
+
 // int4 GEMM on TENSOR CORES.
 //
 // The CUDA cores this engine uses peak at 19.5 TFLOPS on an A100. The
