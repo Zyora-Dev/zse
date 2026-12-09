@@ -6690,3 +6690,40 @@ That is where the 27x lives.
 
 Cold start and footprint, both architectural and unaffected by any
 vLLM tuning. Not throughput at width.
+
+### Why vLLM is 17.7x faster at batch 32: tensor cores
+
+Not scheduling, not batching logic, not bandwidth. Execution units.
+
+vLLM prints what it selected:
+
+  linear    | 128 | MarlinLinearKernel | layers[0-31] qkv/o/gate_up/down
+  attention |  32 | FLASH_ATTN         | layers[0-31] self_attn
+
+auto_awq.py repacks the AWQ checkpoint into Marlin's layout at load
+time: a tensor-core int4 GEMM whose weights are permuted offline so the
+dequantised values land where mma.sync fragments expect them.
+
+The arithmetic proves it independently of the log. Mistral-7B at batch
+32 is 461 GFLOP per decode step:
+
+  vllm  4796 tok/s = 150 steps/s -> 69 TFLOPS
+  zeru   269 tok/s = 8.4 steps/s -> 3.9 TFLOPS
+
+Against the A100:
+
+  fp32 CUDA core    19.5 TFLOPS   vllm would need 354%  IMPOSSIBLE
+  fp16 tensor core 312   TFLOPS   vllm at 22%           plausible
+
+So vLLM cannot be anywhere but tensor cores, and we are at 20% of the
+CUDA-core peak -- respectable for a dequantise-heavy kernel. Our kernels
+are near the ceiling of the units they use. The gap is 17.7x and the
+tensor-core advantage is 16x.
+
+That also bounds the FFN tiling win from the previous section: +52% was
+all bandwidth had to give, because arithmetic was already the ceiling.
+
+Closing it means a Marlin-class kernel -- mma.sync, offline weight
+permutation, double-buffered shared memory. Months of work, and it buys
+throughput at width only. Cold start (68x), footprint (7,997x) and batch
+1 (within 1.8x) are unaffected either way.
