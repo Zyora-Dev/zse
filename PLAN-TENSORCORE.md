@@ -1,0 +1,142 @@
+# Tensor-core int4 GEMM — plan
+
+Everything below is measured on the A100 80GB PCIe in use, not quoted
+from a spec sheet.
+
+## The gap
+
+```
+mma.sync (raw instruction, no memory)   261 TFLOPS   verified working
+fp32 CUDA cores                          19.5        what we issue today
+                                         13.4x       unused
+HBM                                    1935 GB/s     measured
+```
+
+One Mistral-7B FFN matmul at batch 32 (M=32, K=4096, N=14336):
+
+| weights | bytes | at 1935 GB/s | ceiling |
+|---|---:|---:|---:|
+| fp16 | 117.4 MB | 0.061 ms | 62 TFLOPS |
+| int4 | 29.4 MB | 0.015 ms | **248 TFLOPS** |
+
+`mma.sync` gives 261 and int4 bandwidth allows 248, so an int4
+tensor-core kernel is balanced on this chip. Neither unit idles. That
+is the design point.
+
+| | TFLOPS | % of 248 |
+|---|---:|---:|
+| zeru today (FMA) | 2.29 | 0.9% |
+| naive WMMA, fp16, 40 lines | 12.29 | — (20% of fp16's 62) |
+| vLLM / Marlin | 69 | 28% |
+| ceiling | 248 | 100% |
+
+The target is 0.9% -> ~28%, not 100%.
+
+## Why this is tractable for us specifically
+
+Marlin's one real trick is permuting weights so that after
+dequantisation every value already sits in the register `mma.sync`
+wants, with no runtime shuffle. vLLM must do that repacking **at load
+time** because they consume other people's checkpoints.
+
+We own the compiler. `zeru-compile/src/emit.rs` already decides weight
+layout and `FORMAT_VERSION` already exists for layout changes, so the
+permutation is a build-time change. Strictly less work than vLLM does.
+
+## What we already have
+
+- int4 affine quantisation, `value = nibble * scale + bias`
+- compile-time control of weight layout
+- format versioning for layout changes
+- nvcc PTX pipeline
+- `test_batch_kernels.rs` with a `compare()` harness for kernel-vs-kernel
+  correctness at a given tolerance
+
+## What is actually missing
+
+```
+ours:    d[k] = nibble*scale + bias;  t = fmaf(d[k], x[k], t);
+Marlin:  d[k] = nibble*scale + bias;  mma.sync(acc, a, b, acc);
+```
+
+The dequantise half is identical. The difference is one instruction and
+the register layout it demands: `mma.sync.m16n8k16` requires thread *t*
+to hold specific elements. Values in the wrong thread need `__shfl`, and
+those shuffles are what make naive attempts slower than plain FMA.
+
+## Stages
+
+Each stage is independently testable and independently shippable. No
+stage begins before the previous one is verified.
+
+### Stage 0 — a correctness harness for this kernel (half a day)
+
+Before any kernel work. Extend `test_batch_kernels.rs`:
+
+- a reference int4 GEMM on the host, f64 accumulation
+- `compare()` the existing `q4_gemm_batch_h` against it at every shape
+  the models actually use (M in 1,8,32; K,N from llama/mistral/qwen/gemma)
+- assert a relative error bound, not an exact match
+
+Why first: the new kernel must be judged against a reference, not
+against the old kernel, or two wrong kernels agree.
+
+### Stage 1 — WMMA int4, no permutation (3 days)
+
+Dequantise a weight tile into shared memory as fp16, then
+`wmma::mma_sync` over it. WMMA's `load_matrix_sync` handles the
+register layout, so no permutation is needed yet.
+
+- new kernel `q4_gemm_wmma`, selected only for M >= 16 and only for
+  dense models, behind `ZERU_WMMA=1`
+- Stage 0 harness must pass before it is measured
+- expected 2.29 -> 10-12 TFLOPS
+
+Risk: shared-memory pressure limits occupancy. Mitigation: tile K, which
+is what the staging is for.
+
+### Stage 2 — offline permutation, raw mma.sync (1 week)
+
+Replace WMMA with the raw instruction and remove the shuffles by
+permuting the weights at compile time.
+
+- `emit.rs` writes weights in `mma.sync` fragment order
+- `FORMAT_VERSION` bump; the runtime refuses an old artifact rather than
+  reading it wrongly
+- `zeru show` reports the layout so a mismatch is visible
+- expected 10-12 -> ~25 TFLOPS
+
+Risk: this is the step that silently corrupts output if the permutation
+is wrong. Mitigation: Stage 0's reference comparison, plus the existing
+`all N sequences IDENTICAL` check at batch.
+
+### Stage 3 — cp.async double buffering (1 week)
+
+Stream the next tile while the current one computes.
+
+- expected ~25 -> 40+ TFLOPS
+
+### Stage 4 — tile tuning per model shape (ongoing)
+
+- expected to approach 69, which is where vLLM sits
+
+## Stop conditions
+
+- Stage 1 under 8 TFLOPS: the approach is wrong for our shapes, stop and
+  reassess rather than continuing to Stage 2.
+- Any stage that fails the Stage 0 harness: revert, do not tune.
+- Any stage that regresses batch 1: keep both kernels and select on M.
+
+## What this does not touch
+
+Cold start (0.26 s vs 17.7 s), install footprint (1.2 MB vs 9.4 GB) and
+batch-1 throughput are unaffected by any of this. They are architectural
+and already ahead.
+
+## Separate, cheaper work
+
+Batch 1 loses 1.8x to vLLM and it is latency, not arithmetic: 24 kernel
+launches per layer x 32 layers = 768 per token, against 2.8 GB of weight
+traffic that should take 1.4 ms but takes 8.8 ms. Fusing launches is
+days, not weeks, and helps the single-user case that fast cold start is
+already aimed at. It does not conflict with any stage above.
