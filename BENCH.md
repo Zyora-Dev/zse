@@ -6634,3 +6634,59 @@ So the original diagnosis rested on numbers that do not reproduce. No
 further optimisation should be attempted here until a baseline is run
 several times and its spread is known. Measuring once and building on
 it is how this change got made.
+
+---
+
+## vLLM 0.35.0 head-to-head, on the FIXED engine (2026-12-09)
+
+A100 80GB PCIe. Both engines int4 (ours MLX-affine, theirs AWQ). vLLM at
+full strength -- no enforce_eager, CUDA graphs and torch.compile ON.
+Median of 3, serialised on an idle GPU, correctness asserted before any
+timing and a DIVERGED run reported as such rather than as a number.
+
+Supersedes every earlier throughput table here: those were measured
+before 9c0972b, when only the sequence in slot 0 was prefilled and the
+other 31 of 32 decoded from an empty KV cache.
+
+### Aggregate tok/s
+
+  model  batch       zeru        vllm
+  7B     1          121.0       214.1
+  7B     8          168.7      1591.7
+  7B     32         174.3      4795.7
+  0.5B   1          468.0       460.1
+  0.5B   8         1507.8      3258.4
+  0.5B   32        1938.9     11089.1
+
+### Precision-neutral
+
+  cold start   0.26 s vs 17.7 s        68x
+  install      1.2 MB vs 9,596 MB   7,997x
+  packages     0 vs 201
+
+### Correctness, both int4
+
+  zeru 7B    264,2990,302,21695,28725,8844,28725,304,1524
+  zeru 0.5B  12095,11,323,279,6722,315,279,3639,4180
+  batch 32   all 64 sequences IDENTICAL
+
+### The finding
+
+Scaling batch 1 -> 32 on the 7B:
+
+  vllm   214 -> 4796   22.4x
+  zeru   121 ->  174    1.4x
+
+At batch 1 we are competitive, and at 0.5B batch 1 we tie. The entire
+loss is failure to exploit width. Step cost scales 3.85x for 4x the
+work (p50 47.6 ms at batch 8, 183.3 ms at batch 32), which is what
+running 32 matvecs instead of one GEMM over 32 rows looks like.
+
+q4_gemm_batch_h exists and `wide` selects it unconditionally, so either
+it is not a real GEMM or it is launched in a shape that serialises.
+That is where the 27x lives.
+
+### What is publishable
+
+Cold start and footprint, both architectural and unaffected by any
+vLLM tuning. Not throughput at width.
