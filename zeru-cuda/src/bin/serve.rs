@@ -399,9 +399,30 @@ fn main() {
     let cublas = zeru_cuda::cublas::Cublas::new();
     // Three f16 scratch matrices, reused every layer. 235 MB on a 7B.
     // Only allocated when the path can actually run.
+    // Where the cuBLAS path starts paying. The dequantise is per layer
+    // per step and flat in batch, so it is amortised over more rows as
+    // the batch grows; below the crossover the old kernel wins. The
+    // crossover is measured, not assumed. Mistral-7B on an A100, this
+    // path against the FMA kernel, 64 tokens per sequence:
+    //
+    //   batch    old   cuBLAS   gain
+    //       1  121.9     42.6   0.34x
+    //       2  157.2     82.3   0.52x
+    //       4  204.2    161.3   0.78x
+    //       8  230.9    308.5   1.33x
+    //      12  242.2    448.5   1.85x
+    //      16  245.8    582.1   2.36x
+    //
+    // So 8, not the 16 this was first set to by estimate. Below 8 the
+    // per-layer unpack is not amortised over enough rows and the old
+    // kernel wins; the gate keeps it.
+    let cublas_min: u32 = std::env::var("ZERU_CUBLAS_MIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
     let use_cublas = cublas.is_some()
         && is_dense
-        && b >= 16
+        && b >= cublas_min as usize
         && std::env::var("ZERU_NO_CUBLAS").is_err();
     // One more scratch for the attention projections. q, k, v and o
     // are all per layer like the FFN, so the same unpack-once argument
@@ -439,7 +460,7 @@ fn main() {
         // "qkv alone fails, o alone fails, qkv+o passes" -- that look
         // like an engine fault and are a harness fault.
         eprintln!(
-            "  cuBLAS active (batch {b} >= 16): ffn={} qkv={} o={}",
+            "  cuBLAS active (batch {b} >= {cublas_min}): ffn={} qkv={} o={}",
             std::env::var("ZERU_NO_CUBLAS_FFN").is_err(),
             std::env::var("ZERU_NO_CUBLAS_QKV").is_err(),
             std::env::var("ZERU_NO_CUBLAS_O").is_err(),
@@ -1061,7 +1082,7 @@ fn main() {
                     // on some families (Qwen2 on q/k/v), which cuBLAS
                     // cannot add, so the fast path is only taken when
                     // there is none.
-                    if use_cublas && nb >= 16 && pp.has_bias == 0
+                    if use_cublas && nb >= cublas_min && pp.has_bias == 0
                         && std::env::var("ZERU_NO_CUBLAS_QKV").is_err() {
                         let cb = cublas.as_ref().expect("use_cublas");
                         cb.set_stream(cap_raw);
@@ -1209,7 +1230,7 @@ fn main() {
                 // Output projection into f32, then residual + norm.
                 let mut po2 = l.o;
                 let (mut xs, mut os) = (qdim as u32, dm as u32);
-                if use_cublas && nb >= 16 && po2.has_bias == 0
+                if use_cublas && nb >= cublas_min && po2.has_bias == 0
                     && std::env::var("ZERU_NO_CUBLAS_O").is_err() {
                     let cb = cublas.as_ref().expect("use_cublas");
                     cb.set_stream(cap_raw);
@@ -1340,7 +1361,7 @@ fn main() {
                 // all of it on CUDA cores. Only for a dense model --
                 // an MoE batch picks different experts per sequence,
                 // so there is no single matrix to unpack.
-                let cb_ok = use_cublas && nb >= 16
+                let cb_ok = use_cublas && nb >= cublas_min
                     && std::env::var("ZERU_NO_CUBLAS_FFN").is_err();
                 if cb_ok {
                     let cb = cublas.as_ref().expect("checked by use_cublas");
