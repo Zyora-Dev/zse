@@ -1417,12 +1417,36 @@ fn main() {
         // its own prediction, and that is output. The scheduler knows
         // which, so the loop asks it rather than keeping a parallel
         // map that can disagree.
-        // Every prompt is resident by here: the prefill pass above runs
-        // until it is.
-        let feed = toks.clone();
+        // NOT every prompt is resident by here. The prefill pass above
+        // runs for slot 0 only -- a chunked pass writes its positions
+        // into device slots 0..n, so a sequence at slot i > 0 would
+        // have its prompt written through slot 0's state. Everything
+        // else has to walk its prompt one token per pass through this
+        // path, which is what the prefill gate's own comment says and
+        // what this loop did not do.
+        //
+        // It fed `toks` -- the sampled token -- to every sequence,
+        // including those whose prompt had not been written yet. Those
+        // sequences decoded from an empty KV cache and produced
+        // confident nonsense: at batch 2 with four sequences, slots 0
+        // and 2 were right and slots 1 and 3 were identically wrong.
+        // The engine's own divergence check had been reporting it
+        // since continuous batching was built.
+        //
+        // `consume_prompt` returns the next prompt token while one is
+        // left, and None once the prompt is resident -- which is the
+        // signal that the sample is real output. Asking it, rather
+        // than reading `prefilling()`, is what keeps the two apart:
+        // consuming the last token empties `pending` while that token
+        // is still on its way through the model.
+        let mut feed = Vec::with_capacity(ids.len());
         for (i, id) in ids.iter().enumerate() {
-            {
-                {
+            match sched.consume_prompt(*id) {
+                // Prompt left: feed it, and throw the sample away --
+                // it is a prediction from a partial prompt.
+                Some(t) => feed.push(t),
+                // Prompt resident: this sample is real output.
+                None => {
                     live.entry(*id).or_default().push(toks[i]);
                     // Publish the moment the token exists, not when
                     // the sequence retires. A dead receiver means the
@@ -1431,6 +1455,7 @@ fn main() {
                     if let Some(tx) = reply.get(id) {
                         let _ = tx.send(zeru_cuda::http::Event::Token(toks[i]));
                     }
+                    feed.push(toks[i]);
                 }
             }
         }
