@@ -403,6 +403,16 @@ fn main() {
         && is_dense
         && b >= 16
         && std::env::var("ZERU_NO_CUBLAS").is_err();
+    // One more scratch for the attention projections. q, k, v and o
+    // are all per layer like the FFN, so the same unpack-once argument
+    // applies; the lm_head is not -- it runs once per step against a
+    // 262 MB matrix, so unpacking it would cost more than it saves.
+    let proj_max = (qdim.max(kvdim).max(dm)) * dm;
+    let sc_p = if use_cublas {
+        Some(d.alloc(proj_max * 2).unwrap())
+    } else {
+        None
+    };
     let (sc_g, sc_u, sc_d, ffn_g, ffn_u, ffn_h) = if use_cublas {
         (
             Some(d.alloc(ffn * dm * 2).unwrap()),
@@ -1028,7 +1038,32 @@ fn main() {
                 ] {
                     let mut pp = p;
                     let (mut xs, mut os) = (dm as u32, odim);
-                    if wide {
+                    // Same argument as the FFN: unpack once per layer
+                    // per step rather than once per sequence, then let
+                    // cuBLAS do the matmul. These carry a learned bias
+                    // on some families (Qwen2 on q/k/v), which cuBLAS
+                    // cannot add, so the fast path is only taken when
+                    // there is none.
+                    if use_cublas && nb >= 16 && pp.has_bias == 0 {
+                        let cb = cublas.as_ref().expect("use_cublas");
+                        cb.set_stream(cap_raw);
+                        let sp = sc_p.as_ref().expect("use_cublas");
+                        let mut qp = OffQ4 { w: pp.w, s: pp.s, b: pp.b, bias: 0,
+                            rows: pp.rows, cols: pp.cols, group, has_bias: 0 };
+                        let nwp = (pp.rows as usize * pp.cols as usize / 8) as u32;
+                        f_deq.launch((nwp.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                            art.weights().ptr_arg(), sp.ptr_arg(), arg(&mut qp),
+                        ]).unwrap();
+                        // SAFETY: device memory in this context, sized
+                        // for these shapes at allocation.
+                        unsafe {
+                            cb.hgemm_rowmajor(
+                                sp.device_ptr() as *const u16,
+                                xn.device_ptr() as *const u16,
+                                out.device_ptr() as *mut u16,
+                                pp.rows as usize, nb as usize, pp.cols as usize);
+                        }
+                    } else if wide {
                         f_gemm
                             .launch((pp.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
                         art.weights().ptr_arg(), xn.ptr_arg(), out.ptr_arg(),
@@ -1156,7 +1191,26 @@ fn main() {
                 // Output projection into f32, then residual + norm.
                 let mut po2 = l.o;
                 let (mut xs, mut os) = (qdim as u32, dm as u32);
-                if wide {
+                if use_cublas && nb >= 16 && po2.has_bias == 0 {
+                    let cb = cublas.as_ref().expect("use_cublas");
+                    cb.set_stream(cap_raw);
+                    let sp = sc_p.as_ref().expect("use_cublas");
+                    let mut qo = OffQ4 { w: po2.w, s: po2.s, b: po2.b, bias: 0,
+                        rows: po2.rows, cols: po2.cols, group, has_bias: 0 };
+                    let nwo = (po2.rows as usize * po2.cols as usize / 8) as u32;
+                    f_deq.launch((nwo.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(), sp.ptr_arg(), arg(&mut qo),
+                    ]).unwrap();
+                    // SAFETY: device memory in this context, sized at
+                    // allocation for the largest per-layer projection.
+                    unsafe {
+                        cb.hgemm_rowmajor(
+                            sp.device_ptr() as *const u16,
+                            ao.device_ptr() as *const u16,
+                            oh.device_ptr() as *mut u16,
+                            po2.rows as usize, nb as usize, po2.cols as usize);
+                    }
+                } else if wide {
                     f_gemm
                         .launch((po2.rows, nb.div_ceil(GEMM_MAXN), 1), (128, 1, 1), 0, &mut [
                     art.weights().ptr_arg(), ao.ptr_arg(), oh.ptr_arg(),
