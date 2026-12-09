@@ -500,16 +500,11 @@ fn cmd_chat(args: &[String]) {
     // of it was right for raw completion, where the model continues the
     // text, and reads as the model repeating the question here.
     //
-    // Stop sequences are tokens, so a template's end-of-turn marker can
-    // arrive as trailing text rather than as a stop id. Trim the ones
-    // our templates emit so the terminal shows the answer alone.
-    let mut reply = out.trim().to_string();
-    for marker in ["<end_of_turn>", "<|im_end|>", "</s>", "<|endoftext|>", "<eos>"] {
-        if let Some(i) = reply.find(marker) {
-            reply.truncate(i);
-        }
-    }
-    println!("\x1b[1m{}\x1b[0m", reply.trim_end());
+    // No marker-trimming here: the server drops the stop token before
+    // it is ever decoded, so the reply arrives clean. Stripping it
+    // again in the client would hide a regression in that path rather
+    // than report it.
+    println!("\x1b[1m{}\x1b[0m", out.trim());
 }
 
 /// A JSON string literal, with the escapes a prompt can contain.

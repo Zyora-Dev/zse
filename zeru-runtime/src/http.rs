@@ -465,6 +465,15 @@ Connection: close\r\n\r\n"
                             break;
                         }
                         Event::Token(t) => {
+                            // A stop token ENDS the turn; it is not part
+                            // of what the model said. Decoding it emits
+                            // the template's marker -- "<end_of_turn>",
+                            // "<|im_end|>" -- into the reply, where every
+                            // OpenAI client shows it as text the
+                            // assistant wrote.
+                            if s.stop.contains(&t) {
+                                break;
+                            }
                             toks.push(t);
                             let whole = (s.decode_bytes)(&toks);
                             if whole.len() <= sent {
@@ -505,7 +514,14 @@ Connection: close\r\n\r\n"
                 let mut refused: Option<String> = None;
                 while let Ok(ev) = rx.recv() {
                     match ev {
-                        Event::Token(t) => toks.push(t),
+                        Event::Token(t) => {
+                            // As above: the stop token is the end of the
+                            // turn, not content.
+                            if s.stop.contains(&t) {
+                                break;
+                            }
+                            toks.push(t);
+                        }
                         Event::Refused(why) => {
                             refused = Some(why);
                             break;
