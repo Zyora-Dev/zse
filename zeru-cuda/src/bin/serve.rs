@@ -408,10 +408,18 @@ fn main() {
     // applies; the lm_head is not -- it runs once per step against a
     // 262 MB matrix, so unpacking it would cost more than it saves.
     let proj_max = (qdim.max(kvdim).max(dm)) * dm;
-    let sc_p = if use_cublas {
-        Some(d.alloc(proj_max * 2).unwrap())
+    // One scratch PER projection, not one shared by all four. The FFN
+    // path gives each matrix its own and is correct; this one shared a
+    // buffer across q, k, v and o and diverged at batch >= 16.
+    let (sc_p, sc_pk, sc_pv, sc_po) = if use_cublas {
+        (
+            Some(d.alloc(proj_max * 2).unwrap()),
+            Some(d.alloc(proj_max * 2).unwrap()),
+            Some(d.alloc(proj_max * 2).unwrap()),
+            Some(d.alloc(proj_max * 2).unwrap()),
+        )
     } else {
-        None
+        (None, None, None, None)
     };
     let (sc_g, sc_u, sc_d, ffn_g, ffn_u, ffn_h) = if use_cublas {
         (
@@ -426,7 +434,16 @@ fn main() {
         (None, None, None, None, None, None)
     };
     if use_cublas {
-        eprintln!("  cuBLAS FFN path active (batch {b} >= 16)");
+        // Name every site that is actually on. A bisect that cannot
+        // see which switches took effect produces contradictions --
+        // "qkv alone fails, o alone fails, qkv+o passes" -- that look
+        // like an engine fault and are a harness fault.
+        eprintln!(
+            "  cuBLAS active (batch {b} >= 16): ffn={} qkv={} o={}",
+            std::env::var("ZERU_NO_CUBLAS_FFN").is_err(),
+            std::env::var("ZERU_NO_CUBLAS_QKV").is_err(),
+            std::env::var("ZERU_NO_CUBLAS_O").is_err(),
+        );
     }
 
     let page = 16u32;
@@ -1031,10 +1048,10 @@ fn main() {
                     .unwrap();
 
                 // q, k, v: one launch each over the whole batch.
-                for (p, out, odim) in [
-                    (l.q, &qb, qdim as u32),
-                    (l.k, &kb, kvdim as u32),
-                    (l.v, &vb, kvdim as u32),
+                for (p, out, odim, scr) in [
+                    (l.q, &qb, qdim as u32, &sc_p),
+                    (l.k, &kb, kvdim as u32, &sc_pk),
+                    (l.v, &vb, kvdim as u32, &sc_pv),
                 ] {
                     let mut pp = p;
                     let (mut xs, mut os) = (dm as u32, odim);
@@ -1044,10 +1061,11 @@ fn main() {
                     // on some families (Qwen2 on q/k/v), which cuBLAS
                     // cannot add, so the fast path is only taken when
                     // there is none.
-                    if use_cublas && nb >= 16 && pp.has_bias == 0 {
+                    if use_cublas && nb >= 16 && pp.has_bias == 0
+                        && std::env::var("ZERU_NO_CUBLAS_QKV").is_err() {
                         let cb = cublas.as_ref().expect("use_cublas");
                         cb.set_stream(cap_raw);
-                        let sp = sc_p.as_ref().expect("use_cublas");
+                        let sp = scr.as_ref().expect("use_cublas");
                         let mut qp = OffQ4 { w: pp.w, s: pp.s, b: pp.b, bias: 0,
                             rows: pp.rows, cols: pp.cols, group, has_bias: 0 };
                         let nwp = (pp.rows as usize * pp.cols as usize / 8) as u32;
@@ -1191,10 +1209,11 @@ fn main() {
                 // Output projection into f32, then residual + norm.
                 let mut po2 = l.o;
                 let (mut xs, mut os) = (qdim as u32, dm as u32);
-                if use_cublas && nb >= 16 && po2.has_bias == 0 {
+                if use_cublas && nb >= 16 && po2.has_bias == 0
+                    && std::env::var("ZERU_NO_CUBLAS_O").is_err() {
                     let cb = cublas.as_ref().expect("use_cublas");
                     cb.set_stream(cap_raw);
-                    let sp = sc_p.as_ref().expect("use_cublas");
+                    let sp = sc_po.as_ref().expect("use_cublas");
                     let mut qo = OffQ4 { w: po2.w, s: po2.s, b: po2.b, bias: 0,
                         rows: po2.rows, cols: po2.cols, group, has_bias: 0 };
                     let nwo = (po2.rows as usize * po2.cols as usize / 8) as u32;
@@ -1321,7 +1340,8 @@ fn main() {
                 // all of it on CUDA cores. Only for a dense model --
                 // an MoE batch picks different experts per sequence,
                 // so there is no single matrix to unpack.
-                let cb_ok = use_cublas && nb >= 16;
+                let cb_ok = use_cublas && nb >= 16
+                    && std::env::var("ZERU_NO_CUBLAS_FFN").is_err();
                 if cb_ok {
                     let cb = cublas.as_ref().expect("checked by use_cublas");
                     // Put cuBLAS on the SAME stream as our kernels.
@@ -1716,12 +1736,41 @@ fn main() {
         println!("  all {} sequences IDENTICAL", produced.len());
     } else {
         println!("  SEQUENCES DIVERGED -- they share a prompt and decode greedily");
-        for (id, t) in produced.iter().take(4) {
+        // Name the FIRST sequence that differs and the position it
+        // differs at. Printing the first four at eight tokens says
+        // nothing when the fault is in sequence 40 at token 31, which
+        // is what a width-dependent bug looks like.
+        for (i, (id, t)) in produced.iter().enumerate() {
+            if *t == first {
+                continue;
+            }
+            let at = t
+                .iter()
+                .zip(first.iter())
+                .position(|(a, b)| a != b);
+            match at {
+                Some(k) => println!(
+                    "    seq {id} (index {i}) differs at token {k}: {} vs {}",
+                    t[k], first[k]
+                ),
+                None => println!(
+                    "    seq {id} (index {i}) is a {} -token prefix of {}",
+                    t.len(),
+                    first.len()
+                ),
+            }
             println!(
-                "    seq {id}: {}",
-                t.iter().take(8).map(|x| x.to_string()).collect::<Vec<_>>().join(",")
+                "      got  {}",
+                t.iter().take(12).map(|x| x.to_string()).collect::<Vec<_>>().join(",")
             );
+            println!(
+                "      want {}",
+                first.iter().take(12).map(|x| x.to_string()).collect::<Vec<_>>().join(",")
+            );
+            break;
         }
+        let ndiff = produced.iter().filter(|(_, t)| *t != first).count();
+        println!("    {ndiff} of {} sequences differ", produced.len());
         std::process::exit(1);
     }
 }

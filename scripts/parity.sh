@@ -23,7 +23,10 @@ for art in "$STOREDIR"/*.zeru; do
   fi
 
   bad=""
-  for b in 1 4 8; do
+  # 16 and 32 are not optional: the cuBLAS path only engages at
+  # batch >= 16, so a sweep that stops at 8 cannot see a bug in it.
+  # One shipped twice before this line existed.
+  for b in 1 4 8 16 32; do
     s=$(timeout 400 ./target/release/serve "$art" --batch $b --tokens 7 --prompt "$ids" 2>/dev/null \
         | grep -o 'first sequence:.*' | cut -d' ' -f3 | cut -d, -f1-7)
     [ -z "$s" ] && { bad="b$b: serve produced nothing"; break; }
