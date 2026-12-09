@@ -1,0 +1,283 @@
+<title>Zeru Throughput Investigation</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+:root{
+  --bg:#fbfaf8; --surface:#ffffff; --fg:#1a1a17; --muted:#6b6862;
+  --line:#e3e0d9; --accent:#9a4a1e; --accent-soft:#f2e6dd;
+  --good:#2d6a3f; --bad:#a33224; --flat:#8a7f6d;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#171614; --surface:#201e1b; --fg:#eceae5; --muted:#a39d93;
+  --line:#34312c; --accent:#e08a56; --accent-soft:#33261d;
+  --good:#7bbd8d; --bad:#e58b7c; --flat:#a89a85; color-scheme:dark;
+}}
+:root[data-theme="dark"]{
+  --bg:#171614; --surface:#201e1b; --fg:#eceae5; --muted:#a39d93;
+  --line:#34312c; --accent:#e08a56; --accent-soft:#33261d;
+  --good:#7bbd8d; --bad:#e58b7c; --flat:#a89a85; color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);
+  font:15px/1.65 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  margin:0;-webkit-font-smoothing:antialiased}
+.wrap{max-width:62rem;margin:0 auto;
+  padding-left:max(16px,env(safe-area-inset-left,0px));
+  padding-right:max(16px,env(safe-area-inset-right,0px));
+  padding-block:3rem 4rem}
+h1{font-size:clamp(1.7rem,4.5vw,2.5rem);line-height:1.15;margin:0 0 .4rem;
+  letter-spacing:-.02em;text-wrap:balance;font-weight:650}
+.sub{color:var(--muted);font-size:1.02rem;margin:0 0 .5rem}
+.meta{font-family:var(--mono);font-size:.78rem;color:var(--muted);
+  border-top:1px solid var(--line);padding-top:.7rem;margin-top:1.4rem}
+h2{font-size:1.2rem;margin:2.8rem 0 .3rem;letter-spacing:-.01em;font-weight:620}
+h2 .n{color:var(--accent);font-family:var(--mono);font-size:.82rem;
+  margin-right:.5rem;font-weight:500}
+h3{font-size:.97rem;margin:1.7rem 0 .4rem;font-weight:620}
+p{margin:.65rem 0}
+.lede{font-size:1.06rem;border-left:2.5px solid var(--accent);
+  padding-left:1rem;margin:1.6rem 0;color:var(--fg)}
+table{border-collapse:collapse;width:100%;font-family:var(--mono);
+  font-size:.83rem;margin:.9rem 0}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+th,td{padding:.42rem .7rem;text-align:right;border-bottom:1px solid var(--line);
+  white-space:nowrap}
+th{color:var(--muted);font-weight:500;font-size:.73rem;
+  text-transform:uppercase;letter-spacing:.07em;border-bottom:1px solid var(--fg)}
+th:first-child,td:first-child{text-align:left}
+tbody tr:last-child td{border-bottom:none}
+.good{color:var(--good)}.bad{color:var(--bad)}.flat{color:var(--flat)}
+.hi{background:var(--accent-soft)}
+.card{background:var(--surface);border:1px solid var(--line);
+  border-radius:9px;padding:1.1rem 1.25rem;margin:1.1rem 0}
+.verdict{display:inline-block;font-family:var(--mono);font-size:.68rem;
+  text-transform:uppercase;letter-spacing:.08em;padding:.17rem .5rem;
+  border-radius:3px;margin-bottom:.5rem;font-weight:600}
+.v-no{background:var(--bad);color:var(--bg)}
+.v-yes{background:var(--good);color:var(--bg)}
+code{font-family:var(--mono);font-size:.87em;background:var(--accent-soft);
+  padding:.1em .32em;border-radius:3px}
+.note{color:var(--muted);font-size:.89rem}
+ul{padding-left:1.1rem;margin:.6rem 0}li{margin:.3rem 0}
+.big{font-family:var(--mono);font-size:clamp(1.5rem,4vw,2rem);
+  color:var(--accent);font-weight:600;letter-spacing:-.02em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+  gap:.8rem;margin:1.1rem 0}
+.stat{background:var(--surface);border:1px solid var(--line);
+  border-radius:8px;padding:.85rem 1rem;min-width:0}
+.stat .k{font-size:.72rem;color:var(--muted);text-transform:uppercase;
+  letter-spacing:.07em;margin-bottom:.25rem}
+.stat .v{font-family:var(--mono);font-size:1.25rem;font-weight:600}
+</style>
+
+<div class="wrap">
+
+<h1>Where Zeru's throughput goes</h1>
+<p class="sub">Five measured hypotheses, one fix, and a diagnosis that
+turned out to be wrong twice.</p>
+<div class="meta">Mistral-7B int4 &middot; NVIDIA A100 80GB PCIe &middot;
+64 tokens/sequence &middot; 2026-12-09</div>
+
+<p class="lede">A correctness bug was blocking the comparison; it is
+fixed and batch 32 went 269 &rarr; 1100 tok/s. The remaining gap to
+vLLM is <strong>not</strong> memory bandwidth, tiling, or the
+dequantise round-trip. Four separate attempts to find a memory problem
+all came back flat. The cost is arithmetic: our FMA loop runs at 2.26
+TFLOPS where cuBLAS gets 45.96 on the same card.</p>
+
+<h2><span class="n">01</span>The fix that unblocked everything</h2>
+
+<p>Projections through cuBLAS produced wrong tokens on 31 of 32
+sequences from token 45, deterministically, at batch &ge; 16. The cause:
+<code>q</code>, <code>k</code>, <code>v</code> and <code>o_proj</code>
+all dequantised into a <em>single shared</em> scratch buffer. The FFN
+path was correct throughout because it already gives each matrix its
+own buffer &mdash; that difference is the whole bug.</p>
+
+<div class="scroll"><table>
+<thead><tr><th>batch</th><th>before fix</th><th>after fix</th><th>gain</th></tr></thead>
+<tbody>
+<tr><td>16</td><td>246.3</td><td>569.3</td><td class="good">2.31&times;</td></tr>
+<tr><td>32</td><td>269.5</td><td>1084.7</td><td class="good">4.02&times;</td></tr>
+<tr><td>64</td><td>278.1</td><td>1805.4</td><td class="good">6.49&times;</td></tr>
+</tbody></table></div>
+
+<div class="card">
+<h3 style="margin-top:0">Why it shipped twice</h3>
+<p><code>parity.sh</code> swept batch 1, 4 and 8. The cuBLAS guard was
+<code>&ge; 16</code>. The test could not reach the code it was meant to
+cover, so the suite stayed green while the engine was wrong. It now
+sweeps 16 and 32 as well.</p>
+</div>
+
+<h2><span class="n">02</span>A threshold set by estimate, not measurement</h2>
+
+<p>The cuBLAS path engaged at batch 16 on the reasoning that the
+per-layer dequantise would not amortise below it. Measured, the
+crossover is 8.</p>
+
+<div class="scroll"><table>
+<thead><tr><th>batch</th><th>FMA kernel</th><th>cuBLAS</th><th>ratio</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>121.9</td><td>42.6</td><td class="bad">0.34&times;</td></tr>
+<tr><td>2</td><td>157.2</td><td>82.3</td><td class="bad">0.52&times;</td></tr>
+<tr><td>4</td><td>204.2</td><td>161.3</td><td class="bad">0.78&times;</td></tr>
+<tr class="hi"><td>8</td><td>230.9</td><td>308.5</td><td class="good">1.33&times;</td></tr>
+<tr><td>12</td><td>242.2</td><td>448.5</td><td class="good">1.85&times;</td></tr>
+<tr><td>16</td><td>245.8</td><td>582.1</td><td class="good">2.36&times;</td></tr>
+</tbody></table></div>
+
+<p>Below 8 the unpack genuinely dominates, so the gate stays &mdash; at
+the measured value. Batch 8 went 231 &rarr; 306 tok/s. It is also
+overridable, because the crossover is a property of the model shape and
+8 is one model's answer.</p>
+
+<h2><span class="n">03</span>The real question: step time scales with batch</h2>
+
+<p>Weights are read <strong>once per step</strong>, regardless of how
+many sequences are in flight. So a weight-bound engine holds step time
+flat as batch grows. Ours does not.</p>
+
+<div class="scroll"><table>
+<thead><tr><th>batch</th><th>step time</th><th>implied weight bandwidth</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>8.66 ms</td><td class="good">469 GB/s</td></tr>
+<tr><td>8</td><td>25.5 ms</td><td class="bad">159 GB/s</td></tr>
+<tr><td>32</td><td>28.9 ms</td><td class="bad">140 GB/s</td></tr>
+<tr><td>64</td><td>34.4 ms</td><td class="bad">118 GB/s</td></tr>
+</tbody></table></div>
+
+<p>With cuBLAS disabled the pattern is starker and almost perfectly
+linear &mdash; roughly <strong>4.3 ms per added sequence</strong>:
+9.1 &rarr; 13.4 &rarr; 20.3 &rarr; 35.1 ms for batch 1, 2, 4, 8. We pay
+per-sequence for work that is per-step.</p>
+
+<h2><span class="n">04</span>Four hypotheses, four rejections</h2>
+
+<p>Each was a plausible memory explanation. Each was measured rather
+than argued, and each came back flat or worse.</p>
+
+<div class="card">
+<span class="verdict v-no">rejected</span>
+<h3 style="margin-top:0">The dequantise round-trip</h3>
+<p>int4 read &rarr; f16 write &rarr; f16 read moves 5&times; the bytes
+Marlin does. Removing it makes the step <strong>119.8 ms instead of
+28.7</strong>. It is a 4&times; win, not a cost.</p>
+</div>
+
+<div class="card">
+<span class="verdict v-no">rejected</span>
+<h3 style="margin-top:0">Narrow weight loads</h3>
+<p>The matvec issues a 4-byte load per thread. A <code>uint4</code>
+variant doing identical arithmetic measured <strong>8732 µs against
+8738 µs</strong>. No change.</p>
+</div>
+
+<div class="card">
+<span class="verdict v-no">rejected</span>
+<h3 style="margin-top:0">Attention chunk count</h3>
+<p><code>nc</code> was pinned at 32 regardless of real sequence length,
+so a 6-token sequence launched 32 chunks per head per sequence. Scaling
+it to the longest live sequence measured <strong>0.93&times; to
+1.03&times;</strong>. Empty chunks already exit early. Kept anyway since
+it is correct, with <code>nc</code> added to the CUDA-graph key.</p>
+</div>
+
+<div class="card">
+<span class="verdict v-no">rejected</span>
+<h3 style="margin-top:0">Activation reuse &mdash; two attempts</h3>
+<p>Our <code>q4_gemm_batch_h</code> re-reads the activation vector from
+global memory in the innermost loop, once per sequence per word. Two
+retiles targeted it:</p>
+<div class="scroll"><table>
+<thead><tr><th>batch</th><th>current</th><th>rows&nbsp;per&nbsp;thread</th><th>rows&nbsp;per&nbsp;warp</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>9101</td><td class="bad">16563</td><td class="flat">10745</td></tr>
+<tr><td>4</td><td>20262</td><td class="bad">33261</td><td class="flat">20910</td></tr>
+<tr><td>8</td><td>35100</td><td class="bad">56123</td><td class="flat">34896</td></tr>
+<tr><td>16</td><td>65669</td><td class="bad">110883</td><td class="flat">63700</td></tr>
+</tbody></table></div>
+<p class="note">µs per step, cuBLAS off. The first looped rows inside
+each thread &mdash; 0.6&times;, because eight separated rows per thread
+destroys warp coalescing: it trades activation traffic for weight
+traffic, and weights are the larger stream. The second gave each row its
+own warp so lanes still walk one row contiguously. That recovered the
+loss exactly and <strong>nothing more</strong>.</p>
+</div>
+
+<h2><span class="n">05</span>What that actually proves</h2>
+
+<p class="lede">All three kernel shapes converge on ~4.3 ms per added
+sequence. If the activation re-read were the cost, removing it would
+have helped. It did not &mdash; so the kernel was never waiting on that
+memory.</p>
+
+<p>The cost is the FMA loop itself, on CUDA cores:</p>
+
+<div class="grid">
+<div class="stat"><div class="k">our FMA kernel</div><div class="v">2.26 TF</div></div>
+<div class="stat"><div class="k">our WMMA attempt</div><div class="v">3.05 TF</div></div>
+<div class="stat"><div class="k">plain fp16 WMMA</div><div class="v">12.29 TF</div></div>
+<div class="stat"><div class="k">cuBLAS</div><div class="v" style="color:var(--good)">45.96 TF</div></div>
+</div>
+
+<p>A better memory shape cannot help a compute-bound loop. That is now
+measured from two independent directions, and it means cuBLAS is not
+winning because it has a smarter matmul &mdash; it is winning because it
+is the only code here that uses the tensor cores at all.</p>
+
+<h2><span class="n">06</span>Where we stand against vLLM</h2>
+
+<p>Both engines int4, same prompt, same 64 tokens, same card. vLLM
+0.35.0 with AWQ, Marlin kernels, FlashAttention and CUDA graphs.</p>
+
+<div class="scroll"><table>
+<thead><tr><th>batch</th><th>zeru before</th><th>zeru now</th><th>vLLM</th><th>ratio</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>122.0</td><td>114.8</td><td>213.7</td><td>0.54&times;</td></tr>
+<tr><td>8</td><td>231.0</td><td>302.4</td><td>1585.3</td><td>0.19&times;</td></tr>
+<tr><td>16</td><td>246.3</td><td>584.6</td><td>2849.3</td><td>0.21&times;</td></tr>
+<tr><td>32</td><td>269.5</td><td>1099.8</td><td>4876.8</td><td>0.23&times;</td></tr>
+<tr><td>64</td><td>278.1</td><td>1884.3</td><td>6191.6</td><td>0.30&times;</td></tr>
+</tbody></table></div>
+
+<p>We are behind at every width. Batch 32 improved 4.1&times; this
+session and the gap closed from 18&times; to 4.4&times;. Our curve is
+steeper than theirs, so the ratio improves as batch grows.</p>
+
+<p class="note"><strong>Stated rather than buried:</strong> vLLM's wall
+times are 0.30&ndash;0.66 s, short enough that load effects could be a
+few percent. Its prefix caching is on by default and all prompts in a
+batch are identical, which flatters its prefill; ours includes prefill
+with no such cache. Neither changes the direction of the result.</p>
+
+<h2><span class="n">07</span>What is left</h2>
+
+<ul>
+<li><strong>Batch 1&ndash;7 is the untouched case.</strong> cuBLAS
+cannot help below its measured crossover, so these widths still run the
+2.26 TFLOPS kernel. Batch 1 at 469 GB/s is the one healthy datapoint;
+its gap is launch latency &mdash; 768 kernel launches per token &mdash;
+not arithmetic.</li>
+<li><strong>Tensor cores or cuBLAS everywhere.</strong> Confirmed twice
+over as the only route past 4.3 ms/sequence. Stage 1 of the tensor-core
+plan was measured at 3.05 TFLOPS and abandoned; cuBLAS at 45.96 is the
+cheaper path.</li>
+<li><strong>Metal gets none of this.</strong> All the cuBLAS work is
+CUDA-only.</li>
+</ul>
+
+<h2><span class="n">08</span>Verification</h2>
+
+<p>All 11 artifacts &mdash; gemma2, llama &times;2, mistral, olmoe,
+phi3, qwen2 &times;4, qwen3_moe &mdash; pass parity at batch 1, 4, 8, 16
+and 32 against <code>run</code> as ground truth. Both unwired kernels
+produce correct output at every width and sit behind flags with their
+measurements recorded in the source.</p>
+
+<div class="meta">5 commits: 073de65 scratch-buffer fix &middot; f631a8b
+measured threshold &middot; 11dfda3 step-time measurements &middot;
+6271fa6 per-sequence diagnosis &middot; e6cffb7 two retiles, both
+rejected</div>
+
+</div>
