@@ -439,9 +439,15 @@ fn cmd_chat(args: &[String]) {
     // minutes, not seconds -- so wait on the port rather than on a
     // fixed number of attempts, and say what is happening. A silent
     // five-minute pause is indistinguishable from a hang.
-    let url = format!("http://127.0.0.1:{port}/v1/completions");
+    // /v1/chat/completions, not /v1/completions: the chat endpoint
+    // wraps the prompt in the model's own template, which is what makes
+    // an instruction-tuned model ANSWER rather than continue the text.
+    // Asking Gemma "Name one colour." through the raw completion
+    // endpoint returned "What is the name of the largest country in the
+    // world" -- a plausible next sentence, and not a reply.
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let body = format!(
-        "{{\"model\":\"m\",\"prompt\":{},\"max_tokens\":{n}}}",
+        "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":{}}}],\"max_tokens\":{n}}}",
         json_string(&prompt)
     );
     let sz = std::fs::metadata(&art).map(|m| m.len()).unwrap_or(0);
@@ -472,7 +478,11 @@ fn cmd_chat(args: &[String]) {
             .output();
         if let Ok(o) = r {
             let s = String::from_utf8_lossy(&o.stdout);
-            if let Some(t) = field(&s, "\"text\":") {
+            // The chat endpoint returns the reply under
+            // message.content, where the completion endpoint used
+            // "text". A reply may legitimately be empty, so break on
+            // the FIELD being present, not on it being non-empty.
+            if let Some(t) = field(&s, "\"content\":") {
                 out = t;
                 break;
             }
@@ -486,15 +496,20 @@ fn cmd_chat(args: &[String]) {
         eprintln!("zeru: no reply from the engine");
         std::process::exit(1);
     }
-    // The model's continuation usually begins with its own leading
-    // space; add one only when it does not, so the two halves join
-    // the way they will in any client.
-    let sep = if out.starts_with(' ') || prompt.ends_with(' ') {
-        ""
-    } else {
-        " "
-    };
-    println!("{prompt}{sep}\x1b[1m{}\x1b[0m", out.trim_end());
+    // A chat reply stands on its own; echoing the prompt back in front
+    // of it was right for raw completion, where the model continues the
+    // text, and reads as the model repeating the question here.
+    //
+    // Stop sequences are tokens, so a template's end-of-turn marker can
+    // arrive as trailing text rather than as a stop id. Trim the ones
+    // our templates emit so the terminal shows the answer alone.
+    let mut reply = out.trim().to_string();
+    for marker in ["<end_of_turn>", "<|im_end|>", "</s>", "<|endoftext|>", "<eos>"] {
+        if let Some(i) = reply.find(marker) {
+            reply.truncate(i);
+        }
+    }
+    println!("\x1b[1m{}\x1b[0m", reply.trim_end());
 }
 
 /// A JSON string literal, with the escapes a prompt can contain.
