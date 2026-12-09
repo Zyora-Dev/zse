@@ -171,3 +171,65 @@ launches per layer x 32 layers = 768 per token, against 2.8 GB of weight
 traffic that should take 1.4 ms but takes 8.8 ms. Fusing launches is
 days, not weeks, and helps the single-user case that fast cold start is
 already aimed at. It does not conflict with any stage above.
+
+---
+
+## The answer was not to write the kernel at all
+
+Stage 1 failed at 3.05 TFLOPS. Three alternatives were measured instead
+of assumed, and one of them is 8.78x.
+
+### Dequantise once per layer, then cuBLAS
+
+A weight is unpacked once per LAYER per STEP rather than once per
+SEQUENCE, and the matmul runs on NVIDIA's tensor-core GEMM instead of
+our CUDA-core FMA. Measured on the Mistral-7B FFN shape:
+
+| batch | FMA (current) | deq + cuBLAS | gain |
+|---:|---:|---:|---:|
+| 32 | 1.665 ms / 2.26 TF | 0.190 ms / 19.82 TF | **8.78x** |
+| 64 | 3.310 ms / 2.27 TF | 0.191 ms / 39.44 TF | **17.37x** |
+
+max relative difference 0.0114, zero elements over 2%, both batches.
+
+The shape of it matters more than the ratio: **our cost doubles from
+batch 32 to 64 and the new path does not move at all.** The dequantise
+is per layer per step, so it is flat in batch where ours is linear. The
+advantage grows exactly where we were losing.
+
+cuBLAS reached 90.62 TFLOPS at batch 64. vLLM measured 69 end to end.
+The matmul is no longer what we lose on.
+
+### The dequantise kernel shape is most of the win
+
+| version | time | bandwidth |
+|---|---:|---:|
+| one thread per weight | 0.413 ms | 356 GB/s (18%) |
+| **one thread per packed word** | **0.103 ms** | **1419 GB/s (73%)** |
+| four words per thread | 0.207 ms | 711 GB/s (37%) |
+
+One thread per weight had eight threads hitting the same packed word,
+each re-reading scale and bias and each writing 2 bytes. One thread per
+word reads each of those once and writes 8 halves as a single 16-byte
+store.
+
+Four words per thread was SLOWER than one: it recomputed row and group
+indices four times and the compiler could not keep the uint4 in
+registers. More work per thread is not automatically better.
+
+### Why this beats writing our own kernel
+
+  our FMA kernel          2.26 TFLOPS
+  our WMMA attempt        3.05
+  a plain fp16 WMMA probe 12.29
+  cuBLAS                  45.96
+
+Every hand-written version loses to cuBLAS by a wide margin. Stage 2's
+weight permutation would be worth doing only to beat 45.96, which is
+not where we are.
+
+### Cost
+
+A scratch buffer of one layer's weights in f16 -- 117 MB for
+Mistral-7B, reused across layers. Pays above batch ~16; below that the
+0.103 ms dominates and the current kernel is better. One branch.
