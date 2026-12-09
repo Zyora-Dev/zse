@@ -1,143 +1,177 @@
-# Zeru
+<div align="center">
 
-An inference engine for language models. Own compiler, own quantiser, own
-kernels, own runtime, own tokeniser. No third-party dependencies -- the
-vendor GPU API is bound by hand.
+# ZSE — Zyora Server Engine
 
-Three goals: **fast cold start**, **running models larger than memory**, and
-**throughput**.
+**An LLM inference engine with no third-party dependencies.**
 
-## Status
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org/)
+[![Dependencies](https://img.shields.io/badge/dependencies-zero-success)](#no-dependencies-means-no-dependencies)
+[![Backends](https://img.shields.io/badge/backends-CUDA%20%7C%20Metal-informational)](#backends)
 
-Seven architectures, dense and MoE, compiled from raw HuggingFace
-checkpoints and served over an OpenAI-compatible API.
+[Website](https://zllm.in) · [Sponsor](https://github.com/sponsors/Zyora-Dev)
+
+</div>
+
+---
+
+ZSE compiles a HuggingFace checkpoint into a single mapped artifact and
+executes it. No PyTorch, no ggml, no ONNX, no candle. The GPU APIs are
+hand-bound: the CUDA driver API through its C ABI, Metal through
+`objc_msgSend`. The quantiser, the tokenizer, the kernels, the scheduler
+and the HTTP server are all in this repository.
+
+Three things it is built for: **fast cold start**, **running models
+larger than memory**, and **throughput**.
+
+## Quick start
+
+```bash
+cargo build --release
+
+./target/release/zeru get Qwen/Qwen2.5-0.5B-Instruct   # fetch a checkpoint
+./target/release/zeru build model-qwen2.5-0.5b-instruct # compile it
+./target/release/zeru chat qwen2 "What is the capital of France?"
+```
+
+```
+The capital of France is Paris.
+```
+
+Serving speaks the OpenAI API, so existing clients work unchanged:
+
+```bash
+./target/release/zeru serve qwen2 --port 8080
+```
+
+```bash
+curl localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"m","messages":[{"role":"user","content":"Name one colour."}]}'
+```
+
+## Commands
 
 | | |
 |---|---|
-| Throughput | 1740 tok/s at batch 8, 3476 at batch 32 (A100, Qwen2.5-0.5B) |
-| Both GPUs | 2510 tok/s aggregate, 99.4% scaling |
-| Time to first token | 1.7 s for a 2500-token prompt |
-| Larger than memory | Qwen3-30B on 1.02 GB of 17.17 GB, identical output |
-| Cold start | 174 ms with the weight holder |
-| Dependencies | none |
+| `zeru ls` | what is on this machine |
+| `zeru get <org/model>` | fetch a checkpoint from HuggingFace |
+| `zeru build <dir>` | compile a checkpoint into an artifact |
+| `zeru serve <name>` | serve it, OpenAI-compatible |
+| `zeru chat <name>` | one prompt, one answer |
+| `zeru show <name>` | what is inside an artifact |
+| `zeru rm <name>` | delete an artifact |
 
-Measured on an A100 80GB. `BENCH.md` has the method, every number, and the
-mistakes made getting them.
+A `<name>` is any unambiguous prefix: `zeru serve qwen` is enough.
 
-| Architecture | Example |
-|---|---|
-| llama | TinyLlama-1.1B |
-| mistral | Mistral-7B-v0.1 |
-| phi3 | Phi-3-mini-4k (fused projections) |
-| gemma2 | gemma-2-2b (sandwich norms, head_dim 256) |
-| qwen2 | Qwen2.5-0.5B |
-| qwen3_moe | Qwen3-30B-A3B |
-| olmoe | OLMoE-1B-7B |
+## Backends
 
-## Install
-
-Rust, and the CUDA driver -- the driver API, not the toolkit runtime. On a
-Linux/CUDA host the workspace manifest differs, because `zeru-metal` does
-not build off macOS:
-
-```
-git clone <repo> && cd zeru
-cp Cargo-linux.toml Cargo.toml        # Linux/CUDA hosts only
-cargo build --release
-```
-
-Recompiling kernels needs `nvcc`; the checked-in PTX is enough to run:
-
-```
-cd zeru-cuda/kernels && nvcc -ptx -arch=sm_80 -O3 offset.cu -o offset.ptx
-```
-
-`-arch` must match the card: `sm_80` for A100, `sm_89` for L40S, `sm_90`
-for H100.
-
-## Use
-
-One command fronts everything:
-
-```
-$ zeru
-zeru — an inference engine with no dependencies
-  3 models ready, 6.83 GB
-    phi3 4b g64            2.29 GB  1407af
-    mistral 4b g64         4.26 GB  0f6469
-    qwen2 4b g64           0.28 GB  e43cf7
-
-$ zeru get Qwen/Qwen2.5-0.5B-Instruct   # fetch a checkpoint
-$ zeru build model-qwen2.5-0.5b-instruct
-  0.95 GB -> 0.48 GB in 6.7 s
-
-$ zeru chat qwen2 "Water boils at"
-Water boils at 100 degrees Celsius.
-
-$ zeru serve qwen2 --port 8080
-  http://127.0.0.1:8080/v1/chat/completions
-```
-
-The server speaks `/v1/chat/completions` and `/v1/completions`, with SSE
-streaming, `temperature`, `top_k`, `top_p` and `seed`. Any OpenAI client
-works against it.
-
-A model name is the architecture, a file prefix, or six characters of the
-id. Ambiguity is an error rather than a guess: serving the wrong model
-produces fluent output and no complaint.
-
-### Quantisation
-
-Zeru quantises its own weights -- 4-bit affine, group 64 by default -- so a
-raw BF16 checkpoint compiles directly with no MLX in the pipeline. Measured
-against the raw weights, ours is slightly tighter than MLX's on every
-tensor (9.38% relative RMS against 9.53%), and ~9% is the 4-bit floor
-rather than a defect.
-
-`--group` trades size for accuracy:
-
-```
-  group 32    8.07% error   0.625 bytes/weight
-  group 64    9.38%         0.562
-  group 128  10.69%         0.531
-```
-
-### Larger than memory
-
-An MoE model can stream its experts from disk, holding a bounded working
-set. Qwen3-30B runs on 1.02 GB of its 17.17 GB with byte-identical output.
-The cost is real -- a host read is 26.71 GB/s against VRAM's 675.63 -- and
-`BENCH.md` records where it goes.
-
-## Crates
-
-| Crate | Purpose | GPU needed |
+| | CUDA | Metal |
 |---|---|---|
-| `zeru-format` | Artifact format: the compiler/runtime contract | no |
-| `zeru-compile` | `zeruc`, the quantiser, the tokeniser, the `zeru` CLI | no |
-| `zeru-runtime` | mmap loader, raw syscalls | no |
-| `zeru-cache` | Expert cache: LFU over threaded `pread` | no |
-| `zeru-cachesim` | Cache policy simulator | no |
-| `zeru-cuda` | CUDA backend: kernels, batching, HTTP server | **yes** |
-| `zeru-metal` | Metal backend -- predates the current format | **yes** |
+| single-sequence decode | ✅ | ✅ |
+| batched serving | ✅ | ✅ |
+| continuous batching | ✅ | ✅ |
+| OpenAI HTTP API | ✅ | ✅ |
+| sampling (temperature / top-k / top-p / seed) | ✅ | ✅ |
+| paged attention | ✅ | ✅ |
+| chunked prefill | ✅ | — |
+| multi-GPU | ✅ | — |
+| CUDA graphs | ✅ | n/a |
 
-`zeru-metal` has not been run since the CUDA work began and is behind the
-artifact format. It compiles; it is not current.
+ROCm is not supported.
 
-## Design decisions
+## Verified
 
-See `DECISIONS.md`. The short version: Rust for compiler and runtime so they
-share one definition of the artifact format; Metal first because that was the
-development machine; CUDA second because that is where deployment happens;
-no PyTorch, ggml or ONNX because an engine that pulls 734 packages is not a
-stack you own.
+Every architecture below is checked by comparing `serve` against `run`
+on the same artifact, at batch widths 1, 4 and 8, asserting on the token
+ids rather than on whether a reply arrived.
 
-## Testing
+**CUDA** (A100, 11 artifacts): llama, mistral, phi3, gemma2, qwen2,
+qwen3_moe, olmoe.
+
+**Metal** (Apple Silicon, 4 artifacts): llama, gemma2, qwen2, olmoe —
+each producing token-for-token identical output to the CUDA runtime on
+the same bytes.
 
 ```
-cargo test --release
+./scripts/check.sh
+
+  harness     6 passed     the test harness can detect its own failures
+  unit      169 passed
+  parity     11 passed     serve == run, every artifact, every width
+  sampling    7 passed     seeds reproduce, top-k/top-p actually cut
+  hostile     7 passed     malformed JSON, oversized bodies, 20 concurrent
+  all stages passed
 ```
 
-79 tests. The 36 in `zeru-metal` need a real GPU and will not run in CI --
-GitHub's macOS runners have no Metal access. CI builds everything and runs
-the 43 portable tests; the GPU tests are run locally.
+## How it works
+
+A checkpoint is compiled once, ahead of time, into a `.zeru` artifact: a
+header, a flat op tape, a tensor table and the quantised weights. At run
+time the engine opens the file, validates the header, maps it, and
+executes the tape. There is no graph construction, no module tree and no
+Python at startup — the work a conventional engine does on every launch
+has already happened.
+
+**Quantisation** is 4-bit MLX-style affine: `value = nibble * scale +
+bias`, eight nibbles to a `u32`, group size 64 by default. `qcompare`
+measures our error against MLX's on the same weights, dequantising both
+against the original BF16 rather than judging by sample completions:
+
+```bash
+cargo run --release --bin qcompare -- <raw-checkpoint> <mlx-checkpoint>
+```
+
+**Behaviour travels in the artifact, not in the code.** Whether a model
+uses GeLU or SiLU, offset-one norm weights, sandwich norms, sliding
+windows, logit softcapping or additive attention biases is read from the
+checkpoint by the compiler and recorded as flags. The runtime never asks
+what family a model belongs to, so a new model is a compiler change
+rather than a runtime one.
+
+**The KV cache is paged** — fixed-size blocks plus a per-sequence block
+table — which is what lets many sequences share one pool without each
+reserving its worst case. Sequences are admitted and retired every step,
+so a finished request frees its slot immediately rather than the whole
+batch waiting for its slowest member.
+
+## No dependencies means no dependencies
+
+```toml
+[dependencies]
+```
+
+That is the whole dependency section of every crate in this workspace.
+The CUDA driver API is bound through its C ABI and the PTX is compiled
+by `nvcc` at build time; Metal is bound through `objc_msgSend` with the
+shaders inline as MSL source. Safetensors parsing, BPE and SentencePiece
+tokenisation, the quantiser and the HTTP server are all implemented
+here.
+
+## Layout
+
+| | |
+|---|---|
+| `zeru-format/` | the artifact format: header, tape, tensor table, tokenizer |
+| `zeru-compile/` | checkpoint → artifact, the quantiser, and the `zeru` CLI |
+| `zeru-runtime/` | mapping, the continuous-batching scheduler, the HTTP layer |
+| `zeru-cuda/` | the CUDA backend and its kernels |
+| `zeru-metal/` | the Metal backend and its shaders |
+| `zeru-cache/` | the expert cache, for models larger than memory |
+| `zeru-cachesim/` | replaying traces against cache policies, offline |
+| `scripts/` | the test suite — `./scripts/check.sh` runs all of it |
+
+`zeru-runtime` holds what both backends share. The scheduler and the
+HTTP layer live there rather than in a backend, so a fix to continuous
+batching lands on CUDA and Metal at once.
+
+## Requirements
+
+- Rust (stable)
+- For CUDA: an NVIDIA driver and the CUDA toolkit for `nvcc`. The PTX is
+  built for `sm_80` by default; set `ZERU_CUDA_ARCH` for another target.
+- For Metal: Apple Silicon
+
+## License
+
+Apache-2.0.
