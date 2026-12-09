@@ -2525,3 +2525,85 @@ extern "C" __global__ void map_experts_to_slots(
         sel[i] = slot;
     }
 }
+
+// Same arithmetic as q4_matvec_batch_h, one difference: each thread
+// loads SIXTEEN bytes of packed weight instead of four.
+//
+// The narrow version issues a 4-byte load per thread. One row of 4096
+// columns is 512 packed words, so a 256-thread block retires the row
+// in two iterations and has at most 1 KB in flight. An A100 needs far
+// more outstanding bytes per block than that to reach its bandwidth,
+// and the measured read rate was 150 GB/s against a 1607 GB/s
+// roofline -- under a tenth.
+//
+// uint4 gives each thread four words, so the same row is covered with
+// four times the bytes in flight per thread and a single wide
+// transaction per thread rather than four narrow ones.
+extern "C" __global__ void q4_matvec_batch_wide(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    OffQ4 p,
+    unsigned int batch,
+    unsigned int x_stride,
+    unsigned int out_stride)
+{
+    const unsigned int row = blockIdx.x;
+    const unsigned int seq = blockIdx.y;
+    if (row >= p.rows || seq >= batch) return;
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+    // Four packed words per thread, so the row is walked in uint4s.
+    const unsigned int quads = words_per_row >> 2;
+
+    const uint4* wr4 = reinterpret_cast<const uint4*>(
+        reinterpret_cast<const unsigned int*>(weights + p.w)
+        + (size_t)row * words_per_row);
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s)
+        + (size_t)row * groups_per_row;
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b)
+        + (size_t)row * groups_per_row;
+    const __half* xs = x + (size_t)seq * x_stride;
+
+    float acc = 0.0f;
+    for (unsigned int q = tid; q < quads; q += tcount) {
+        const uint4 w4 = wr4[q];
+        const unsigned int v0 = q << 2;
+        const unsigned int ws_[4] = { w4.x, w4.y, w4.z, w4.w };
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned int v = v0 + j;
+            const unsigned int g = v / words_per_group;
+            acc += q4_dot8_off(ws_[j], xs + (v << 3),
+                               __half2float(sc[g]), __half2float(bi[g]));
+        }
+    }
+    // Any tail the uint4 loop could not cover, one word at a time.
+    for (unsigned int v = (quads << 2) + tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        acc += q4_dot8_off(wr4 ? reinterpret_cast<const unsigned int*>(wr4)[v] : 0u,
+                           xs + (v << 3),
+                           __half2float(sc[g]), __half2float(bi[g]));
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+    __shared__ float ws2[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) ws2[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int nw = (tcount + 31) >> 5;
+        float t = 0.0f;
+        for (unsigned int i = 0; i < nw; ++i) t += ws2[i];
+        if (p.has_bias) {
+            t += __half2float(
+                reinterpret_cast<const __half*>(weights + p.bias)[row]);
+        }
+        out[(size_t)seq * out_stride + row] = __float2half(t);
+    }
+}

@@ -357,7 +357,15 @@ fn main() {
     let f_norm = moff.function("rmsnorm_batch").unwrap();
     let f_norm_heads = moff.function("rmsnorm_heads_batch").unwrap();
     let f_accum = moff.function("accum_rmsnorm_batch").unwrap();
-    let f_mv = moff.function("q4_matvec_batch_h").unwrap();
+    // The narrow kernel issues a 4-byte weight load per thread and
+    // measured ~150 GB/s against a 1607 GB/s roofline. The wide one is
+    // the same arithmetic over uint4 loads. Selected by flag until it
+    // is measured on the real path.
+    let f_mv = if std::env::var("ZERU_WIDE_MV").is_ok() {
+        moff.function("q4_matvec_batch_wide").unwrap()
+    } else {
+        moff.function("q4_matvec_batch_h").unwrap()
+    };
     // Same arithmetic, one weight row against many sequences. Decode
     // has one position per sequence and gains nothing; a prefill pass
     // has many positions of one sequence, and there the matvec reads
