@@ -817,7 +817,7 @@ use crate::safetensors::*;
 
 #[test]
 fn safetensors_reads_real_checkpoint() {
-    let path = "/Users/a/Projects/aries/trace-capture/model-olmoe/model.safetensors";
+    let path = "trace-capture/model-olmoe/model.safetensors";
     let Ok(st) = SafeTensors::open(path) else {
         eprintln!("skipping: checkpoint not present");
         return;
@@ -851,7 +851,7 @@ fn safetensors_reads_real_checkpoint() {
 
 #[test]
 fn safetensors_rejects_dtype_mismatch() {
-    let path = "/Users/a/Projects/aries/trace-capture/model-olmoe/model.safetensors";
+    let path = "trace-capture/model-olmoe/model.safetensors";
     let Ok(st) = SafeTensors::open(path) else {
         return;
     };
@@ -863,7 +863,7 @@ fn safetensors_rejects_dtype_mismatch() {
 
 #[test]
 fn safetensors_rejects_missing_tensor() {
-    let path = "/Users/a/Projects/aries/trace-capture/model-olmoe/model.safetensors";
+    let path = "trace-capture/model-olmoe/model.safetensors";
     let Ok(st) = SafeTensors::open(path) else {
         return;
     };
@@ -1013,7 +1013,7 @@ fn slotmap_layers_are_independent() {
 fn slotmap_hit_rate_matches_simulated_trace() {
     // Replay the real OLMoE routing trace and check the hit rate lands
     // where the simulator said: 16 slots -> ~54%.
-    let path = "/Users/a/Projects/aries/trace-capture/trace-olmoe.bin";
+    let path = "trace-capture/trace-olmoe.bin";
     let Ok(raw) = std::fs::read(path) else {
         eprintln!("skipping: trace not present");
         return;

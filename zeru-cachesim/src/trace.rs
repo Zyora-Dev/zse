@@ -173,7 +173,7 @@ impl Rng {
 impl Trace {
     /// Load a trace captured from a real model.
     ///
-    /// Format (little-endian), written by trace-capture/capture.py:
+    /// Format (little-endian), as captured from a reference run:
     ///   magic "ZTRC" (4 bytes)
     ///   n_layers u32, n_experts u32, n_active u32, n_tokens u32
     ///   then n_tokens * n_layers * n_active u16 expert ids

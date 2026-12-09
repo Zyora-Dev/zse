@@ -98,7 +98,7 @@ fn main() {
     let dir = args
         .get(1)
         .map(String::as_str)
-        .unwrap_or("/Users/a/Projects/aries/trace-capture/model-olmoe");
+        .unwrap_or("trace-capture/model-olmoe");
     let tokens: Vec<u32> = args
         .get(2)
         .map(|s| s.split(',').filter_map(|t| t.trim().parse().ok()).collect())

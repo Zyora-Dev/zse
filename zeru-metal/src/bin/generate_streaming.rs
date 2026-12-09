@@ -91,7 +91,7 @@ fn main() {
     let dir = a
         .get(1)
         .map(String::as_str)
-        .unwrap_or("/Users/a/Projects/aries/trace-capture/model-olmoe");
+        .unwrap_or("trace-capture/model-olmoe");
     let expert_file = a
         .get(2)
         .map(String::as_str)

@@ -66,7 +66,7 @@ struct Layer {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let dir = a.get(1).map(String::as_str).unwrap_or("/home/zyora/zeru/model-olmoe");
+    let dir = a.get(1).map(String::as_str).unwrap_or("model-olmoe");
     let tokens: Vec<u32> = a.get(2)
         .map(|s| s.split(',').filter_map(|t| t.trim().parse().ok()).collect())
         .unwrap_or_else(|| vec![510, 5347, 273, 6181, 310]);

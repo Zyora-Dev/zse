@@ -32,7 +32,7 @@ fn main() {
     let trace = a
         .get(1)
         .map(String::as_str)
-        .unwrap_or("/Users/a/Projects/aries/trace-capture/trace-olmoe.bin");
+        .unwrap_or("trace-capture/trace-olmoe.bin");
     let slots: u16 = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(16);
     // Per-layer compute time. Default 200us is a plausible order of
     // magnitude for one MoE layer's attention + expert matmuls on an M5.

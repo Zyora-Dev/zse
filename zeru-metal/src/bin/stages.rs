@@ -52,7 +52,7 @@ fn time<F: Fn(&Encoder)>(d: &Device, reps: usize, f: F) -> f64 {
 }
 
 fn main() {
-    let dir = "/Users/a/Projects/aries/trace-capture/model-olmoe";
+    let dir = "trace-capture/model-olmoe";
     let cfg =
         ModelConfig::from_json(&std::fs::read_to_string(format!("{dir}/config.json")).unwrap())
             .unwrap();

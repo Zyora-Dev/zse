@@ -13,7 +13,7 @@ fn main() {
     let dir = args
         .get(1)
         .map(String::as_str)
-        .unwrap_or("/Users/a/Projects/aries/trace-capture/model-olmoe");
+        .unwrap_or("trace-capture/model-olmoe");
     let out = args
         .get(2)
         .map(String::as_str)
