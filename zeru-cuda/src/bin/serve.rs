@@ -935,7 +935,17 @@ fn main() {
         let (mut nb, mut zero_i32) = (nb_run, 0i32);
         let (mut nh, mut hdu) = (shape.n_heads, hd as u32);
         let mut theta = h.shape.rope_theta;
-        let mut nc = n_chunks;
+        // Chunks only need to cover the longest live sequence, not the
+        // whole reserved context. nc was pinned at n_chunks (32 for any
+        // large max_ctx), so a 6-token sequence still launched 32
+        // chunks per head per sequence and every empty one still cost a
+        // block. Scale it to the real length.
+        let longest = sched.lengths().iter().copied().max().unwrap_or(1) + 1;
+        let mut nc = if std::env::var("ZERU_FIXED_NC").is_ok() {
+            n_chunks
+        } else {
+            (longest.div_ceil(32)).clamp(1, n_chunks)
+        };
         let mut nex = shape.n_experts;
         let mut ktop = na as u32;
         let mut vs = vocab as u32;
@@ -982,7 +992,12 @@ fn main() {
             .seqs()
             .iter()
             .any(|q| sampling.get(&q.id).map(|c| c.temperature > 0.0).unwrap_or(false));
-        let graph_key = nb_run * 2 + any_sampled as u32;
+        // nc is in the key too. It is baked into the captured launch
+        // dimensions, so a graph captured at nc=1 would keep scanning
+        // one chunk as the context grew past 32 tokens and attention
+        // would silently read a prefix. Width and sampling alone are
+        // not enough once nc varies.
+        let graph_key = (nb_run * 2 + any_sampled as u32) * 64 + nc;
         let capturing = use_graphs && !graphs.contains_key(&graph_key);
         let replaying = use_graphs && !capturing;
         if capturing {
