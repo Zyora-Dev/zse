@@ -14,7 +14,7 @@ members = [
 # workspace values would then be dead, and a later change to one would
 # silently not apply.
 [workspace.package]
-version = "0.0.1"
+version = "3.0.0"
 edition = "2021"
 license = "Apache-2.0"
 

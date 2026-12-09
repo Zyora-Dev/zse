@@ -9,7 +9,7 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-zero-success)](#no-dependencies-means-no-dependencies)
 [![Backends](https://img.shields.io/badge/backends-CUDA%20%7C%20Metal-informational)](#backends)
 
-[Website](https://zllm.in) · [Sponsor](https://github.com/sponsors/Zyora-Dev)
+[Website](https://zyoralabs.com) · [Sponsor](https://github.com/sponsors/Zyora-Dev)
 
 </div>
 
