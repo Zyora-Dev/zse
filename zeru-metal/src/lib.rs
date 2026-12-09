@@ -4,6 +4,7 @@
 //! project owns its stack, and the needed surface is about twenty selectors.
 
 pub mod artifact;
+pub mod batched;
 pub mod attention;
 pub mod decode;
 pub mod device;

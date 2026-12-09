@@ -1,0 +1,935 @@
+//! Batched Metal kernels: one threadgroup per sequence.
+//!
+//! The single-token kernels in `decode.rs`, `model.rs` and `matmul.rs`
+//! each serve one sequence. Serving many concurrent requests means
+//! either running those once per sequence -- which multiplies an
+//! already launch-bound workload by the batch width -- or giving every
+//! kernel a sequence dimension. These are the latter.
+//!
+//! The convention throughout: `batch` is the number of live sequences,
+//! activations are `[batch][d]` row-major, and the grid's x (or y, where
+//! x indexes rows) is the sequence. A kernel that cannot find work for
+//! its sequence returns rather than clamping, because a clamped index
+//! silently computes another sequence's answer.
+//!
+//! These mirror `zeru-cuda/kernels/offset.cu`'s `*_batch` kernels
+//! semantically, including `offset_one` on every norm: the Gemma
+//! convention has to survive batching, and a norm that quietly drops it
+//! is the kind of divergence that only shows up on one model family.
+
+pub const BATCHED_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// Shared by every batched norm. `offset_one` selects Gemma's (1 + w)
+// weight convention; see rmsnorm_off1 in decode.rs.
+inline float norm_weight(half w, uint offset_one)
+{
+    return offset_one ? (1.0f + float(w)) : float(w);
+}
+
+// RMSNorm over a batch: one threadgroup per sequence.
+kernel void rmsnorm_batch(device const half* x        [[buffer(0)]],
+                          device const uchar* weights [[buffer(1)]],
+                          device half* out            [[buffer(2)]],
+                          constant ulong& w_off       [[buffer(3)]],
+                          constant uint& d            [[buffer(4)]],
+                          constant float& eps         [[buffer(5)]],
+                          constant uint& batch        [[buffer(6)]],
+                          constant uint& offset_one   [[buffer(7)]],
+                          uint3 gid  [[threadgroup_position_in_grid]],
+                          uint3 tid3 [[thread_position_in_threadgroup]],
+                          uint3 tpg  [[threads_per_threadgroup]],
+                          uint lane  [[thread_index_in_simdgroup]],
+                          uint sgid  [[simdgroup_index_in_threadgroup]])
+{
+    const uint seq = gid.x;
+    if (seq >= batch) return;
+    device const half* weight = (device const half*)(weights + w_off);
+    device const half* xs = x + (ulong)seq * d;
+    device half* os = out + (ulong)seq * d;
+    const uint tid = tid3.x, n = tpg.x;
+
+    float sum = 0.0f;
+    for (uint i = tid; i < d; i += n) {
+        const float v = float(xs[i]);
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[32];
+    threadgroup float scale_sh;
+    if (lane == 0) partial[sgid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        const uint nsg = (n + 31) / 32;
+        for (uint i = 0; i < nsg; ++i) t += partial[i];
+        scale_sh = rsqrt(t / float(d) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sc = scale_sh;
+    for (uint i = tid; i < d; i += n) {
+        os[i] = half(float(xs[i]) * sc * norm_weight(weight[i], offset_one));
+    }
+}
+
+// Residual add fused with the norm of the result, per sequence.
+// `residual += src`, then `out = norm(residual)`.
+kernel void accum_rmsnorm_batch(device half* residual      [[buffer(0)]],
+                                device const half* src     [[buffer(1)]],
+                                device const uchar* weights[[buffer(2)]],
+                                device half* out           [[buffer(3)]],
+                                constant ulong& w_off      [[buffer(4)]],
+                                constant uint& d           [[buffer(5)]],
+                                constant float& eps        [[buffer(6)]],
+                                constant uint& batch       [[buffer(7)]],
+                                constant uint& offset_one  [[buffer(8)]],
+                                uint3 gid  [[threadgroup_position_in_grid]],
+                                uint3 tid3 [[thread_position_in_threadgroup]],
+                                uint3 tpg  [[threads_per_threadgroup]],
+                                uint lane  [[thread_index_in_simdgroup]],
+                                uint sgid  [[simdgroup_index_in_threadgroup]])
+{
+    const uint seq = gid.x;
+    if (seq >= batch) return;
+    device const half* weight = (device const half*)(weights + w_off);
+    device half* rs = residual + (ulong)seq * d;
+    device const half* ss = src + (ulong)seq * d;
+    device half* os = out + (ulong)seq * d;
+    const uint tid = tid3.x, n = tpg.x;
+
+    float sum = 0.0f;
+    for (uint i = tid; i < d; i += n) {
+        const float v = float(rs[i]) + float(ss[i]);
+        rs[i] = half(v);
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[32];
+    threadgroup float scale_sh;
+    if (lane == 0) partial[sgid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        const uint nsg = (n + 31) / 32;
+        for (uint i = 0; i < nsg; ++i) t += partial[i];
+        scale_sh = rsqrt(t / float(d) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sc = scale_sh;
+    for (uint i = tid; i < d; i += n) {
+        os[i] = half(float(rs[i]) * sc * norm_weight(weight[i], offset_one));
+    }
+}
+
+// Gemma's sandwich norm across a batch: norm `src`, add into residual.
+kernel void norm_then_accum_batch(device half* residual      [[buffer(0)]],
+                                  device const float* src    [[buffer(1)]],
+                                  device const uchar* weights[[buffer(2)]],
+                                  constant ulong& w_off      [[buffer(3)]],
+                                  constant uint& d           [[buffer(4)]],
+                                  constant float& eps        [[buffer(5)]],
+                                  constant uint& batch       [[buffer(6)]],
+                                  constant uint& offset_one  [[buffer(7)]],
+                                  uint3 gid  [[threadgroup_position_in_grid]],
+                                  uint3 tid3 [[thread_position_in_threadgroup]],
+                                  uint3 tpg  [[threads_per_threadgroup]],
+                                  uint lane  [[thread_index_in_simdgroup]],
+                                  uint sgid  [[simdgroup_index_in_threadgroup]])
+{
+    const uint seq = gid.x;
+    if (seq >= batch) return;
+    device const half* weight = (device const half*)(weights + w_off);
+    device half* rs = residual + (ulong)seq * d;
+    device const float* ss = src + (ulong)seq * d;
+    const uint tid = tid3.x, n = tpg.x;
+
+    float sum = 0.0f;
+    for (uint i = tid; i < d; i += n) {
+        const float v = ss[i];
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[32];
+    threadgroup float scale_sh;
+    if (lane == 0) partial[sgid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        const uint nsg = (n + 31) / 32;
+        for (uint i = 0; i < nsg; ++i) t += partial[i];
+        scale_sh = rsqrt(t / float(d) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sc = scale_sh;
+    for (uint i = tid; i < d; i += n) {
+        rs[i] = half(float(rs[i]) + ss[i] * sc
+                     * norm_weight(weight[i], offset_one));
+    }
+}
+
+// Per-head RMSNorm across a batch.
+//
+// Qwen3 norms each attention head separately: the weight is `head_dim`
+// long and applies to every head, so a 4096-element q projection is 32
+// independent norms of 128. Normalising the whole projection with a
+// 128-element weight reads past the weight and mixes every head's
+// magnitude into one scale. Grid is (head, seq).
+kernel void rmsnorm_heads_batch(device half* x              [[buffer(0)]],
+                                device const uchar* weights [[buffer(1)]],
+                                constant ulong& w_off       [[buffer(2)]],
+                                constant uint& n_heads      [[buffer(3)]],
+                                constant uint& head_dim     [[buffer(4)]],
+                                constant float& eps         [[buffer(5)]],
+                                constant uint& batch        [[buffer(6)]],
+                                constant uint& offset_one   [[buffer(7)]],
+                                uint3 gid  [[threadgroup_position_in_grid]],
+                                uint3 tid3 [[thread_position_in_threadgroup]],
+                                uint3 tpg  [[threads_per_threadgroup]],
+                                uint lane  [[thread_index_in_simdgroup]],
+                                uint sgid  [[simdgroup_index_in_threadgroup]])
+{
+    const uint head = gid.x, seq = gid.y;
+    if (head >= n_heads || seq >= batch) return;
+    device const half* weight = (device const half*)(weights + w_off);
+    device half* h = x + ((ulong)seq * n_heads + head) * head_dim;
+    const uint tid = tid3.x, n = tpg.x;
+
+    float sum = 0.0f;
+    for (uint i = tid; i < head_dim; i += n) {
+        const float v = float(h[i]);
+        sum += v * v;
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[32];
+    threadgroup float scale_sh;
+    if (lane == 0) partial[sgid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        const uint nsg = (n + 31) / 32;
+        for (uint i = 0; i < nsg; ++i) t += partial[i];
+        scale_sh = rsqrt(t / float(head_dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sc = scale_sh;
+    for (uint i = tid; i < head_dim; i += n) {
+        h[i] = half(float(h[i]) * sc * norm_weight(weight[i], offset_one));
+    }
+}
+
+// Embedding lookup for a batch of token ids, 4-bit table.
+kernel void embed_lookup_batch(device const uchar* weights [[buffer(0)]],
+                               device half* out            [[buffer(1)]],
+                               device const uint* toks     [[buffer(2)]],
+                               constant ulong& w_off       [[buffer(3)]],
+                               constant ulong& s_off       [[buffer(4)]],
+                               constant ulong& b_off       [[buffer(5)]],
+                               constant uint& d            [[buffer(6)]],
+                               constant uint& group        [[buffer(7)]],
+                               constant uint& batch        [[buffer(8)]],
+                               uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x, seq = gid.y;
+    if (i >= d || seq >= batch) return;
+    const uint row = toks[seq];
+    device const uint* w = (device const uint*)(weights + w_off);
+    device const half* s = (device const half*)(weights + s_off);
+    device const half* b = (device const half*)(weights + b_off);
+
+    const uint per_row = d / 8;
+    const uint word = w[(ulong)row * per_row + i / 8];
+    const uint nib = (word >> ((i % 8) * 4)) & 0xF;
+    const uint gpr = d / group;
+    const ulong si = (ulong)row * gpr + i / group;
+    out[(ulong)seq * d + i] = half(float(nib) * float(s[si]) + float(b[si]));
+}
+
+// Embedding lookup for a batch, full-precision (untied) table.
+kernel void embed_lookup_f16_batch(device const uchar* weights [[buffer(0)]],
+                                   device half* out            [[buffer(1)]],
+                                   device const uint* toks     [[buffer(2)]],
+                                   constant ulong& w_off       [[buffer(3)]],
+                                   constant uint& d            [[buffer(4)]],
+                                   constant uint& batch        [[buffer(5)]],
+                                   uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x, seq = gid.y;
+    if (i >= d || seq >= batch) return;
+    device const half* tbl = (device const half*)(weights + w_off);
+    out[(ulong)seq * d + i] = tbl[(ulong)toks[seq] * d + i];
+}
+
+// Scale the embedding by sqrt(d_model) across a batch (Gemma).
+kernel void scale_embed_batch(device half* x       [[buffer(0)]],
+                              constant uint& d     [[buffer(1)]],
+                              constant float& mul  [[buffer(2)]],
+                              constant uint& batch [[buffer(3)]],
+                              uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x, seq = gid.y;
+    if (i >= d || seq >= batch) return;
+    const ulong o = (ulong)seq * d + i;
+    x[o] = half(float(x[o]) * mul);
+}
+
+// RoPE across a batch. Each sequence sits at its own position, so the
+// angle is per sequence -- applying one position to the whole batch is
+// the error that produces fluent output with the word order of whichever
+// sequence happened to be first.
+kernel void rope_batch(device half* x            [[buffer(0)]],
+                       device const uint* pos    [[buffer(1)]],
+                       constant uint& n_heads    [[buffer(2)]],
+                       constant uint& head_dim   [[buffer(3)]],
+                       constant float& theta     [[buffer(4)]],
+                       constant uint& batch      [[buffer(5)]],
+                       uint3 gid [[thread_position_in_grid]])
+{
+    const uint half_dim = head_dim / 2;
+    const uint j = gid.x;            // index within the half-rotation
+    const uint head = gid.y;
+    const uint seq = gid.z;
+    if (j >= half_dim || head >= n_heads || seq >= batch) return;
+
+    const float p = float(pos[seq]);
+    const float inv = 1.0f / pow(theta, (2.0f * float(j)) / float(head_dim));
+    const float ang = p * inv;
+    const float c = cos(ang), s = sin(ang);
+
+    device half* h = x + ((ulong)seq * n_heads + head) * head_dim;
+    const float a = float(h[j]), b = float(h[j + half_dim]);
+    h[j]            = half(a * c - b * s);
+    h[j + half_dim] = half(a * s + b * c);
+}
+
+// Append each sequence's K and V into its own page.
+kernel void kv_append_batch(device const half* k      [[buffer(0)]],
+                            device const half* v      [[buffer(1)]],
+                            device half* k_pages      [[buffer(2)]],
+                            device half* v_pages      [[buffer(3)]],
+                            device const uint* btable [[buffer(4)]],
+                            device const uint* lens   [[buffer(5)]],
+                            constant uint& n_kv_heads [[buffer(6)]],
+                            constant uint& head_dim   [[buffer(7)]],
+                            constant uint& page_size  [[buffer(8)]],
+                            constant uint& max_pages  [[buffer(9)]],
+                            constant uint& batch      [[buffer(10)]],
+                            uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x;                   // index within n_kv_heads*head_dim
+    const uint seq = gid.y;
+    const uint kvdim = n_kv_heads * head_dim;
+    if (i >= kvdim || seq >= batch) return;
+
+    // `lens` holds the length AFTER the append, so the new token sits
+    // at len-1.
+    const uint pos = lens[seq] - 1;
+    const uint page = btable[(ulong)seq * max_pages + pos / page_size];
+    const uint slot = pos % page_size;
+    const ulong base = ((ulong)page * page_size + slot) * kvdim + i;
+    k_pages[base] = k[(ulong)seq * kvdim + i];
+    v_pages[base] = v[(ulong)seq * kvdim + i];
+}
+
+// Gemma's final-logit cap across a batch.
+kernel void softcap_logits_batch(device float* logits [[buffer(0)]],
+                                 constant uint& n     [[buffer(1)]],
+                                 constant float& cap  [[buffer(2)]],
+                                 constant uint& batch [[buffer(3)]],
+                                 uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x, seq = gid.y;
+    if (cap == 0.0f || i >= n || seq >= batch) return;
+    const ulong o = (ulong)seq * n + i;
+    logits[o] = cap * tanh(logits[o] / cap);
+}
+
+// Greedy argmax per sequence, one threadgroup each.
+kernel void argmax_batch(device const float* logits [[buffer(0)]],
+                         device uint* out           [[buffer(1)]],
+                         constant uint& n           [[buffer(2)]],
+                         constant uint& batch       [[buffer(3)]],
+                         uint3 gid  [[threadgroup_position_in_grid]],
+                         uint3 tid3 [[thread_position_in_threadgroup]],
+                         uint3 tpg  [[threads_per_threadgroup]])
+{
+    const uint seq = gid.x;
+    if (seq >= batch) return;
+    device const float* ls = logits + (ulong)seq * n;
+    const uint tid = tid3.x, nt = tpg.x;
+
+    float best = -INFINITY;
+    uint arg = 0;
+    for (uint i = tid; i < n; i += nt) {
+        if (ls[i] > best) { best = ls[i]; arg = i; }
+    }
+    threadgroup float sh_v[256];
+    threadgroup uint  sh_i[256];
+    sh_v[tid] = best; sh_i[tid] = arg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = nt / 2; s > 0; s >>= 1) {
+        if (tid < s && sh_v[tid + s] > sh_v[tid]) {
+            sh_v[tid] = sh_v[tid + s];
+            sh_i[tid] = sh_i[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) out[seq] = sh_i[0];
+}
+"#;
+
+/// Batched quantised matvec and attention.
+///
+/// Kept in a separate source from the elementwise kernels above because
+/// both need the `OffQ4` and `AttnParams` struct definitions, which must
+/// stay byte-identical to their single-token counterparts: the host
+/// sends one struct to every kernel that takes it, so a field added in
+/// one place and not the other shifts every field after it.
+pub const BATCHED_MATMUL_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// Must match `OffQ4` in matmul.rs field for field.
+struct OffQ4 {
+    ulong w;
+    ulong s;
+    ulong b;
+    ulong bias;
+    uint rows;
+    uint cols;
+    uint group;
+    uint has_bias;
+};
+
+// One threadgroup per (row, sequence). `x_stride` and `out_stride` are
+// element counts, not bytes: the activation rows are d_model apart but
+// the output rows are `rows` apart, and they are rarely equal.
+kernel void q4_matvec_batch(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  x       [[buffer(1)]],
+    device float*       out     [[buffer(2)]],
+    constant OffQ4&     p       [[buffer(3)]],
+    constant uint&      batch   [[buffer(4)]],
+    constant uint&      x_stride   [[buffer(5)]],
+    constant uint&      out_stride [[buffer(6)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = gid.x, seq = gid.y;
+    if (row >= p.rows || seq >= batch) return;
+
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint words_per_row = p.cols >> 3;
+    const uint quads = words_per_row >> 2;
+    const uint groups_per_row = p.cols / p.group;
+
+    device const uint4* wr =
+        (device const uint4*)(weights + p.w) + (ulong)row * quads;
+    device const half* sc =
+        (device const half*)(weights + p.s) + (ulong)row * groups_per_row;
+    device const half* bi =
+        (device const half*)(weights + p.b) + (ulong)row * groups_per_row;
+    device const half* xs = x + (ulong)seq * x_stride;
+
+    const uint words_per_group = p.group >> 3;
+    float acc = 0.0f;
+    for (uint q = tid; q < quads; q += tcount) {
+        const uint4 packed = wr[q];
+        const uint vbase = q << 2;
+        for (uint j = 0; j < 4; ++j) {
+            const uint v = vbase + j;
+            const uint g = v / words_per_group;
+            device const half4* x4 = (device const half4*)(xs + (v << 3));
+            const float4 xa = float4(x4[0]);
+            const float4 xb = float4(x4[1]);
+            const float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+            const uint word = (j==0)?packed.x:(j==1)?packed.y:(j==2)?packed.z:packed.w;
+            float4 na, nb;
+            na.x=float((word>>0)&0xF);  na.y=float((word>>4)&0xF);
+            na.z=float((word>>8)&0xF);  na.w=float((word>>12)&0xF);
+            nb.x=float((word>>16)&0xF); nb.y=float((word>>20)&0xF);
+            nb.z=float((word>>24)&0xF); nb.w=float((word>>28)&0xF);
+            acc += float(sc[g]) * (dot(na,xa)+dot(nb,xb)) + float(bi[g]) * sx;
+        }
+    }
+
+    acc = simd_sum(acc);
+    threadgroup float partial[32];
+    if (lane == 0) partial[sgid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const uint nsg = (tcount + 31) / 32;
+        float t = 0.0f;
+        for (uint i = 0; i < nsg; ++i) t += partial[i];
+        if (p.has_bias) {
+            t += float(((device const half*)(weights + p.bias))[row]);
+        }
+        out[(ulong)seq * out_stride + row] = t;
+    }
+}
+
+// Cast f32 -> f16 across a batch, honouring differing strides.
+kernel void cast_f32_f16_batch(device const float* src [[buffer(0)]],
+                               device half* dst        [[buffer(1)]],
+                               constant uint& n        [[buffer(2)]],
+                               constant uint& src_stride [[buffer(3)]],
+                               constant uint& dst_stride [[buffer(4)]],
+                               constant uint& batch    [[buffer(5)]],
+                               uint3 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x, seq = gid.y;
+    if (i >= n || seq >= batch) return;
+    dst[(ulong)seq * dst_stride + i] = half(src[(ulong)seq * src_stride + i]);
+}
+
+#define ATTN_MAX_HEAD_DIM 256
+
+// Must match `AttnParams` in attention.rs field for field.
+struct AttnParams {
+    uint n_seqs;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint page_size;
+    uint max_pages;
+    float scale;
+    uint window;
+    float softcap;
+};
+
+// Paged attention across a batch: one threadgroup per (sequence, head).
+//
+// This is the single-sequence kernel with `seq` taken from the grid
+// rather than fixed at 0, and every per-sequence quantity -- length,
+// block table, q and out rows -- indexed by it.
+kernel void paged_attention_batch(
+    device const half*  q           [[buffer(0)]],
+    device const half*  k_pages     [[buffer(1)]],
+    device const half*  v_pages     [[buffer(2)]],
+    device const uint*  block_table [[buffer(3)]],
+    device const uint*  seq_lens    [[buffer(4)]],
+    device half*        out         [[buffer(5)]],
+    constant AttnParams& p          [[buffer(6)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]])
+{
+    const uint seq = gid.x, head = gid.y;
+    if (seq >= p.n_seqs || head >= p.n_heads) return;
+    if (p.head_dim > ATTN_MAX_HEAD_DIM) return;
+
+    const uint len = seq_lens[seq];
+    if (len == 0) return;
+    const uint first = (p.window != 0 && len > p.window) ? (len - p.window) : 0u;
+
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint group   = p.n_heads / p.n_kv_heads;
+    const uint kv_head = head / group;
+    const uint hd = p.head_dim;
+    device const half* qv = q + ((ulong)seq * p.n_heads + head) * hd;
+
+    float m_i = -INFINITY, l_i = 0.0f;
+    float acc[ATTN_MAX_HEAD_DIM];
+    for (uint d = 0; d < hd; ++d) acc[d] = 0.0f;
+
+    for (uint pos = first + tid; pos < len; pos += tcount) {
+        const uint page = block_table[(ulong)seq * p.max_pages + pos / p.page_size];
+        const uint slot = pos % p.page_size;
+        const ulong base = ((ulong)page * p.page_size + slot) * p.n_kv_heads * hd
+                           + (ulong)kv_head * hd;
+
+        device const half4* kv4 = (device const half4*)(k_pages + base);
+        device const half4* qv4 = (device const half4*)qv;
+        const uint hd4 = hd >> 2;
+        float4 dotv = float4(0.0f);
+        for (uint d = 0; d < hd4; ++d) dotv += float4(qv4[d]) * float4(kv4[d]);
+        float dot = (dotv.x + dotv.y + dotv.z + dotv.w) * p.scale;
+        if (p.softcap != 0.0f) dot = p.softcap * tanh(dot / p.softcap);
+
+        const float m_new = max(m_i, dot);
+        const float corr = exp(m_i - m_new);
+        const float w = exp(dot - m_new);
+
+        device const half4* vv4 = (device const half4*)(v_pages + base);
+        for (uint d = 0; d < hd4; ++d) {
+            const float4 val = float4(vv4[d]);
+            const uint b = d << 2;
+            acc[b+0] = acc[b+0]*corr + w*val.x;
+            acc[b+1] = acc[b+1]*corr + w*val.y;
+            acc[b+2] = acc[b+2]*corr + w*val.z;
+            acc[b+3] = acc[b+3]*corr + w*val.w;
+        }
+        l_i = l_i*corr + w;
+        m_i = m_new;
+    }
+
+    // Reduce across the threadgroup. Eight slots, as in the single
+    // kernel: sh_acc dominates threadgroup memory and more slots cost
+    // occupancy without buying parallelism.
+    const uint MAX_SLOTS = 8;
+    threadgroup float sh_m[8];
+    threadgroup float sh_l[8];
+    threadgroup float sh_acc[8][ATTN_MAX_HEAD_DIM];
+
+    for (uint s = tid; s < MAX_SLOTS; s += tcount) {
+        sh_m[s] = -INFINITY;
+        sh_l[s] = 0.0f;
+        for (uint d = 0; d < hd; ++d) sh_acc[s][d] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint my_slot = tid % MAX_SLOTS;
+    const uint rounds  = (tcount + MAX_SLOTS - 1) / MAX_SLOTS;
+    for (uint r = 0; r < rounds; ++r) {
+        if (tid / MAX_SLOTS == r) {
+            const float m_new = max(sh_m[my_slot], m_i);
+            const float c_s = (sh_m[my_slot] == -INFINITY)
+                ? 0.0f : exp(sh_m[my_slot] - m_new);
+            const float c_t = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+            for (uint d = 0; d < hd; ++d)
+                sh_acc[my_slot][d] = sh_acc[my_slot][d]*c_s + acc[d]*c_t;
+            sh_l[my_slot] = sh_l[my_slot]*c_s + l_i*c_t;
+            sh_m[my_slot] = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0) {
+        float m_f = -INFINITY, l_f = 0.0f;
+        float out_acc[ATTN_MAX_HEAD_DIM];
+        for (uint d = 0; d < hd; ++d) out_acc[d] = 0.0f;
+        for (uint s = 0; s < MAX_SLOTS; ++s) {
+            if (sh_m[s] == -INFINITY) continue;
+            const float m_new = max(m_f, sh_m[s]);
+            const float c_f = (m_f == -INFINITY) ? 0.0f : exp(m_f - m_new);
+            const float c_s = exp(sh_m[s] - m_new);
+            for (uint d = 0; d < hd; ++d)
+                out_acc[d] = out_acc[d]*c_f + sh_acc[s][d]*c_s;
+            l_f = l_f*c_f + sh_l[s]*c_s;
+            m_f = m_new;
+        }
+        device half* os = out + ((ulong)seq * p.n_heads + head) * hd;
+        const float inv = (l_f > 0.0f) ? 1.0f / l_f : 0.0f;
+        for (uint d = 0; d < hd; ++d) os[d] = half(out_acc[d] * inv);
+    }
+}
+"#;
+
+/// Batched MoE / dense-FFN kernels.
+///
+/// Grid is (row, slot, sequence): the expert chosen for a slot differs
+/// per sequence, so `sel` is indexed `[seq][slot]` rather than `[slot]`.
+/// A dense model is the degenerate case of one slot whose expert is
+/// always 0, which keeps one code path instead of two.
+pub const BATCHED_MOE_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// Must match `OffMoe` in matmul.rs field for field.
+struct OffMoe {
+    ulong gw, gs, gb;
+    ulong uw, us, ub;
+    ulong dw, ds, db;
+    uint d_model, ffn_dim, group_size, n_active;
+    uint e_rows;
+    uint d_rows;
+    uint gelu;
+};
+
+inline float ffn_act(float v, uint gelu)
+{
+    if (gelu) {
+        const float c = 0.7978845608028654f;
+        const float inner = c * (v + 0.044715f * v * v * v);
+        return 0.5f * v * (1.0f + tanh(inner));
+    }
+    return v / (1.0f + exp(-v));
+}
+
+inline float q4_dot8_off(uint word, device const half* xp, float s, float b)
+{
+    device const half4* x4 = (device const half4*)xp;
+    const float4 xa = float4(x4[0]);
+    const float4 xb = float4(x4[1]);
+    const float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+    float4 na, nb;
+    na.x=float((word>>0)&0xF);  na.y=float((word>>4)&0xF);
+    na.z=float((word>>8)&0xF);  na.w=float((word>>12)&0xF);
+    nb.x=float((word>>16)&0xF); nb.y=float((word>>20)&0xF);
+    nb.z=float((word>>24)&0xF); nb.w=float((word>>28)&0xF);
+    return s * (dot(na,xa)+dot(nb,xb)) + b * sx;
+}
+
+kernel void moe_gate_up_batch(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  x       [[buffer(1)]],
+    device const uint*  sel     [[buffer(2)]],
+    device half*        acts    [[buffer(3)]],
+    constant OffMoe&    p       [[buffer(4)]],
+    constant uint&      batch   [[buffer(5)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = gid.x, slot = gid.y, seq = gid.z;
+    if (row >= p.ffn_dim || slot >= p.n_active || seq >= batch) return;
+
+    const uint expert = sel[(ulong)seq * p.n_active + slot];
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint words_per_row = p.d_model >> 3;
+    const uint quads = words_per_row >> 2;
+    const uint groups_per_row = p.d_model / p.group_size;
+    const uint words_per_group = p.group_size >> 3;
+
+    const ulong wrow = (ulong)expert * p.e_rows + row;
+    device const uint4* wg = (device const uint4*)(weights + p.gw) + wrow*quads;
+    device const uint4* wu = (device const uint4*)(weights + p.uw) + wrow*quads;
+    device const half* sg = (device const half*)(weights + p.gs) + wrow*groups_per_row;
+    device const half* bg = (device const half*)(weights + p.gb) + wrow*groups_per_row;
+    device const half* su = (device const half*)(weights + p.us) + wrow*groups_per_row;
+    device const half* bu = (device const half*)(weights + p.ub) + wrow*groups_per_row;
+    device const half* xs = x + (ulong)seq * p.d_model;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (uint q = tid; q < quads; q += tcount) {
+        const uint4 pg = wg[q];
+        const uint4 pu = wu[q];
+        const uint vbase = q << 2;
+        for (uint j = 0; j < 4; ++j) {
+            const uint v = vbase + j;
+            const uint g = v / words_per_group;
+            device const half* xp = xs + (v << 3);
+            const uint gw_ = (j==0)?pg.x:(j==1)?pg.y:(j==2)?pg.z:pg.w;
+            const uint uw_ = (j==0)?pu.x:(j==1)?pu.y:(j==2)?pu.z:pu.w;
+            acc_g += q4_dot8_off(gw_, xp, float(sg[g]), float(bg[g]));
+            acc_u += q4_dot8_off(uw_, xp, float(su[g]), float(bu[g]));
+        }
+    }
+
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);
+    threadgroup float gs_sh[32], us_sh[32];
+    if (lane == 0) { gs_sh[sgid] = acc_g; us_sh[sgid] = acc_u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const uint nsg = (tcount + 31) / 32;
+        float tg = 0.0f, tu = 0.0f;
+        for (uint i = 0; i < nsg; ++i) { tg += gs_sh[i]; tu += us_sh[i]; }
+        acts[((ulong)seq * p.n_active + slot) * p.ffn_dim + row] =
+            half(ffn_act(tg, p.gelu) * tu);
+    }
+}
+
+kernel void moe_down_batch(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  acts    [[buffer(1)]],
+    device const uint*  sel     [[buffer(2)]],
+    device float*       parts   [[buffer(3)]],
+    constant OffMoe&    p       [[buffer(4)]],
+    constant uint&      batch   [[buffer(5)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = gid.x, slot = gid.y, seq = gid.z;
+    if (row >= p.d_model || slot >= p.n_active || seq >= batch) return;
+
+    const uint expert = sel[(ulong)seq * p.n_active + slot];
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint words_per_row = p.ffn_dim >> 3;
+    const uint quads = words_per_row >> 2;
+    const uint groups_per_row = p.ffn_dim / p.group_size;
+    const uint words_per_group = p.group_size >> 3;
+
+    const ulong wrow = (ulong)expert * p.d_rows + row;
+    device const uint4* wd = (device const uint4*)(weights + p.dw) + wrow*quads;
+    device const half* sd = (device const half*)(weights + p.ds) + wrow*groups_per_row;
+    device const half* bd = (device const half*)(weights + p.db) + wrow*groups_per_row;
+    device const half* as_ =
+        acts + ((ulong)seq * p.n_active + slot) * p.ffn_dim;
+
+    float acc = 0.0f;
+    for (uint q = tid; q < quads; q += tcount) {
+        const uint4 pd = wd[q];
+        const uint vbase = q << 2;
+        for (uint j = 0; j < 4; ++j) {
+            const uint v = vbase + j;
+            const uint g = v / words_per_group;
+            const uint dw_ = (j==0)?pd.x:(j==1)?pd.y:(j==2)?pd.z:pd.w;
+            acc += q4_dot8_off(dw_, as_ + (v << 3), float(sd[g]), float(bd[g]));
+        }
+    }
+
+    acc = simd_sum(acc);
+    threadgroup float sh[32];
+    if (lane == 0) sh[sgid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const uint nsg = (tcount + 31) / 32;
+        float t = 0.0f;
+        for (uint i = 0; i < nsg; ++i) t += sh[i];
+        parts[((ulong)seq * p.n_active + slot) * p.d_model + row] = t;
+    }
+}
+
+// Weighted sum of each sequence's expert partials into its residual.
+kernel void moe_reduce_batch(device const float* partials [[buffer(0)]],
+                             device const float* wts      [[buffer(1)]],
+                             device half* residual        [[buffer(2)]],
+                             constant uint& d_model       [[buffer(3)]],
+                             constant uint& n_active      [[buffer(4)]],
+                             constant uint& batch         [[buffer(5)]],
+                             uint3 gid [[thread_position_in_grid]])
+{
+    const uint row = gid.x, seq = gid.y;
+    if (row >= d_model || seq >= batch) return;
+    float total = 0.0f;
+    for (uint s = 0; s < n_active; ++s) {
+        total += wts[(ulong)seq * n_active + s]
+               * partials[((ulong)seq * n_active + s) * d_model + row];
+    }
+    const ulong o = (ulong)seq * d_model + row;
+    residual[o] = half(float(residual[o]) + total);
+}
+
+// Top-k router across a batch: one threadgroup per sequence.
+kernel void router_topk_batch(device const float* logits [[buffer(0)]],
+                              device uint* sel           [[buffer(1)]],
+                              device float* selw         [[buffer(2)]],
+                              constant uint& n_experts   [[buffer(3)]],
+                              constant uint& k           [[buffer(4)]],
+                              constant uint& norm_topk   [[buffer(5)]],
+                              constant uint& batch       [[buffer(6)]],
+                              uint3 gid  [[threadgroup_position_in_grid]],
+                              uint3 tid3 [[thread_position_in_threadgroup]],
+                              uint3 tpg  [[threads_per_threadgroup]])
+{
+    const uint seq = gid.x;
+    if (seq >= batch) return;
+    const uint tid = tid3.x, nt = tpg.x;
+    device const float* ls = logits + (ulong)seq * n_experts;
+
+    // Softmax over ALL experts, then top-k of the probabilities. The
+    // weight is softmax(logits)[expert], not exp(logit): the
+    // normalisation runs over every expert, including unselected ones.
+    threadgroup float sh[256];
+    float m = -INFINITY;
+    for (uint i = tid; i < n_experts; i += nt) m = max(m, ls[i]);
+    sh[tid] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = nt / 2; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float mx = sh[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float e = 0.0f;
+    for (uint i = tid; i < n_experts; i += nt) e += exp(ls[i] - mx);
+    sh[tid] = e;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = nt / 2; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float sum = sh[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Serial top-k on one thread: k is 2-8 and n_experts 64-128, so a
+    // parallel selection costs more in barriers than it saves.
+    if (tid == 0) {
+        device uint* s_out = sel + (ulong)seq * k;
+        device float* w_out = selw + (ulong)seq * k;
+        float wsum = 0.0f;
+        for (uint j = 0; j < k; ++j) {
+            float best = -INFINITY;
+            uint arg = 0;
+            for (uint i = 0; i < n_experts; ++i) {
+                bool taken = false;
+                for (uint t = 0; t < j; ++t) if (s_out[t] == i) taken = true;
+                if (!taken && ls[i] > best) { best = ls[i]; arg = i; }
+            }
+            s_out[j] = arg;
+            w_out[j] = exp(best - mx) / sum;
+            wsum += w_out[j];
+        }
+        // OLMoE sets norm_topk_prob = false, so the selected weights
+        // are used as-is and sum to ~0.999. Qwen3 sets it true.
+        if (norm_topk && wsum > 0.0f) {
+            for (uint j = 0; j < k; ++j) w_out[j] /= wsum;
+        }
+    }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Device;
+
+    /// Every batched shader must compile, and every kernel named here
+    /// must exist in it.
+    ///
+    /// Shader sources are Rust string constants, so `cargo build` says
+    /// nothing about them: a typo in MSL is a runtime failure at the
+    /// first `pipeline()` call, which on a serving path means the error
+    /// surfaces under load rather than at startup. This compiles all
+    /// three and looks up every kernel by name.
+    #[test]
+    fn batched_shaders_compile() {
+        let Ok(d) = Device::new() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        for (src, names) in [
+            (
+                BATCHED_SRC,
+                &[
+                    "rmsnorm_batch",
+                    "accum_rmsnorm_batch",
+                    "norm_then_accum_batch",
+                    "rmsnorm_heads_batch",
+                    "embed_lookup_batch",
+                    "embed_lookup_f16_batch",
+                    "scale_embed_batch",
+                    "rope_batch",
+                    "kv_append_batch",
+                    "softcap_logits_batch",
+                    "argmax_batch",
+                ][..],
+            ),
+            (
+                BATCHED_MATMUL_SRC,
+                &[
+                    "q4_matvec_batch",
+                    "cast_f32_f16_batch",
+                    "paged_attention_batch",
+                ][..],
+            ),
+            (
+                BATCHED_MOE_SRC,
+                &[
+                    "moe_gate_up_batch",
+                    "moe_down_batch",
+                    "moe_reduce_batch",
+                    "router_topk_batch",
+                ][..],
+            ),
+        ] {
+            let lib = d
+                .compile(src)
+                .unwrap_or_else(|e| panic!("shader failed to compile: {e}"));
+            for n in names {
+                d.pipeline(&lib, n)
+                    .unwrap_or_else(|e| panic!("kernel {n} missing: {e}"));
+            }
+        }
+    }
+}
