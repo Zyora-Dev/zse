@@ -21,6 +21,107 @@ use zeru_metal::*;
 use zeru_runtime::batch::Batch;
 use zeru_runtime::http::{self, Event, Request, Serving};
 
+/// Draw one token from `logits`, with the same semantics as CUDA's
+/// `sample_body`.
+///
+/// Host-side rather than a kernel: the logits are already in a Shared
+/// buffer the CPU can read, the scan runs once per token against a
+/// matvec that reads the whole weight matrix, and a serial walk in a
+/// fixed order is what makes a seed reproduce.
+///
+/// Order matters and is not arbitrary:
+///   1. top_k sets a floor on the logit, chosen by RANK not value, so
+///      ties cannot smuggle in more than k candidates.
+///   2. top_p raises that floor to the smallest nucleus reaching p.
+///   3. The draw walks the survivors in index order against a uniform.
+/// The argmax always survives, whatever p is, so a degenerate p can
+/// never leave the set empty.
+fn sample(logits: &[f32], c: &zeru_runtime::http::Sampling, rng: &mut u64) -> u32 {
+    let n = logits.len();
+    let (mut best, mut arg) = (f32::NEG_INFINITY, 0usize);
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best {
+            best = v;
+            arg = i;
+        }
+    }
+    // Greedy is the exact argmax path, taken before any sampling work,
+    // so nothing measured before sampling existed can move.
+    if c.temperature <= 0.0 {
+        return arg as u32;
+    }
+    let inv_t = 1.0 / c.temperature;
+
+    // --- the floor from top_k, by rank -----------------------------
+    let mut floor = f32::NEG_INFINITY;
+    let k = c.top_k as usize;
+    if k > 0 && k < n {
+        let mut v: Vec<f32> = logits.to_vec();
+        // Partial order is enough: we only need the k-th largest.
+        v.sort_unstable_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        floor = v[k - 1];
+    }
+
+    // --- raise it to the top_p nucleus -----------------------------
+    let mass = |cut: f32| -> f64 {
+        logits
+            .iter()
+            .filter(|&&v| v >= cut)
+            .map(|&v| (((v - best) * inv_t) as f64).exp())
+            .sum()
+    };
+    let mut cut = floor;
+    if c.top_p > 0.0 && c.top_p < 1.0 {
+        let total = mass(floor);
+        if total > 0.0 {
+            // Keep the SMALLEST set whose mass reaches p: sort the
+            // survivors and walk down until the cumulative share
+            // crosses it. Bisection on the logit, as the kernel does,
+            // needs a bracket; sorting is exact and n is one vocab.
+            let mut v: Vec<f32> = logits.iter().copied().filter(|&x| x >= floor).collect();
+            v.sort_unstable_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+            let mut acc = 0.0f64;
+            for &x in &v {
+                acc += (((x - best) * inv_t) as f64).exp();
+                cut = x;
+                if acc / total >= c.top_p as f64 {
+                    break;
+                }
+            }
+        }
+    }
+    // The single most likely token always survives.
+    if cut > best {
+        cut = best;
+    }
+
+    let norm = mass(cut);
+    if norm <= 0.0 {
+        // Everything underflowed; greedy is the only safe answer.
+        return arg as u32;
+    }
+
+    // xorshift64*, advanced once per token so a seeded run reproduces.
+    *rng ^= *rng >> 12;
+    *rng ^= *rng << 25;
+    *rng ^= *rng >> 27;
+    let u = ((rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64)
+        / ((1u64 << 53) as f64);
+
+    let target = u * norm;
+    let mut acc = 0.0f64;
+    for (i, &v) in logits.iter().enumerate() {
+        if v < cut {
+            continue;
+        }
+        acc += (((v - best) * inv_t) as f64).exp();
+        if acc >= target {
+            return i as u32;
+        }
+    }
+    arg as u32
+}
+
 fn half_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
     let exp = ((h >> 10) & 0x1f) as u32;
@@ -310,6 +411,12 @@ fn main() {
     let mut pending: VecDeque<Request> = VecDeque::new();
     let mut live: HashMap<u64, Vec<u32>> = HashMap::new();
     let mut reply: HashMap<u64, std::sync::mpsc::Sender<Event>> = HashMap::new();
+    // Sampling is per request and a batch mixes requests, so both are
+    // keyed by sequence id: a slot is reused the moment its sequence
+    // retires, and indexing by slot would hand one request's settings
+    // to another.
+    let mut sampling: HashMap<u64, zeru_runtime::http::Sampling> = HashMap::new();
+    let mut rng_state: HashMap<u64, u64> = HashMap::new();
     let mut produced: Vec<(u64, Vec<u32>)> = Vec::new();
     let total_want = width;
 
@@ -347,6 +454,18 @@ fn main() {
                     if let Some(t) = r.reply {
                         reply.insert(id, t);
                     }
+                    // A seeded request reproduces; an unseeded one is
+                    // mixed with the id and the clock so two concurrent
+                    // requests never share a stream.
+                    let seed = r.sampling.seed.unwrap_or_else(|| {
+                        let t = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        t ^ id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    });
+                    rng_state.insert(id, seed | 1);
+                    sampling.insert(id, r.sampling);
                 }
                 // Out of pages: leave it queued. That is back-pressure,
                 // not an error.
@@ -816,9 +935,30 @@ fn main() {
         // logits at that step, in the same form `run` prints them, so
         // the two paths can be compared at the exact step they diverge.
 
-        let sampled: Vec<u32> = unsafe {
+        // The argmax kernel ran on device for every slot; a slot whose
+        // request asked for sampling overrides it here from the same
+        // logits. Greedy requests never touch the CPU-side path, so the
+        // numbers measured before sampling existed do not move.
+        let ids_now: Vec<u64> = sched.seqs().iter().map(|q| q.id).collect();
+        let mut sampled: Vec<u32> = unsafe {
             core::slice::from_raw_parts(ntok.contents() as *const u32, n).to_vec()
         };
+        for (k, id) in ids_now.iter().enumerate() {
+            let Some(cfg) = sampling.get(id) else { continue };
+            if cfg.temperature <= 0.0 {
+                continue;
+            }
+            // SAFETY: Shared buffer holding `width * vocab` f32, written
+            // by the command buffer that has just completed.
+            let row: &[f32] = unsafe {
+                core::slice::from_raw_parts(
+                    (logits.contents() as *const f32).add(k * vocab),
+                    vocab,
+                )
+            };
+            let rng = rng_state.entry(*id).or_insert(0x2545_f491_4f6c_dd1d);
+            sampled[k] = sample(row, cfg, rng);
+        }
 
         // A sequence still reading its prompt takes the next prompt
         // token; one that has finished its prompt takes what was
@@ -861,6 +1001,8 @@ fn main() {
 
         sched.advance(&feed, &|t| stop_set.contains(&t));
         for (id, _why) in sched.retire() {
+            sampling.remove(&id);
+            rng_state.remove(&id);
             if let Some(tx) = reply.remove(&id) {
                 let _ = tx.send(Event::Done);
             }

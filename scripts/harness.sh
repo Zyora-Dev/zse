@@ -47,12 +47,17 @@ start_server() {
   local art="$1" port="$2"; shift 2
   local log="/tmp/zeru-harness-$port.log"
   pkill -f "release/serve" 2>/dev/null; sleep 2
-  nohup setsid ./target/release/serve "$art" --port "$port" "$@" \
+  # setsid is Linux-only; nohup + disown detaches well enough on both,
+  # and the suite has to run on the Mac that Metal is developed on.
+  nohup ./target/release/serve "$art" --port "$port" "$@" \
     </dev/null >"$log" 2>&1 &
   disown
   local i
   for i in $(seq 1 90); do
-    ss -ltn 2>/dev/null | grep -q ":$port " && return 0
+    # Ask the server, rather than the OS, whether it is listening:
+    # ss is Linux-only and lsof needs privileges for other users'
+    # sockets. A reply on /v1/models is the thing we actually want.
+    curl -s -m 2 "http://127.0.0.1:$port/v1/models" >/dev/null 2>&1 && return 0
     # A dead process will never open the port; say so now rather than
     # after 90 seconds of waiting for something that already failed.
     pgrep -f "release/serve" >/dev/null || break
