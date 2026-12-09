@@ -5,6 +5,7 @@
 
 pub mod artifact;
 pub mod batched;
+pub mod binding;
 pub mod attention;
 pub mod decode;
 pub mod device;
