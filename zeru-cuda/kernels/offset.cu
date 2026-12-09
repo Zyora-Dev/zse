@@ -1348,6 +1348,32 @@ extern "C" __global__ void q4_matvec_batch_h(
 // on the batch fitting.
 #define GEMM_MAXN 16
 
+// act(gate) * up, elementwise, and the f32 partial the reduce wants.
+//
+// When cuBLAS computes gate and up, the fused activation inside
+// moe_gate_up_tile has nowhere to live, so it becomes this. Two reads
+// and one write per element -- negligible against three GEMMs.
+extern "C" __global__ void ffn_act_mul(
+    const __half* __restrict__ gate,
+    const __half* __restrict__ up,
+    __half* __restrict__ out,
+    unsigned int n,
+    int gelu)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = __half2float(gate[i]);
+    out[i] = __float2half(ffn_act(v, gelu) * __half2float(up[i]));
+}
+
+// Widen cuBLAS's f16 result to the f32 partial buffer the reduce reads.
+extern "C" __global__ void widen_f16_f32(
+    const __half* __restrict__ src, float* __restrict__ dst, unsigned int n)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(src[i]);
+}
+
 // Unpack a whole quantised matrix into f16, once.
 //
 // The engine's own kernels dequantise a weight once per SEQUENCE. At

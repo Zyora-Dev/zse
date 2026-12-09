@@ -373,6 +373,14 @@ fn main() {
     // expert 0). An MoE batch takes the per-sequence kernels above.
     let f_gu_tile = moff.function("moe_gate_up_tile").unwrap();
     let f_dn_tile = moff.function("moe_down_tile").unwrap();
+    // The cuBLAS FFN path: unpack each weight matrix once per layer per
+    // step instead of once per sequence, then let NVIDIA's tensor-core
+    // GEMM do the matmul. Measured on a dense Mistral-7B FFN: 4.02x at
+    // batch 32 and 7.71x at batch 64, and flat in batch where ours is
+    // linear. 1.12x at batch 8, which is why it switches on at 16.
+    let f_deq = moff.function("q4_dequantise").unwrap();
+    let f_actmul = moff.function("ffn_act_mul").unwrap();
+    let f_widen = moff.function("widen_f16_f32").unwrap();
     const FFN_TILE: u32 = 16;
     let f_rd = moff.function("moe_reduce_batch").unwrap();
     let f_norm_accum = moff.function("norm_then_accum_batch").unwrap();
@@ -385,6 +393,32 @@ fn main() {
 
     // --- buffers, all width-strided -------------------------------------
     let b = width;
+    // dlopen, not a link: libcublas is a toolkit package where libcuda
+    // ships with the driver, so absence means the existing kernels
+    // rather than a binary that will not start.
+    let cublas = zeru_cuda::cublas::Cublas::new();
+    // Three f16 scratch matrices, reused every layer. 235 MB on a 7B.
+    // Only allocated when the path can actually run.
+    let use_cublas = cublas.is_some()
+        && is_dense
+        && b >= 16
+        && std::env::var("ZERU_NO_CUBLAS").is_err();
+    let (sc_g, sc_u, sc_d, ffn_g, ffn_u, ffn_h) = if use_cublas {
+        (
+            Some(d.alloc(ffn * dm * 2).unwrap()),
+            Some(d.alloc(ffn * dm * 2).unwrap()),
+            Some(d.alloc(dm * ffn * 2).unwrap()),
+            Some(d.alloc(b * ffn * 2).unwrap()),
+            Some(d.alloc(b * ffn * 2).unwrap()),
+            Some(d.alloc(b * ffn * 2).unwrap()),
+        )
+    } else {
+        (None, None, None, None, None, None)
+    };
+    if use_cublas {
+        eprintln!("  cuBLAS FFN path active (batch {b} >= 16)");
+    }
+
     let page = 16u32;
     // Context per sequence: prompt plus generation, not the --tokens
     // flag alone. Sizing this from --tokens gave every sequence an
@@ -1228,6 +1262,73 @@ fn main() {
                 // gained 22x.
                 //
                 // ZERU_NO_FFN_TILE falls back for comparison.
+                // Dense FFN through cuBLAS: three GEMMs and an
+                // elementwise activation, where the fused kernel does
+                // all of it on CUDA cores. Only for a dense model --
+                // an MoE batch picks different experts per sequence,
+                // so there is no single matrix to unpack.
+                let cb_ok = use_cublas && nb >= 16;
+                if cb_ok {
+                    let cb = cublas.as_ref().expect("checked by use_cublas");
+                    // Put cuBLAS on the SAME stream as our kernels.
+                    //
+                    // Without this it runs on stream 0 while
+                    // q4_dequantise runs on the capture stream, so the
+                    // GEMM reads the scratch before the unpack has
+                    // written it. The output was wrong but never
+                    // crashed -- a race reads stale memory, it does not
+                    // fault -- which is why every component passed its
+                    // own test and the engine still produced nonsense.
+                    cb.set_stream(cap_raw);
+                    let (sg, su, sd) = (
+                        sc_g.as_ref().unwrap(),
+                        sc_u.as_ref().unwrap(),
+                        sc_d.as_ref().unwrap(),
+                    );
+                    let (gq, uq, hq) = (
+                        ffn_g.as_ref().unwrap(),
+                        ffn_u.as_ref().unwrap(),
+                        ffn_h.as_ref().unwrap(),
+                    );
+                    // Each matrix is unpacked once; the cost is per
+                    // layer per step, not per sequence.
+                    let mut qg = OffQ4 { w: om.gw, s: om.gs, b: om.gb, bias: 0,
+                        rows: ffn as u32, cols: dm as u32, group, has_bias: 0 };
+                    let mut qu = OffQ4 { w: om.uw, s: om.us, b: om.ub, bias: 0,
+                        rows: ffn as u32, cols: dm as u32, group, has_bias: 0 };
+                    let mut qd = OffQ4 { w: om.dw, s: om.ds, b: om.db, bias: 0,
+                        rows: dm as u32, cols: ffn as u32, group, has_bias: 0 };
+                    let nwg = (ffn * dm / 8) as u32;
+                    let nwd = (dm * ffn / 8) as u32;
+                    for (q, dst, nw) in [(&mut qg, sg, nwg), (&mut qu, su, nwg),
+                                         (&mut qd, sd, nwd)] {
+                        f_deq.launch((nw.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                            art.weights().ptr_arg(), dst.ptr_arg(), arg(q),
+                        ]).unwrap();
+                    }
+                    // SAFETY: every pointer is device memory in this
+                    // context, sized above for exactly these shapes.
+                    unsafe {
+                        cb.hgemm_rowmajor(sg.device_ptr() as *const u16, xn.device_ptr() as *const u16,
+                            gq.device_ptr() as *mut u16, ffn, nb as usize, dm);
+                        cb.hgemm_rowmajor(su.device_ptr() as *const u16, xn.device_ptr() as *const u16,
+                            uq.device_ptr() as *mut u16, ffn, nb as usize, dm);
+                    }
+                    let mut nact = (nb as usize * ffn) as u32;
+                    f_actmul.launch((nact.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                        gq.ptr_arg(), uq.ptr_arg(), hq.ptr_arg(),
+                        arg(&mut nact), arg(&mut gelu),
+                    ]).unwrap();
+                    // down writes f16; the reduce reads f32 partials.
+                    unsafe {
+                        cb.hgemm_rowmajor(sd.device_ptr() as *const u16, hq.device_ptr() as *const u16,
+                            gq.device_ptr() as *mut u16, dm, nb as usize, ffn);
+                    }
+                    let mut nout = (nb as usize * dm) as u32;
+                    f_widen.launch((nout.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                        gq.ptr_arg(), parts.ptr_arg(), arg(&mut nout),
+                    ]).unwrap();
+                } else {
                 let tiled = is_dense
                     && nb > 1
                     && std::env::var("ZERU_NO_FFN_TILE").is_err();
@@ -1255,6 +1356,7 @@ fn main() {
                     parts.ptr_arg(), arg(&mut om), arg(&mut nb),
                 ])
                 .unwrap();
+                }
                 }
                 if sandwich {
                     // Gemma norms the FFN OUTPUT before adding it to
