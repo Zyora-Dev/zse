@@ -7,4 +7,5 @@ description = "Metal backend. Objective-C runtime bindings written by hand, no c
 
 [dependencies]
 zeru-format = { path = "../zeru-format" }
+zeru-runtime = { path = "../zeru-runtime" }
 zeru-cache = { path = "../zeru-cache" }

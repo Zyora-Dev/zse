@@ -27,6 +27,7 @@ version = "0.0.1"
 dependencies = [
  "zeru-cache",
  "zeru-format",
+ "zeru-runtime",
 ]
 
 [[package]]

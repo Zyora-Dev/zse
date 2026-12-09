@@ -4,6 +4,8 @@
 //! things: open(2), one pread, validate, mmap. Everything a conventional
 //! engine does at startup already happened in the compiler.
 
+pub mod batch;
+pub mod http;
 pub mod map;
 pub mod sys;
 
