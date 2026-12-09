@@ -6571,3 +6571,36 @@ Rules the harness now enforces: every row states both engines'
 precision; a crash prints FAILED rather than a time; the idle gate asks
 nvidia-smi rather than pgrep, which matched the script's own command
 line and deadlocked the run at 0% GPU.
+
+### Why 7B throughput is low: the prefill pass serves one sequence
+
+The 20x loss to vLLM at batch 32 is a scheduler bug, not a kernel one.
+Four measurements, each killing a hypothesis:
+
+  host wait            9 us/step, 0%     not waiting on the host
+  per-seq cost b8->b32 6.0 -> 1.2 ms     kernels scale BETTER than linear
+  p50 b8 vs b32        47.9 vs 38.0 ms   b32's median step is FASTER
+  16 vs 64 tokens      p90 spike same    a fixed cost, not per-step
+
+What survives: a ~184 ms stall paid once, at the start.
+
+  batch  8   p50 47,899 us   p90  48,448 us   ratio 1.01
+  batch 32   p50 38,009 us   p90 185,591 us   ratio 4.9
+
+take_prefill (zeru-runtime/src/batch.rs) returns ONE sequence, and
+serve.rs gives it the whole batch pass. At batch 32 that is 32 passes
+with 31 of 32 slots idle; at batch 8 it is 8 passes, and the tail ratio
+is 1.01 -- no stall at all, which is the control.
+
+  steady-state at p50   32 / 0.038 s = 842 tok/s
+  measured at 64 tokens               313 tok/s
+  cost of the stall                   ~63%
+
+The fix is to mix prefill into decode passes rather than monopolising
+one -- vLLM's log in this very run says "Chunked prefill is enabled
+with max_num_batched_tokens=8192". It is a change in zeru-runtime,
+shared by both backends, and needs no kernel work.
+
+Separately: paged_attention_batch launches 32 threads per block
+(serve.rs:1061). On an A100 that leaves most of each SM idle;
+FlashAttention uses 128-256. Independent of the above.
