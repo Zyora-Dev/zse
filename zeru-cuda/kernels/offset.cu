@@ -2866,3 +2866,91 @@ extern "C" __global__ void q4_gemm_batch_warprow(
         }
     }
 }
+
+// q, k and v in ONE launch.
+//
+// They read the same normalised activation and write three separate
+// buffers, so they were three launches of the same kernel. At batch 1
+// each is far too small to fill an A100 -- 4096 or 1024 blocks of 128
+// threads doing one dot product each -- and the measured fixed cost of
+// a decode step is 2.04 ms over ~390 launches, about 5.2 us each
+// against the 2-3 us a graph launch costs. Half of that is the launch,
+// half is the GPU draining between kernels that cannot fill it.
+//
+// Fusing three into one removes two launches per layer, 64 per step,
+// and lets all three projections occupy the machine at once.
+//
+// blockIdx.x indexes the concatenated row space: rows of q, then k,
+// then v. Everything else is per-matrix lookup from the params.
+extern "C" __global__ void q4_qkv_fused(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out_q,
+    __half* __restrict__ out_k,
+    __half* __restrict__ out_v,
+    OffQ4 pq, OffQ4 pk, OffQ4 pv,
+    unsigned int batch,
+    unsigned int x_stride,
+    // Explicit, because a matrix's row count is NOT always the
+    // projection width: Qwen3's head_dim is independent of
+    // d_model/n_heads, so q's rows and qdim differ and deriving the
+    // stride from p.rows wrote every sequence to the wrong offset.
+    unsigned int os_q, unsigned int os_k, unsigned int os_v)
+{
+    const unsigned int row_all = blockIdx.x;
+    const unsigned int seq = blockIdx.y;
+    if (seq >= batch) return;
+
+    // Which of the three matrices does this block belong to?
+    OffQ4 p;
+    __half* out;
+    unsigned int row, out_stride;
+    if (row_all < pq.rows) {
+        p = pq; out = out_q; row = row_all; out_stride = os_q;
+    } else if (row_all < pq.rows + pk.rows) {
+        p = pk; out = out_k; row = row_all - pq.rows; out_stride = os_k;
+    } else if (row_all < pq.rows + pk.rows + pv.rows) {
+        p = pv; out = out_v; row = row_all - pq.rows - pk.rows;
+        out_stride = os_v;
+    } else {
+        return;
+    }
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+
+    const unsigned int* wr =
+        reinterpret_cast<const unsigned int*>(weights + p.w)
+        + (size_t)row * words_per_row;
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s)
+        + (size_t)row * groups_per_row;
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b)
+        + (size_t)row * groups_per_row;
+    const __half* xs = x + (size_t)seq * x_stride;
+
+    float acc = 0.0f;
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        acc += q4_dot8_off(wr[v], xs + (v << 3),
+                           __half2float(sc[g]), __half2float(bi[g]));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+    __shared__ float ws[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) ws[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int nw = (tcount + 31) >> 5;
+        float t = 0.0f;
+        for (unsigned int i = 0; i < nw; ++i) t += ws[i];
+        if (p.has_bias) {
+            t += __half2float(
+                reinterpret_cast<const __half*>(weights + p.bias)[row]);
+        }
+        out[(size_t)seq * out_stride + row] = __float2half(t);
+    }
+}

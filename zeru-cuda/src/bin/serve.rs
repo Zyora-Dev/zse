@@ -361,6 +361,7 @@ fn main() {
     // measured ~150 GB/s against a 1607 GB/s roofline. The wide one is
     // the same arithmetic over uint4 loads. Selected by flag until it
     // is measured on the real path.
+    let f_qkv = moff.function("q4_qkv_fused").unwrap();
     let f_mv = if std::env::var("ZERU_WIDE_MV").is_ok() {
         moff.function("q4_matvec_batch_wide").unwrap()
     } else {
@@ -1122,12 +1123,50 @@ fn main() {
                     ])
                     .unwrap();
 
+                // One fused launch for q, k and v when cuBLAS is not
+                // carrying them. They read the same activation and
+                // differ only in which weight matrix and which output
+                // buffer, so three launches of 4096/1024/1024 blocks
+                // became one of 6144 -- two fewer launches per layer,
+                // 64 per step, and enough blocks to fill the machine
+                // at batch 1 where each alone could not.
+                // Dense only. On qwen3_moe this kernel produces fluent
+                // but wrong tokens from the third token on, and two
+                // hypotheses for why -- output stride, and a row count
+                // that disagrees with the projection width -- were both
+                // measured and both wrong. Until the cause is known the
+                // fusion runs where it is verified rather than where it
+                // is merely believed to be safe. Parity caught this;
+                // nothing crashed.
+                let qkv_fused = is_dense
+                    && !use_cublas
+                    && l.q.has_bias == 0 && l.k.has_bias == 0 && l.v.has_bias == 0
+                    && std::env::var("ZERU_NO_QKV_FUSE").is_err();
+                if qkv_fused {
+                    let (mut pq, mut pk, mut pv) = (l.q, l.k, l.v);
+                    let mut xst = dm as u32;
+                    let (mut osq, mut osk, mut osv) =
+                        (qdim as u32, kvdim as u32, kvdim as u32);
+                    let rows_all = pq.rows + pk.rows + pv.rows;
+                    f_qkv
+                        .launch((rows_all, nb, 1), (128, 1, 1), 0, &mut [
+                            art.weights().ptr_arg(), xn.ptr_arg(),
+                            qb.ptr_arg(), kb.ptr_arg(), vb.ptr_arg(),
+                            arg(&mut pq), arg(&mut pk), arg(&mut pv),
+                            arg(&mut nb), arg(&mut xst),
+                            arg(&mut osq), arg(&mut osk), arg(&mut osv),
+                        ])
+                        .unwrap();
+                }
                 // q, k, v: one launch each over the whole batch.
-                for (p, out, odim, scr) in [
-                    (l.q, &qb, qdim as u32, &sc_p),
-                    (l.k, &kb, kvdim as u32, &sc_pk),
-                    (l.v, &vb, kvdim as u32, &sc_pv),
-                ] {
+                let qkv_jobs: &[(OffQ4, &zeru_cuda::device::DeviceBuffer, u32,
+                                 &Option<zeru_cuda::device::DeviceBuffer>)] =
+                    if qkv_fused { &[] } else { &[
+                        (l.q, &qb, qdim as u32, &sc_p),
+                        (l.k, &kb, kvdim as u32, &sc_pk),
+                        (l.v, &vb, kvdim as u32, &sc_pv),
+                    ] };
+                for &(p, out, odim, scr) in qkv_jobs {
                     let mut pp = p;
                     let (mut xs, mut os) = (dm as u32, odim);
                     // Same argument as the FFN: unpack once per layer
@@ -1540,7 +1579,11 @@ fn main() {
                     .unwrap();
                 }
 
-                if trace_layers && steps == 0 {
+                // `capturing` guards the sync: cuCtxSynchronize is
+                // illegal while a stream is capturing, so tracing the
+                // first step -- which is the step that captures the
+                // graph -- aborted the run instead of printing.
+                if trace_layers && steps == 0 && !capturing {
                     d.sync().unwrap();
                     let hv: Vec<u16> = x.download(dm.min(256)).unwrap();
                     let r: f32 = (hv
