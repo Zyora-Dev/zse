@@ -428,9 +428,9 @@ fn main() {
     let f_deq = moff.function("q4_dequantise").unwrap();
     let f_actmul = moff.function("ffn_act_mul").unwrap();
     let f_widen = moff.function("widen_f16_f32").unwrap();
-    // Matches FFN_TILE in the kernel, which is measured at 1 -- see
-    // the table there. Keep the two in step.
-    const FFN_TILE: u32 = 1;
+    // Matches FFN_TILE in the kernel, measured at 4 -- see the table
+    // there. Keep the two in step.
+    const FFN_TILE: u32 = 4;
     let f_rd = moff.function("moe_reduce_batch").unwrap();
     let f_norm_accum = moff.function("norm_then_accum_batch").unwrap();
     let f_scale_embed = moff.function("scale_embed_batch").unwrap();
@@ -481,8 +481,20 @@ fn main() {
     //       6      151.8   231.1   1.52x
     //       8      154.6   307.4   1.98x
     //
-    // So 4 now -- it was 16, then 8, then 6, and each move came from
-    // a change elsewhere in the step rather than from a better guess.
+    // Then FFN_TILE was re-measured on the FMA path alone and moved
+    // 1 -> 4, which made that path much stronger at low batch and
+    // moved this again:
+    //
+    //   batch    FMA   cuBLAS   better
+    //       3  212.2    118.8   FMA
+    //       4  232.1    157.8   FMA
+    //       5  214.8    195.1   FMA
+    //       6  230.3    231.7   cuBLAS
+    //       8  249.4    307.1   cuBLAS
+    //
+    // So 6. It was 16, then 8, then 6, then 4, now 6 again -- every
+    // move came from a change elsewhere in the step, not from a
+    // better guess. Re-measure it after any change to the step.
     // Below the crossover the per-layer unpack is not amortised over
     // enough rows and the old kernel wins; the gate keeps it. This
     // number moves whenever the work per step changes, so it is worth
@@ -491,7 +503,7 @@ fn main() {
     let cublas_min: u32 = std::env::var("ZERU_CUBLAS_MIN")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(4);
+        .unwrap_or(6);
     let use_cublas = cublas.is_some()
         && is_dense
         && b >= cublas_min as usize

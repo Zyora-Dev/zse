@@ -776,24 +776,27 @@ extern "C" __global__ void attention_merge_fast(
 // against FFN_TILE sequences' activations. The weight traffic becomes
 // independent of the tile width, so the batch dimension costs
 // arithmetic rather than bandwidth.
-// Measured, not assumed. This was 16 and smaller is monotonically
-// better all the way down to 1, on a Mistral-7B at the batches where
-// this kernel runs at all (below the cuBLAS gate):
+// Measured on the path this kernel actually runs on. It only runs
+// below the cuBLAS gate, so the sweep must hold cuBLAS off or it
+// measures a mixture of two paths and reports the wrong winner --
+// which is exactly what an earlier version of this comment did, and
+// it concluded 1.
 //
-//   FFN_TILE   b1      b2      b4      b5
-//          1  119.6   194.5   307.9   348.3
-//          2  119.7   178.3   286.8   326.2
-//          4  119.7   177.9   232.1   266.3
-//          8  119.5   168.2   216.0   225.9
-//         16  119.5   155.5   204.7   215.7   <- what it was
+// Mistral-7B, cuBLAS off, tok/s:
 //
-// 54% at batch 5. The tiling itself is still worth having -- the
-// untiled fallback is 161.0 there -- so the kernel is right and only
-// its width was wrong. A wide tile holds more accumulators per thread
-// than the register file wants, and the spill costs more than the
-// weight reuse saves at these batch sizes.
+//   FFN_TILE   b1      b2      b3
+//          1  119.7   137.0   144.7
+//          2  119.4   176.8   174.9
+//          4  119.4   176.5   207.4   <- best
+//          8  119.3   167.0   194.0
+//         16  119.3   154.5   181.0   <- what it was
+//
+// 43% at batch 3. Batch 1 is flat because there is nothing to batch.
+// Both ends lose: a wide tile holds more accumulators per thread than
+// the register file wants, and a narrow one gives up the weight reuse
+// the kernel exists for.
 #ifndef FFN_TILE
-#define FFN_TILE 1
+#define FFN_TILE 4
 #endif
 
 extern "C" __global__ void moe_gate_up_tile(
