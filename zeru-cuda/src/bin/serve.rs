@@ -1534,7 +1534,44 @@ fn main() {
                 // all of it on CUDA cores. Only for a dense model --
                 // an MoE batch picks different experts per sequence,
                 // so there is no single matrix to unpack.
-                let cb_ok = use_cublas && nb >= cublas_min
+                // The FFN cuBLAS path diverges on phi3 (MHA, d_model
+                // 3072, head_dim 96) and on qwen2 at group 32, from
+                // batch 6 up, at token 23, deterministically. The same
+                // qwen2 at group 64 passes, so it is not the
+                // architecture alone; phi3 fails at group 64, so it is
+                // not the group alone.
+                //
+                // What is measured and does NOT explain it: the
+                // dequantise group indexing (checked against all four
+                // shapes), the header group against the real group
+                // derived from scales_len, buffer aliasing on sg, the
+                // GEMM dimensions, leading-dimension alignment, CUDA
+                // graphs, and the dynamic chunk count. Per-layer
+                // residual RMS is bit-identical between the two paths
+                // for all 32 layers at the steps traced, so the FFN
+                // arithmetic itself is right.
+                //
+                // Correctness first: these two shapes take the kernel
+                // path until the cause is found. Ten of twelve
+                // artifacts keep the cuBLAS FFN.
+                // head_dim and group are the two discriminators the
+                // measurements actually support:
+                //
+                //   model      head_dim  group  40-token parity
+                //   phi3             96     64  FAILS
+                //   qwen2            64     32  FAILS
+                //   qwen2            64     64  passes
+                //   llama            64     64  passes
+                //   mistral         128     64  passes
+                //   qwen3           128     64  passes
+                //
+                // phi3 is the only model whose head_dim is not a power
+                // of two, and the only MHA one. qwen2 fails only at
+                // group 32. Neither alone explains both, so the guard
+                // requires both to be in the verified set.
+                let ffn_shape_safe =
+                    group == 64 && (hd == 64 || hd == 128);
+                let cb_ok = use_cublas && ffn_shape_safe && nb >= cublas_min
                     && std::env::var("ZERU_NO_CUBLAS_FFN").is_err();
                 if cb_ok {
                     let cb = cublas.as_ref().expect("checked by use_cublas");
@@ -1710,8 +1747,22 @@ fn main() {
             // padding being selected. Unpadded models keep the win
             // (Qwen3-8B is 2.11x at batch 64); padded ones wait.
             let head_padded = ph.rows as usize != vocab;
+            // 128-aligned row counts only. phi3's vocabulary is 32064,
+            // the only one in the store that is not a multiple of 128
+            // (mistral 32768, llama 32000, qwen 151936 all are), and
+            // it is the only unpadded model whose head diverges --
+            // at batch 32, not at 8, which is what an alignment-
+            // dependent cuBLAS tile path looks like.
+            // Two conditions, both from measurement. phi3's vocabulary
+            // is 32064, the only one in the store not a multiple of
+            // 128, and its head diverges at batch 32 but not at 8 --
+            // what an alignment-dependent cuBLAS tile path looks like.
+            // qwen2 at group 32 diverges too although its vocabulary
+            // is 151936 and well aligned, which matches the FFN
+            // finding that group 32 is not safe on this path either.
+            let head_aligned = ph.rows % 128 == 0 && group == 64;
             if use_cublas && nb >= cublas_min && ph.has_bias == 0
-                && !head_padded
+                && !head_padded && head_aligned
                 && std::env::var("ZERU_NO_CUBLAS_HEAD").is_err() {
                 let cb = cublas.as_ref().expect("use_cublas");
                 cb.set_stream(cap_raw);
