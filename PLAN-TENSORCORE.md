@@ -458,3 +458,33 @@ What is actually known:
 - from batch 6 (cublas_min) up, deterministic
 - group 32 fails where group 64 passes on the same model
 - phi3 fails at group 64, so there is a second factor
+
+### Further narrowing, all measured
+
+Ruled out since:
+
+- **Dequantise group indexing.** `g = row*(cols/group) + (wi*8)/group`
+  was checked by hand against all four models' shapes; the last word
+  of a row maps to the last group in every case (mistral 63/63, phi3
+  47/47, qwen2-g32 27/27, qwen2-g64 13/13). The indexing is right.
+
+- **Header group vs real group.** Derived the true group from
+  `scales_len / 2 / rows` and compared against the header on every
+  model. They agree everywhere: phi3 64, qwen2-g32 32, qwen2-g64 64,
+  mistral 64. No mismatch to exploit.
+
+- **Buffer aliasing on `sg`.** `down` is unpacked into gate's buffer
+  to save 112 MB, which makes sg a write-after-read within a layer.
+  Tested with a dedicated buffer behind ZERU_SEP_DOWN: phi3 and
+  qwen2-g32 both still diverge, identically. Not the cause, and the
+  memory saving is therefore safe to keep.
+
+- **`e_rows` / `d_rows` vs the shape.** Dumped: ffn == e_rows and
+  d_rows == dm on every model. They never disagree.
+
+Still unexplained. What remains untested is the activation path --
+`ffn_act_mul` and `widen_f16_f32` -- and the possibility that this is
+a cuBLAS numerical difference that only shows on these two shapes
+rather than a logic error. The next step is to dump `gq` after the
+gate GEMM for a failing and a passing model and compare against the
+FMA kernel's output elementwise, rather than inferring from tokens.
