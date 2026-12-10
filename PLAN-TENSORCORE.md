@@ -279,3 +279,31 @@ What remains on GPU memory, after the 160 MB cut in 058df5e:
 | other | 137 | |
 
 Only the scratch line is still movable, and it is worth ~190 MB.
+
+## Attention is not the next target, and cuBLAS cannot do it anyway
+
+Checked before building. Two reasons it is the wrong move:
+
+1. `paged_attention_batch` is a flash-style online-softmax kernel
+   reading K/V out of a paged cache. cuBLAS has no paged gather, which
+   is why vLLM uses FlashAttention here and not cuBLAS either. "Put
+   attention on cuBLAS" is not a thing that can be done.
+
+2. At the context our benchmarks actually run, attention is
+   negligible. Per decode step on a Mistral-7B:
+
+   | | bytes/step | at 1935 GB/s |
+   |---|---:|---:|
+   | weights | 4.07 GB | 2.10 ms |
+   | KV, ctx 2048 batch 32 | 8.59 GB | 4.44 ms |
+   | KV, ctx 64 batch 32 | 0.27 GB | 0.14 ms |
+
+   Our benchmarks use a 6-token prompt, so attention is ~3% of the
+   traffic and the measured 0.19-0.30x gap against vLLM is essentially
+   all matmul.
+
+This matters for how the gap is reported: at LONG context the ranking
+would change, because attention becomes the larger stream for both
+engines and ours is a reasonable flash-style kernel. Nobody has
+measured either engine atlong context yet. That is a cheap experiment
+and worth doing before more kernel work.
