@@ -3130,3 +3130,30 @@ extern "C" __global__ void q4_matvec_h2(
         out[(size_t)seq * out_stride + row] = __float2half(t);
     }
 }
+
+// Re-stride a GEMM result whose row count is smaller than the buffer
+// stride it must land in.
+//
+// `vocab` is padded in some artifacts -- Mistral reports 32768 while
+// the lm_head has 32000 real rows -- and hgemm_rowmajor writes with
+// ldc = rows. Everything downstream reads logits with stride vocab,
+// so the sequences overlap and produce fluent tokens from the wrong
+// offsets. This copies [n][rows] into [n][stride] and zeroes the
+// padding, which must be zero rather than stale because argmax runs
+// over the full padded width.
+extern "C" __global__ void restride_logits(
+    const __half* __restrict__ src,   // [n][rows], packed
+    __half* __restrict__ dst,         // [n][stride]
+    unsigned int rows,
+    unsigned int stride,
+    unsigned int n)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)n * stride) return;
+    const unsigned int seq = i / stride;
+    const unsigned int col = i % stride;
+    // -inf for the padding: argmax must never select a padded slot,
+    // and zero would be a plausible logit.
+    dst[i] = (col < rows) ? src[(size_t)seq * rows + col]
+                          : __float2half(-65504.0f);
+}

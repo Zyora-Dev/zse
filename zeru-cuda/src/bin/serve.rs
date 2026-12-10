@@ -362,6 +362,7 @@ fn main() {
     // the same arithmetic over uint4 loads. Selected by flag until it
     // is measured on the real path.
     let f_qkv = moff.function("q4_qkv_fused").unwrap();
+    let f_restride = moff.function("restride_logits").unwrap();
     // Several rows per warp, so each lane has independent loads in
     // flight. The one-row-per-block kernel is latency-bound: 16 bytes
     // per thread in four dependent iterations, measured at 562 GB/s
@@ -586,6 +587,10 @@ fn main() {
     // widening in place would overwrite the source -- an f32 write at
     // index i lands on f16 elements 2i and 2i+1.
     let logits_h = d.alloc(b * vocab * 2).unwrap();
+    // The lm_head GEMM writes [n][rows] packed; when rows < vocab
+    // (a padded vocabulary) it lands here and is re-strided into
+    // logits_h, which everything downstream reads at stride vocab.
+    let logits_p = d.alloc(b * vocab * 2).unwrap();
     let logits = d.alloc(b * vocab * 4).unwrap();
     let out_tok = d.alloc(b * 4).unwrap();
     // One uniform draw per sequence per step. Generated on the host so
@@ -1648,14 +1653,14 @@ fn main() {
                 .unwrap();
             let mut ph = head;
             let (mut hxs, mut hos) = (dm as u32, vocab as u32);
-            // Only when the head's row count IS the logits stride.
-            // `vocab` is padded (Mistral: 32768 reported, 32000 real
-            // rows), and hgemm_rowmajor writes with ldc = rows while
-            // everything downstream reads with stride vocab. That
-            // mismatch produced tokens in the 32xxx range -- fluent
-            // garbage, caught by parity.
+            // `vocab` is padded in some artifacts -- Mistral reports
+            // 32768 against 32000 real rows -- and hgemm_rowmajor
+            // writes with ldc = rows while everything downstream reads
+            // with stride vocab. When they differ the GEMM lands in a
+            // packed scratch and is re-strided; when they match it
+            // writes logits_h directly and the copy is skipped.
+            let head_padded = ph.rows as usize != vocab;
             if use_cublas && nb >= cublas_min && ph.has_bias == 0
-                && ph.rows as usize == vocab
                 && std::env::var("ZERU_NO_CUBLAS_HEAD").is_err() {
                 let cb = cublas.as_ref().expect("use_cublas");
                 cb.set_stream(cap_raw);
@@ -1668,12 +1673,26 @@ fn main() {
                 ]).unwrap();
                 // SAFETY: device memory in this context, sized at
                 // allocation for vocab x d_model.
+                let dst = if head_padded { &logits_p } else { &logits_h };
+                // SAFETY: device memory in this context, sized at
+                // allocation for vocab x d_model and b x vocab.
                 unsafe {
                     cb.hgemm_rowmajor(
                         sh.device_ptr() as *const u16,
                         xn.device_ptr() as *const u16,
-                        logits_h.device_ptr() as *mut u16,
+                        dst.device_ptr() as *mut u16,
                         ph.rows as usize, nb as usize, ph.cols as usize);
+                }
+                if head_padded {
+                    let (mut hr, mut hv2, mut hn) =
+                        (ph.rows, vocab as u32, nb);
+                    let total = nb * vocab as u32;
+                    f_restride
+                        .launch((total.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                            logits_p.ptr_arg(), logits_h.ptr_arg(),
+                            arg(&mut hr), arg(&mut hv2), arg(&mut hn),
+                        ])
+                        .unwrap();
                 }
             } else if wide {
                 f_gemm
