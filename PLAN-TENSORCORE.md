@@ -329,3 +329,41 @@ at batch 8.
 So attention never becomes the thing we lose on -- it is added to the
 thing we already lose on. Three independent measurements now point at
 the matmul: the batch sweep, the retile failures, and this.
+
+## Batch 1 is TWO problems, and neither is the matmul
+
+At batch 1 the activation is one row, so the matmul argument that
+explains batch 8-64 does not apply at all. Measured step time against
+model size, batch 1, A100:
+
+| model | weights | step | implied GB/s |
+|---|---:|---:|---:|
+| llama | 681 MB | 2937 us | 243 |
+| phi3 | 2186 MB | 6786 us | 337 |
+| mistral | 4066 MB | 9322 us | 457 |
+
+A linear fit gives `step_us = 2040 + 1.864 * MB`, which separates two
+independent costs:
+
+**1. 2.04 ms fixed per step, independent of model size.** On the
+681 MB llama that is 69% of the whole step; on the 7B it is 22%. This
+is the 24 launches per layer x 32 layers. CUDA graphs already help
+(354 vs 313 tok/s on the llama), so the cost is not the launch API --
+it is that the kernels are too many and each too small to fill the
+GPU. Fusing them is the fix and it is days, not weeks.
+
+**2. Marginal bandwidth of 562 GB/s against a measured 1935
+roofline** -- 29%. The weight read itself runs 3.4x slower than the
+hardware allows, even with the matmul removed from the question.
+
+For comparison at batch 1: we reach 24% of the memory roofline, vLLM
+reaches 45%. Both are far from the 476 tok/s a perfect weight read
+would give, which is why batch 1 is the closest ratio (0.54x) despite
+being the case we most want to win.
+
+So the work splits cleanly:
+- batch 1-7: fuse launches (problem 1), then chase the 562 GB/s
+- batch 8+: the matmul, 2.26 vs 45.96 TFLOPS
+
+These are different fixes. Treating them as one problem is what sent
+the last several measurements in the wrong direction.
