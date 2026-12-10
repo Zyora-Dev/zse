@@ -17,7 +17,10 @@ for art in "$STOREDIR"/*.zeru; do
     printf "  skip  %-12s %s  (no tokenizer)\n" "$name" "$tag"; skip=$((skip+1)); continue
   fi
 
-  r=$(timeout 400 ./target/release/run "$art" "$ids" 6 2>/dev/null | tail -1)
+  # 48 tokens, not 6. The lm_head cuBLAS path matched for 12 and
+  # diverged at token 21; a short comparison cannot see that class of
+  # bug, and this suite has now missed it twice.
+  r=$(timeout 400 ./target/release/run "$art" "$ids" 48 2>/dev/null | tail -1 | cut -d, -f1-40)
   if [ -z "$r" ]; then
     printf "  FAIL  %-12s %s  run produced nothing\n" "$name" "$tag"; fail=$((fail+1)); continue
   fi
@@ -27,8 +30,8 @@ for art in "$STOREDIR"/*.zeru; do
   # batch >= 16, so a sweep that stops at 8 cannot see a bug in it.
   # One shipped twice before this line existed.
   for b in 1 4 8 16 32; do
-    s=$(timeout 400 ./target/release/serve "$art" --batch $b --tokens 7 --prompt "$ids" 2>/dev/null \
-        | grep -o 'first sequence:.*' | cut -d' ' -f3 | cut -d, -f1-7)
+    s=$(ZERU_SHOW_TOKENS=48 timeout 400 ./target/release/serve "$art" --batch $b --tokens 48 --prompt "$ids" 2>/dev/null \
+        | grep -o 'first sequence:.*' | cut -d' ' -f3 | cut -d, -f1-40)
     [ -z "$s" ] && { bad="b$b: serve produced nothing"; break; }
     [ "$s" != "$r" ] && { bad="b$b: $s"; break; }
   done

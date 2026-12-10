@@ -1696,8 +1696,22 @@ fn main() {
             // with stride vocab. When they differ the GEMM lands in a
             // packed scratch and is re-strided; when they match it
             // writes logits_h directly and the copy is skipped.
+            // Padded vocabularies are excluded again. The restride
+            // path produces output that matches `run` for 12 tokens
+            // and diverges at token 21 on Mistral, deterministically,
+            // at every batch width from 6 up; Qwen, whose vocabulary
+            // is not padded and so takes no restride, matches for 55.
+            // Disabling the head alone makes Mistral match at every
+            // width, which places the fault here and not in qkv, o or
+            // the FFN.
+            //
+            // The cause is not yet known -- the divergent tokens are
+            // well inside the real vocabulary, so it is not the
+            // padding being selected. Unpadded models keep the win
+            // (Qwen3-8B is 2.11x at batch 64); padded ones wait.
             let head_padded = ph.rows as usize != vocab;
             if use_cublas && nb >= cublas_min && ph.has_bias == 0
+                && !head_padded
                 && std::env::var("ZERU_NO_CUBLAS_HEAD").is_err() {
                 let cb = cublas.as_ref().expect("use_cublas");
                 cb.set_stream(cap_raw);
@@ -1977,9 +1991,17 @@ fn main() {
     println!();
     let first = produced.first().map(|(_, t)| t.clone()).unwrap_or_default();
     let same = produced.iter().all(|(_, t)| *t == first);
+    // 12 by default, because that is enough to eyeball. But a cap is
+    // also a blind spot: parity.sh compares whatever this prints, so
+    // with a fixed 12 no divergence after token 12 is visible to it.
+    // The qkv scratch bug diverged at token 45 and shipped twice.
+    let show = std::env::var("ZERU_SHOW_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(12);
     println!(
         "  first sequence: {}",
-        first.iter().take(12).map(|t| t.to_string()).collect::<Vec<_>>().join(",")
+        first.iter().take(show).map(|t| t.to_string()).collect::<Vec<_>>().join(",")
     );
     if same {
         println!("  all {} sequences IDENTICAL", produced.len());
