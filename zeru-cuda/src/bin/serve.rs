@@ -493,6 +493,17 @@ fn main() {
     } else {
         (None, None, None, None)
     };
+    // The lm_head through cuBLAS too. It was excluded on the
+    // reasoning that it runs once per step against a large matrix so
+    // unpacking would cost more than it saves -- an estimate, never
+    // measured, and wrong for a big vocabulary. Qwen3's head is 297 MB
+    // against Mistral's 64, and its measured per-sequence cost is 3.6x
+    // Mistral's with otherwise identical head geometry.
+    let sc_h = if use_cublas {
+        Some(d.alloc(vocab * dm * 2).unwrap())
+    } else {
+        None
+    };
     // No sc_d: `down` is unpacked into sc_g after gate is spent.
     let (sc_g, sc_u, ffn_g, ffn_u, ffn_h) = if use_cublas {
         (
@@ -1637,7 +1648,34 @@ fn main() {
                 .unwrap();
             let mut ph = head;
             let (mut hxs, mut hos) = (dm as u32, vocab as u32);
-            if wide {
+            // Only when the head's row count IS the logits stride.
+            // `vocab` is padded (Mistral: 32768 reported, 32000 real
+            // rows), and hgemm_rowmajor writes with ldc = rows while
+            // everything downstream reads with stride vocab. That
+            // mismatch produced tokens in the 32xxx range -- fluent
+            // garbage, caught by parity.
+            if use_cublas && nb >= cublas_min && ph.has_bias == 0
+                && ph.rows as usize == vocab
+                && std::env::var("ZERU_NO_CUBLAS_HEAD").is_err() {
+                let cb = cublas.as_ref().expect("use_cublas");
+                cb.set_stream(cap_raw);
+                let sh = sc_h.as_ref().expect("use_cublas");
+                let mut qh = OffQ4 { w: ph.w, s: ph.s, b: ph.b, bias: 0,
+                    rows: ph.rows, cols: ph.cols, group, has_bias: 0 };
+                let nwh = (ph.rows as usize * ph.cols as usize / 8) as u32;
+                f_deq.launch((nwh.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                    art.weights().ptr_arg(), sh.ptr_arg(), arg(&mut qh),
+                ]).unwrap();
+                // SAFETY: device memory in this context, sized at
+                // allocation for vocab x d_model.
+                unsafe {
+                    cb.hgemm_rowmajor(
+                        sh.device_ptr() as *const u16,
+                        xn.device_ptr() as *const u16,
+                        logits_h.device_ptr() as *mut u16,
+                        ph.rows as usize, nb as usize, ph.cols as usize);
+                }
+            } else if wide {
                 f_gemm
                             .launch((if gemm_tiled { ph.rows.div_ceil(GEMM_ROWS) } else { ph.rows }, nb.div_ceil(GEMM_MAXN), 1), (gemm_threads, 1, 1), gemm_shmem, &mut [
                 art.weights().ptr_arg(), xn.ptr_arg(), logits_h.ptr_arg(),
