@@ -418,3 +418,43 @@ So the remaining options are honest and narrow:
 - **batch 1-7: the unpack dependency chain.** Marlin-style bit tricks
   in the existing FMA kernel, no tensor cores needed. This is the one
   thing not yet tried, and it is the only lever the measurements leave.
+
+## The cuBLAS FFN bug: isolated to group size, not yet fixed
+
+Found by deepening parity from 7 tokens to 40. phi3 and qwen2 diverge
+at token 23 from batch 6 up -- the batch at which cuBLAS engages.
+`ZERU_NO_CUBLAS_FFN=1` fixes both, so the fault is in the FFN cuBLAS
+path, which predates this session.
+
+It is a real fault, not float tolerance: `all N sequences IDENTICAL`
+also fails, and sequences that share a prompt under greedy decoding
+cannot legitimately differ from each other.
+
+The decisive isolation is the same model at two group sizes:
+
+| artifact | group | 40-token parity |
+|---|---:|---|
+| qwen2 bd2110 | 32 | FAILS |
+| qwen2 ff1942 | 64 | passes |
+| qwen2 87fd7e | 64 | passes |
+
+Same architecture, same shapes, same everything but the quantisation
+group. So the fault is in how the dequantise path handles group 32.
+
+phi3 is group 64 and still fails, so group size cannot be the whole
+story. Its distinguishing feature among the dense models is
+d_model 3072 -- every passing model is 4096 or 896.
+
+Two hypotheses were tried and measured, and BOTH were no-ops:
+
+- `e_rows` instead of the shape's `ffn_dim` for the GEMM dimensions
+- `d_rows` instead of `dm` for the down projection
+
+A dimension dump proved why: on all three models ffn == e_rows and
+d_rows == dm exactly. They never disagreed. Reverted.
+
+What is actually known:
+- the FFN cuBLAS path, not qkv, o_proj or the head
+- from batch 6 (cublas_min) up, deterministic
+- group 32 fails where group 64 passes on the same model
+- phi3 fails at group 64, so there is a second factor
