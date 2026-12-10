@@ -394,7 +394,15 @@ fn main() {
             Some(t) => Tokenizer::from_bytes(&tsec)
                 .expect("tokenizer")
                 .encode(t),
-            None => vec![510, 5347, 273, 6181, 310],
+            // Encode real text with THIS artifact's tokenizer. A
+            // hardcoded id list is only "The capital of France is" in
+            // the vocabulary it was taken from: in Gemma's 256000-token
+            // vocabulary those same ids are unrelated text, and the
+            // model answered with <end_of_turn> after one token. The
+            // benchmark then reported 1.1 tok/s for a working engine.
+            None => Tokenizer::from_bytes(&tsec)
+                .expect("tokenizer")
+                .encode("The capital of France is"),
         };
         for _ in 0..width {
             let _ = tx.send(Request {
