@@ -307,3 +307,25 @@ would change, because attention becomes the larger stream for both
 engines and ours is a reasonable flash-style kernel. Nobody has
 measured either engine atlong context yet. That is a cheap experiment
 and worth doing before more kernel work.
+
+### Measured: long context does not rescue us
+
+The hope was that at long context attention dominates for both
+engines, where ours is a reasonable flash-style kernel, so the ranking
+might change. Measured on Mistral-7B, A100, step time in us:
+
+| ctx | batch 8 | batch 32 | attention share, b32 |
+|---:|---:|---:|---:|
+| 16 | 25719 | 28365 | 0% |
+| 128 | 26403 | 29218 | 2.9% |
+| 512 | 26984 | 33126 | 14.4% |
+| 1024 | 28769 | 38497 | 26.3% |
+
+Attention's slope is 3.0 us/token at batch 8 and 10.1 at batch 32.
+Real, but it grows ON TOP OF a matmul intercept that does not move:
+28.4 ms of a 38.5 ms step at batch 32 and ctx 1024, and 25.7 of 28.8
+at batch 8.
+
+So attention never becomes the thing we lose on -- it is added to the
+thing we already lose on. Three independent measurements now point at
+the matmul: the batch sweep, the retile failures, and this.
