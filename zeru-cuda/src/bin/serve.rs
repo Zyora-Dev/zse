@@ -362,6 +362,17 @@ fn main() {
     // the same arithmetic over uint4 loads. Selected by flag until it
     // is measured on the real path.
     let f_qkv = moff.function("q4_qkv_fused").unwrap();
+    // Several rows per warp, so each lane has independent loads in
+    // flight. The one-row-per-block kernel is latency-bound: 16 bytes
+    // per thread in four dependent iterations, measured at 562 GB/s
+    // against a 1935 roofline.
+    let f_mvrows = moff.function("q4_matvec_rows").unwrap();
+    // half2 unpack: same math, half the instructions on the path the
+    // SMs are actually saturated by.
+    let f_mvh2 = moff.function("q4_matvec_h2").unwrap();
+    let use_mvh2 = std::env::var("ZERU_MV_H2").is_ok();
+    let mv_rows_per_warp: u32 = 4;
+    let use_mvrows = std::env::var("ZERU_MV_ROWS").is_ok();
     let f_mv = if std::env::var("ZERU_WIDE_MV").is_ok() {
         moff.function("q4_matvec_batch_wide").unwrap()
     } else {
@@ -1201,6 +1212,22 @@ fn main() {
                         art.weights().ptr_arg(), xn.ptr_arg(), out.ptr_arg(),
                         arg(&mut pp), arg(&mut nb), arg(&mut xs), arg(&mut os),
 
+                            ])
+                            .unwrap();
+                    } else if use_mvh2 {
+                        f_mvh2
+                            .launch((pp.rows, nb, 1), (128, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(), xn.ptr_arg(), out.ptr_arg(),
+                        arg(&mut pp), arg(&mut nb), arg(&mut xs), arg(&mut os),
+                            ])
+                            .unwrap();
+                    } else if use_mvrows {
+                        let wpb = 4u32; // 128 threads = 4 warps
+                        let blocks = pp.rows.div_ceil(wpb * mv_rows_per_warp);
+                        f_mvrows
+                            .launch((blocks, nb, 1), (128, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(), xn.ptr_arg(), out.ptr_arg(),
+                        arg(&mut pp), arg(&mut nb), arg(&mut xs), arg(&mut os),
                             ])
                             .unwrap();
                     } else {

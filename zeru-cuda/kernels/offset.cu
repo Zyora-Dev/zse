@@ -2954,3 +2954,179 @@ extern "C" __global__ void q4_qkv_fused(
         out[(size_t)seq * out_stride + row] = __float2half(t);
     }
 }
+
+// Batch-1 matvec with several rows in flight per warp.
+//
+// q4_matvec_batch_h gives one row to one block of 128 threads. A
+// 4096-column row is 512 packed words, so each thread issues four
+// 4-byte loads -- 16 bytes total, in four dependent iterations -- and
+// then waits. Measured end to end that path reads weights at 562 GB/s
+// against a 1935 GB/s roofline, and vLLM reaches 911. The kernel is
+// latency-bound, not bandwidth-bound: there is nothing in flight to
+// cover the next load's latency.
+//
+// Here one warp owns ROWS_PER_WARP rows and interleaves them. Lane l
+// reads word l of every row before advancing, so each lane has
+// ROWS_PER_WARP independent loads outstanding and the warp still reads
+// each row contiguously -- the coalescing that q4_gemm_batch_tiled
+// destroyed by looping rows inside a thread.
+#define MV_ROWS_PER_WARP 4
+
+extern "C" __global__ void q4_matvec_rows(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    OffQ4 p,
+    unsigned int batch,
+    unsigned int x_stride,
+    unsigned int out_stride)
+{
+    const unsigned int warps_per_block = blockDim.x >> 5;
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31;
+    const unsigned int seq = blockIdx.y;
+    if (seq >= batch) return;
+
+    const unsigned int row0 =
+        (blockIdx.x * warps_per_block + warp) * MV_ROWS_PER_WARP;
+    if (row0 >= p.rows) return;
+
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+    const __half* xs = x + (size_t)seq * x_stride;
+
+    const unsigned int* wbase =
+        reinterpret_cast<const unsigned int*>(weights + p.w);
+    const __half* sbase = reinterpret_cast<const __half*>(weights + p.s);
+    const __half* bbase = reinterpret_cast<const __half*>(weights + p.b);
+
+    float acc[MV_ROWS_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < MV_ROWS_PER_WARP; ++r) acc[r] = 0.0f;
+
+    const unsigned int nrow = min((unsigned int)MV_ROWS_PER_WARP, p.rows - row0);
+
+    for (unsigned int v = lane; v < words_per_row; v += 32) {
+        const unsigned int g = v / words_per_group;
+        const __half* xp = xs + (v << 3);
+        // Issue every row's load for this word before consuming any of
+        // them, so the latencies overlap instead of serialising.
+        unsigned int w[MV_ROWS_PER_WARP];
+        #pragma unroll
+        for (int r = 0; r < MV_ROWS_PER_WARP; ++r) {
+            const unsigned int row = row0 + r;
+            w[r] = (r < (int)nrow)
+                ? wbase[(size_t)row * words_per_row + v] : 0u;
+        }
+        #pragma unroll
+        for (int r = 0; r < MV_ROWS_PER_WARP; ++r) {
+            if (r >= (int)nrow) break;
+            const unsigned int row = row0 + r;
+            acc[r] += q4_dot8_off(
+                w[r], xp,
+                __half2float(sbase[(size_t)row * groups_per_row + g]),
+                __half2float(bbase[(size_t)row * groups_per_row + g]));
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < MV_ROWS_PER_WARP; ++r) {
+        if (r >= (int)nrow) break;
+        float a = acc[r];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            a += __shfl_down_sync(0xffffffff, a, off);
+        if (lane == 0) {
+            const unsigned int row = row0 + r;
+            if (p.has_bias)
+                a += __half2float(
+                    reinterpret_cast<const __half*>(weights + p.bias)[row]);
+            out[(size_t)seq * out_stride + row] = __float2half(a);
+        }
+    }
+}
+
+// Dequantise with half2 arithmetic instead of float.
+//
+// The measurement that led here: at batch 1 the GPU is 98% busy and
+// the clocks are at maximum, so the step is not waiting on memory --
+// 4066 MB in 8.95 ms is 457 GB/s against a 1935 roofline, but the SMs
+// are saturated. The cost is the unpack, not the read.
+//
+// q4_dot8_off converts every nibble to f32 and accumulates in f32:
+// per 8 weights that is 8 shifts, 8 int-to-float converts, 16 FMA and
+// 8 adds, roughly three times the arithmetic of the dot product it
+// serves. An A100 issues half2 FMA at twice the f32 rate, so doing
+// the same work in half2 halves the instruction count on the path
+// that is actually saturated.
+__device__ __forceinline__ float q4_dot8_h2(
+    unsigned int word, const __half* xp, __half s, __half b)
+{
+    const __half2* x2 = reinterpret_cast<const __half2*>(xp);
+    const __half2 s2 = __half2half2(s);
+    const __half2 b2 = __half2half2(b);
+    __half2 acc = __floats2half2_rn(0.0f, 0.0f);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        // Two nibbles -> one half2, without going through f32.
+        const __half2 n2 = __floats2half2_rn(
+            (float)((word >> (8*k))     & 0xF),
+            (float)((word >> (8*k + 4)) & 0xF));
+        // w = n*s + b, then acc += w * x, both as half2.
+        const __half2 w2 = __hfma2(n2, s2, b2);
+        acc = __hfma2(w2, x2[k], acc);
+    }
+    const float2 f = __half22float2(acc);
+    return f.x + f.y;
+}
+
+extern "C" __global__ void q4_matvec_h2(
+    const unsigned char* __restrict__ weights,
+    const __half* __restrict__ x,
+    __half* __restrict__ out,
+    OffQ4 p,
+    unsigned int batch,
+    unsigned int x_stride,
+    unsigned int out_stride)
+{
+    const unsigned int row = blockIdx.x;
+    const unsigned int seq = blockIdx.y;
+    if (row >= p.rows || seq >= batch) return;
+
+    const unsigned int tid = threadIdx.x, tcount = blockDim.x;
+    const unsigned int words_per_row = p.cols >> 3;
+    const unsigned int groups_per_row = p.cols / p.group;
+    const unsigned int words_per_group = p.group >> 3;
+
+    const unsigned int* wr =
+        reinterpret_cast<const unsigned int*>(weights + p.w)
+        + (size_t)row * words_per_row;
+    const __half* sc = reinterpret_cast<const __half*>(weights + p.s)
+        + (size_t)row * groups_per_row;
+    const __half* bi = reinterpret_cast<const __half*>(weights + p.b)
+        + (size_t)row * groups_per_row;
+    const __half* xs = x + (size_t)seq * x_stride;
+
+    float acc = 0.0f;
+    for (unsigned int v = tid; v < words_per_row; v += tcount) {
+        const unsigned int g = v / words_per_group;
+        acc += q4_dot8_h2(wr[v], xs + (v << 3), sc[g], bi[g]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+    __shared__ float ws[32];
+    const unsigned int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) ws[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int nw = (tcount + 31) >> 5;
+        float t = 0.0f;
+        for (unsigned int i = 0; i < nw; ++i) t += ws[i];
+        if (p.has_bias)
+            t += __half2float(
+                reinterpret_cast<const __half*>(weights + p.bias)[row]);
+        out[(size_t)seq * out_stride + row] = __float2half(t);
+    }
+}

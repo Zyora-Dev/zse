@@ -367,3 +367,54 @@ So the work splits cleanly:
 
 These are different fixes. Treating them as one problem is what sent
 the last several measurements in the wrong direction.
+
+## The exact number, measured with dmon
+
+Six kernel variants produced no gain at batch 1, which was the signal
+that the bottleneck was not where I kept looking. `nvidia-smi dmon`
+settles it:
+
+| path | SM | memory | batch-1 tok/s |
+|---|---:|---:|---:|
+| our FMA kernel | 100% | 28% | 122 |
+| cuBLAS | 100% | 76% | 42 |
+
+**We are compute-bound, not memory-bound.** The "562 GB/s against a
+1935 roofline" framing in the earlier sections is wrong: memory is 72%
+idle. The SMs are saturated unpacking nibbles.
+
+Per 8 weights `q4_dot8_off` issues ~8 shifts, 8 int-to-float converts,
+16 FMA and 8 adds -- roughly three times the arithmetic of the dot
+product it serves. At batch 1 the model does 14.2 GFLOP of useful work
+per token but the SMs retire closer to 4.8 TFLOPS of instructions in
+8.95 ms.
+
+What this rules out, each measured on the real path:
+
+| attempt | result |
+|---|---|
+| uint4 weight loads | 8732 vs 8738 us |
+| rows per thread (tiled GEMM) | 0.6x |
+| rows per warp (warprow GEMM) | 1.00x |
+| rows per warp (matvec) | 121.9 vs 122.2 |
+| half2 unpack arithmetic | 122.2 vs 122.2 |
+| q/k/v launch fusion | 1.04x (the only gain) |
+
+Every memory-shaped fix failed because memory was never the limit.
+Even the half2 version failed, which says the limit is not raw
+instruction count either -- it is that the unpack sits in the
+dependency chain between the load and the FMA.
+
+That is exactly what Marlin's bit trick removes: it emits f16 pairs
+straight from the packed word with a mask, an OR against a magic
+exponent, and a subtract -- no int-to-float conversion, no separate
+scale multiply in the chain.
+
+So the remaining options are honest and narrow:
+
+- **batch >= 8: cuBLAS, already shipping.** It is 100% SM and 76%
+  memory, and it wins because the activation rows amortise the scratch
+  round-trip.
+- **batch 1-7: the unpack dependency chain.** Marlin-style bit tricks
+  in the existing FMA kernel, no tensor cores needed. This is the one
+  thing not yet tried, and it is the only lever the measurements leave.
