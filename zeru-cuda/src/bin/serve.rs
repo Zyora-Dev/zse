@@ -462,31 +462,36 @@ fn main() {
     // are all per layer like the FFN, so the same unpack-once argument
     // applies; the lm_head is not -- it runs once per step against a
     // 262 MB matrix, so unpacking it would cost more than it saves.
-    let proj_max = (qdim.max(kvdim).max(dm)) * dm;
     // One scratch PER projection, not one shared by all four. The FFN
     // path gives each matrix its own and is correct; this one shared a
     // buffer across q, k, v and o and diverged at batch >= 16.
+    //
+    // Each is sized for ITS OWN matrix, not for the largest of the
+    // four. k and v are n_kv_heads wide -- 1024 against q's 4096 on a
+    // Mistral -- so a uniform proj_max charged every grouped-query
+    // model four times its widest projection. Serving in less memory
+    // is the point of this engine, and 96 MB of that was padding.
     let (sc_p, sc_pk, sc_pv, sc_po) = if use_cublas {
         (
-            Some(d.alloc(proj_max * 2).unwrap()),
-            Some(d.alloc(proj_max * 2).unwrap()),
-            Some(d.alloc(proj_max * 2).unwrap()),
-            Some(d.alloc(proj_max * 2).unwrap()),
+            Some(d.alloc(qdim * dm * 2).unwrap()),
+            Some(d.alloc(kvdim * dm * 2).unwrap()),
+            Some(d.alloc(kvdim * dm * 2).unwrap()),
+            Some(d.alloc(dm * qdim * 2).unwrap()),
         )
     } else {
         (None, None, None, None)
     };
-    let (sc_g, sc_u, sc_d, ffn_g, ffn_u, ffn_h) = if use_cublas {
+    // No sc_d: `down` is unpacked into sc_g after gate is spent.
+    let (sc_g, sc_u, ffn_g, ffn_u, ffn_h) = if use_cublas {
         (
             Some(d.alloc(ffn * dm * 2).unwrap()),
             Some(d.alloc(ffn * dm * 2).unwrap()),
-            Some(d.alloc(dm * ffn * 2).unwrap()),
             Some(d.alloc(b * ffn * 2).unwrap()),
             Some(d.alloc(b * ffn * 2).unwrap()),
             Some(d.alloc(b * ffn * 2).unwrap()),
         )
     } else {
-        (None, None, None, None, None, None)
+        (None, None, None, None, None)
     };
     if use_cublas {
         // Name every site that is actually on. A bisect that cannot
@@ -1424,10 +1429,9 @@ fn main() {
                     // fault -- which is why every component passed its
                     // own test and the engine still produced nonsense.
                     cb.set_stream(cap_raw);
-                    let (sg, su, sd) = (
+                    let (sg, su) = (
                         sc_g.as_ref().unwrap(),
                         sc_u.as_ref().unwrap(),
-                        sc_d.as_ref().unwrap(),
                     );
                     let (gq, uq, hq) = (
                         ffn_g.as_ref().unwrap(),
@@ -1444,9 +1448,10 @@ fn main() {
                         rows: dm as u32, cols: ffn as u32, group, has_bias: 0 };
                     let nwg = (ffn * dm / 8) as u32;
                     let nwd = (dm * ffn / 8) as u32;
-                    for (q, dst, nw) in [(&mut qg, sg, nwg), (&mut qu, su, nwg),
-                                         (&mut qd, sd, nwd)] {
-                        f_deq.launch((nw.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                    // gate and up first. down is NOT unpacked yet: it
+                    // reuses gate's buffer below, once gate is spent.
+                    for (q, dst) in [(&mut qg, sg), (&mut qu, su)] {
+                        f_deq.launch((nwg.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
                             art.weights().ptr_arg(), dst.ptr_arg(), arg(q),
                         ]).unwrap();
                     }
@@ -1463,9 +1468,19 @@ fn main() {
                         gq.ptr_arg(), uq.ptr_arg(), hq.ptr_arg(),
                         arg(&mut nact), arg(&mut gelu),
                     ]).unwrap();
+                    // Now gate's f16 is dead -- the activation above
+                    // consumed gq, and sg itself was only read by the
+                    // hgemm two lines up. Unpack down into it instead
+                    // of holding a third ffn*dm buffer for the whole
+                    // run: 112 MB on a 7B, and serving in less memory
+                    // is what this engine is for. Both are on the same
+                    // stream, so the ordering is the dependency.
+                    f_deq.launch((nwd.div_ceil(256), 1, 1), (256, 1, 1), 0, &mut [
+                        art.weights().ptr_arg(), sg.ptr_arg(), arg(&mut qd),
+                    ]).unwrap();
                     // down writes f16; the reduce reads f32 partials.
                     unsafe {
-                        cb.hgemm_rowmajor(sd.device_ptr() as *const u16, hq.device_ptr() as *const u16,
+                        cb.hgemm_rowmajor(sg.device_ptr() as *const u16, hq.device_ptr() as *const u16,
                             gq.device_ptr() as *mut u16, dm, nb as usize, ffn);
                     }
                     let mut nout = (nb as usize * dm) as u32;
