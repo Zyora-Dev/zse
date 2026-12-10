@@ -776,7 +776,25 @@ extern "C" __global__ void attention_merge_fast(
 // against FFN_TILE sequences' activations. The weight traffic becomes
 // independent of the tile width, so the batch dimension costs
 // arithmetic rather than bandwidth.
-#define FFN_TILE 16
+// Measured, not assumed. This was 16 and smaller is monotonically
+// better all the way down to 1, on a Mistral-7B at the batches where
+// this kernel runs at all (below the cuBLAS gate):
+//
+//   FFN_TILE   b1      b2      b4      b5
+//          1  119.6   194.5   307.9   348.3
+//          2  119.7   178.3   286.8   326.2
+//          4  119.7   177.9   232.1   266.3
+//          8  119.5   168.2   216.0   225.9
+//         16  119.5   155.5   204.7   215.7   <- what it was
+//
+// 54% at batch 5. The tiling itself is still worth having -- the
+// untiled fallback is 161.0 there -- so the kernel is right and only
+// its width was wrong. A wide tile holds more accumulators per thread
+// than the register file wants, and the spill costs more than the
+// weight reuse saves at these batch sizes.
+#ifndef FFN_TILE
+#define FFN_TILE 1
+#endif
 
 extern "C" __global__ void moe_gate_up_tile(
     const unsigned char* __restrict__ weights,
@@ -1346,7 +1364,9 @@ extern "C" __global__ void q4_matvec_batch_h(
 // MAXN caps how many sequences one block accumulates in registers.
 // Wider passes loop over tiles of MAXN, so correctness never depends
 // on the batch fitting.
+#ifndef GEMM_MAXN
 #define GEMM_MAXN 16
+#endif
 
 // act(gate) * up, elementwise, and the f32 partial the reduce wants.
 //

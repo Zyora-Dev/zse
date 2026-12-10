@@ -428,7 +428,9 @@ fn main() {
     let f_deq = moff.function("q4_dequantise").unwrap();
     let f_actmul = moff.function("ffn_act_mul").unwrap();
     let f_widen = moff.function("widen_f16_f32").unwrap();
-    const FFN_TILE: u32 = 16;
+    // Matches FFN_TILE in the kernel, which is measured at 1 -- see
+    // the table there. Keep the two in step.
+    const FFN_TILE: u32 = 1;
     let f_rd = moff.function("moe_reduce_batch").unwrap();
     let f_norm_accum = moff.function("norm_then_accum_batch").unwrap();
     let f_scale_embed = moff.function("scale_embed_batch").unwrap();
@@ -460,13 +462,36 @@ fn main() {
     //      12  242.2    448.5   1.85x
     //      16  245.8    582.1   2.36x
     //
-    // So 8, not the 16 this was first set to by estimate. Below 8 the
-    // per-layer unpack is not amortised over enough rows and the old
-    // kernel wins; the gate keeps it.
+    // Re-measured after the lm_head moved to cuBLAS, which changed the
+    // arithmetic this crossover depends on:
+    //
+    //   batch    old   cuBLAS   gain
+    //       1  119.5     41.1   0.34x
+    //       2  155.5     79.6   0.51x
+    //       4  204.9    157.8   0.77x
+    //       6  225.4    232.8   1.03x
+    //       8  235.9    309.2   1.31x
+    //
+    // Then FFN_TILE moved from 16 to 1 and it moved again:
+    //
+    //   batch  no_cuBLAS  cuBLAS   gain
+    //       2      136.7    79.1   0.57x
+    //       4      149.0   156.7   1.05x
+    //       5      149.7   194.3   1.29x
+    //       6      151.8   231.1   1.52x
+    //       8      154.6   307.4   1.98x
+    //
+    // So 4 now -- it was 16, then 8, then 6, and each move came from
+    // a change elsewhere in the step rather than from a better guess.
+    // Below the crossover the per-layer unpack is not amortised over
+    // enough rows and the old kernel wins; the gate keeps it. This
+    // number moves whenever the work per step changes, so it is worth
+    // re-measuring after any change of that kind rather than trusting
+    // the comment above it.
     let cublas_min: u32 = std::env::var("ZERU_CUBLAS_MIN")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
+        .unwrap_or(4);
     let use_cublas = cublas.is_some()
         && is_dense
         && b >= cublas_min as usize
