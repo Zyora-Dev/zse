@@ -233,3 +233,49 @@ not where we are.
 A scratch buffer of one layer's weights in f16 -- 117 MB for
 Mistral-7B, reused across layers. Pays above batch ~16; below that the
 0.103 ms dominates and the current kernel is better. One branch.
+
+---
+
+## Sub-4-bit: measured, and it does not pay
+
+The GPU-memory moat over vLLM is 11% (5813 MiB against a measured
+6553), and both engines are dominated by the same int4 weights. Going
+below 4 bits is the only lever that moves that number much, and we own
+the compiler, so it looked like the obvious next step.
+
+Simulated on the real affine scheme -- f16 scale and bias per group,
+round-to-nearest, the same arithmetic quant.rs performs -- relative RMS
+error per group against 7B artifact size:
+
+| bits | group | rel RMS | 7B size |
+|---:|---:|---:|---:|
+| 4 | 64 | 0.0894 | 3.94 GB  (current) |
+| 4 | 32 | 0.0781 | 4.38 GB |
+| 4 | 128 | 0.0999 | 3.72 GB |
+| 3 | 16 | 0.1390 | 4.38 GB |
+| 3 | 32 | 0.1677 | 3.50 GB |
+| 3 | 64 | 0.1916 | 3.06 GB |
+| 2 | 16 | 0.3266 | 3.50 GB |
+| 2 | 32 | 0.3918 | 2.62 GB |
+
+3-bit costs 2.1x the error to save 22% of the weights. 3-bit at group
+32 still costs 1.9x to save 11%. 2-bit is 5x the error. Error rises
+with bit depth faster than size falls, at every group size tried.
+
+So the format is not where the memory moat comes from, and
+`quant.rs`'s refusal to emit anything but 4 bits stays. The honest
+statement of the moat is install footprint (1.5 MB against 9.6 GB) and
+cold start (0.26 s against 17.7 s), both architectural; GPU residency
+is 11% and will stay roughly there.
+
+What remains on GPU memory, after the 160 MB cut in 058df5e:
+
+| component | MiB | note |
+|---|---:|---|
+| CUDA context | 1033 | both engines pay it |
+| int4 weights | 4066 | irreducible, per above |
+| KV @ 2048 ctx | 273 | scales with batch |
+| cuBLAS scratch | 304 | ~112 possible if q/k/v/o share safely |
+| other | 137 | |
+
+Only the scratch line is still movable, and it is worth ~190 MB.
