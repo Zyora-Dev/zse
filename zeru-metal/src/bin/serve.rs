@@ -300,6 +300,11 @@ fn main() {
     // with identical output at batch 1, 4, 8 and 16. ZERU_NO_ATTN_LANE
     // falls back to the replicated-accumulator kernel.
     let attn_lane = std::env::var("ZERU_NO_ATTN_LANE").is_err();
+    // Norm threadgroup width. 256 measured, 512 and 1024 are flat --
+    // the row sum already reduces across simdgroups, so a wider group
+    // buys nothing at these model widths.
+    let norm_tg: usize = std::env::var("ZERU_NORM_TG")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(256);
     let p_merge = p(&lbm, "attention_merge_batch");
     let n_chunks: u32 = std::env::var("ZERU_ATTN_CHUNKS")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -665,7 +670,7 @@ fn main() {
             e.set_bytes(5, &eps);
             e.set_bytes(6, &nb_u);
             e.set_bytes(7, &offset_one);
-            e.dispatch((n, 1, 1), (256, 1, 1));
+            e.dispatch((n, 1, 1), (norm_tg, 1, 1));
             }
 
 
@@ -774,7 +779,7 @@ fn main() {
                 e.set_bytes(5, &eps);
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (256, 1, 1));
+                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
             }
 
                 if !skip_norm {
@@ -787,7 +792,7 @@ fn main() {
                 e.set_bytes(5, &eps);
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (256, 1, 1));
+                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
             }
             }
             // Post-norm buffers where the family has q/k norms, the raw
@@ -955,7 +960,7 @@ fn main() {
                 e.set_bytes(5, &eps);
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (256, 1, 1));
+                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
             }
 
                 if !skip_norm {
@@ -968,7 +973,7 @@ fn main() {
                 e.set_bytes(5, &eps);
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (256, 1, 1));
+                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
             }
             } else {
                 // Accumulate, then norm: two dispatches, as `run` does.
@@ -994,7 +999,7 @@ fn main() {
                 e.set_bytes(5, &eps);
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (256, 1, 1));
+                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
             }
             }
 
@@ -1202,7 +1207,7 @@ fn main() {
                 e.set_bytes(5, &eps);
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (256, 1, 1));
+                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
             }
             } else {
                 e.set_pipeline(&p_rd);
@@ -1231,7 +1236,7 @@ fn main() {
         e.set_bytes(5, &eps);
         e.set_bytes(6, &nb_u);
         e.set_bytes(7, &offset_one);
-        e.dispatch((n, 1, 1), (256, 1, 1));
+        e.dispatch((n, 1, 1), (norm_tg, 1, 1));
             }
 
         let ph = q4(&b.head);
