@@ -169,6 +169,12 @@ impl Drop for Artifact {
     }
 }
 
+/// The last OS error, for the message in `OpenError::Io`.
+///
+/// Windows has no errno: GetLastError is the equivalent, and the
+/// numbers do not correspond to POSIX ones. Only the message carries
+/// it, so the difference does not matter to callers.
+#[cfg(not(windows))]
 fn errno() -> i32 {
     extern "C" {
         #[cfg_attr(target_os = "macos", link_name = "__error")]
@@ -179,20 +185,33 @@ fn errno() -> i32 {
     unsafe { *errno_location() }
 }
 
-fn file_len(fd: i32) -> Option<u64> {
-    // lseek to END is portable and avoids declaring the whole stat struct,
-    // whose layout differs between macOS and Linux.
-    extern "C" {
-        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+#[cfg(windows)]
+fn errno() -> i32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
     }
+    // SAFETY: GetLastError takes nothing and is always callable.
+    unsafe { GetLastError() as i32 }
+}
+
+fn file_len(fd: i32) -> Option<u64> {
+    // lseek to END avoids declaring the whole stat struct, whose layout
+    // differs between macOS and Linux. It comes from `sys` rather than
+    // a local extern so the Windows build gets GetFileSizeEx instead of
+    // a symbol that does not exist there -- declaring it here linked
+    // fine on POSIX and failed only at link time on Windows, which
+    // `cargo check` cannot see.
     const SEEK_END: i32 = 2;
     const SEEK_SET: i32 = 0;
     // SAFETY: fd is a valid open descriptor.
-    let end = unsafe { lseek(fd, 0, SEEK_END) };
+    let end = unsafe { sys::lseek(fd, 0, SEEK_END) };
     if end < 0 {
         return None;
     }
-    // SAFETY: as above; restore the offset so pread-less readers still work.
-    unsafe { lseek(fd, 0, SEEK_SET) };
+    // SAFETY: as above; restore the offset so pread-less readers still
+    // work. The Windows lseek never moves a pointer, so this is a
+    // no-op there.
+    unsafe { sys::lseek(fd, 0, SEEK_SET) };
     Some(end as u64)
 }
