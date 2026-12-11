@@ -335,11 +335,12 @@ fn main() {
     // as the difference. Output is garbage with any of these set --
     // this measures where the time goes, not what the model says.
     let skip = std::env::var("ZERU_SKIP").unwrap_or_default();
-    let (skip_norm, skip_attn, skip_rope, skip_head) = (
+    // No skip_head: the lm_head runs once per step, outside the layer
+    // loop, and its cost shows up in the baseline either way.
+    let (skip_norm, skip_attn, skip_rope) = (
         skip.contains("norm"),
         skip.contains("attn"),
         skip.contains("rope"),
-        skip.contains("head"),
     );
     let splitk: u32 = std::env::var("ZERU_SPLITK")
         .ok()
