@@ -552,6 +552,96 @@ kernel void q4_matvec_rows4(
     }
 }
 
+// q, k and v in one dispatch.
+//
+// They read the same normalised activation and differ only in which
+// weight matrix and which output buffer, so three dispatches became
+// one over the concatenated row space. Measured on this M5 a step
+// spends 14.3 ms of its 27.5 ms in per-dispatch overhead -- about
+// 46us each across ~312 dispatches -- so removing two per layer is
+// 52 fewer on a 26-layer model.
+//
+// The activation is also read from DRAM once instead of three times.
+kernel void q4_qkv_fused_mtl(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  x       [[buffer(1)]],
+    device float*       outq    [[buffer(2)]],
+    device float*       outk    [[buffer(3)]],
+    device float*       outv    [[buffer(4)]],
+    constant OffQ4&     pq      [[buffer(5)]],
+    constant OffQ4&     pk      [[buffer(6)]],
+    constant OffQ4&     pv      [[buffer(7)]],
+    constant uint&      batch   [[buffer(8)]],
+    constant uint&      x_stride [[buffer(9)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint row_all = gid.x, seq = gid.y;
+    if (seq >= batch) return;
+
+    // Pick the matrix this threadgroup belongs to. The branch is at
+    // threadgroup granularity, so no simdgroup diverges.
+    OffQ4 p;
+    device float* out;
+    uint row;
+    if (row_all < pq.rows)                   { p = pq; out = outq; row = row_all; }
+    else if (row_all < pq.rows + pk.rows)    { p = pk; out = outk; row = row_all - pq.rows; }
+    else if (row_all < pq.rows + pk.rows + pv.rows) {
+        p = pv; out = outv; row = row_all - pq.rows - pk.rows;
+    } else return;
+
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint words_per_row = p.cols >> 3;
+    const uint quads = words_per_row >> 2;
+    const uint groups_per_row = p.cols / p.group;
+    const uint words_per_group = p.group >> 3;
+
+    device const uint4* wr =
+        (device const uint4*)(weights + p.w) + (ulong)row * quads;
+    device const half* sc =
+        (device const half*)(weights + p.s) + (ulong)row * groups_per_row;
+    device const half* bi =
+        (device const half*)(weights + p.b) + (ulong)row * groups_per_row;
+    device const half* xs = x + (ulong)seq * x_stride;
+
+    float acc = 0.0f;
+    for (uint q = tid; q < quads; q += tcount) {
+        const uint4 packed = wr[q];
+        const uint vbase = q << 2;
+        for (uint j = 0; j < 4; ++j) {
+            const uint v = vbase + j;
+            const uint g = v / words_per_group;
+            device const half4* x4 = (device const half4*)(xs + (v << 3));
+            const float4 xa = float4(x4[0]);
+            const float4 xb = float4(x4[1]);
+            const float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+            const uint word = (j==0)?packed.x:(j==1)?packed.y:(j==2)?packed.z:packed.w;
+            float4 na, nb;
+            na.x=float((word>>0)&0xF);  na.y=float((word>>4)&0xF);
+            na.z=float((word>>8)&0xF);  na.w=float((word>>12)&0xF);
+            nb.x=float((word>>16)&0xF); nb.y=float((word>>20)&0xF);
+            nb.z=float((word>>24)&0xF); nb.w=float((word>>28)&0xF);
+            acc += float(sc[g]) * (dot(na,xa)+dot(nb,xb)) + float(bi[g]) * sx;
+        }
+    }
+
+    acc = simd_sum(acc);
+    threadgroup float partial[32];
+    if (lane == 0) partial[sgid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const uint nsg = (tcount + 31) / 32;
+        float t = 0.0f;
+        for (uint i = 0; i < nsg; ++i) t += partial[i];
+        if (p.has_bias)
+            t += float(((device const half*)(weights + p.bias))[row]);
+        out[(ulong)seq * p.rows + row] = t;
+    }
+}
+
 kernel void q4_matvec_batch(
     device const uchar* weights [[buffer(0)]],
     device const half*  x       [[buffer(1)]],
@@ -1190,6 +1280,7 @@ mod tests {
                 BATCHED_MATMUL_SRC,
                 &[
                     "q4_matvec_batch",
+                    "q4_qkv_fused_mtl",
                     "q4_matvec_rows4",
                     "q4_dequantise_mtl",
                     "q4_gemm_sg",

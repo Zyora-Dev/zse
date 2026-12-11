@@ -24,7 +24,8 @@ fn main() {
     // the scale of a real model's full FFN stack.
     // 1.2 GB of weights: far past any cache, same scale as a real
     // model's full weight stream.
-    let (rows, cols, grp) = (524288u32, 2304u32, 64u32);
+    let rows: u32 = std::env::var("ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(524288);
+    let (cols, grp) = (2304u32, 64u32);
     let wpr = (cols >> 3) as usize;
     let gpr = (cols / grp) as usize;
     let wpg = (grp >> 3) as usize;

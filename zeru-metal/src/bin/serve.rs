@@ -281,6 +281,7 @@ fn main() {
     let p_sg = p(&lbm, "q4_gemm_sg");
     let p_actmul = p(&lbm, "ffn_act_mul_sg");
     let p_r4 = p(&lbm, "q4_matvec_rows4");
+    let p_qkv = p(&lbm, "q4_qkv_fused_mtl");
     let r4 = std::env::var("ZERU_R4").is_ok();
     const NR0: usize = 4;
     let nsg: usize = std::env::var("ZERU_NSG")
@@ -313,6 +314,13 @@ fn main() {
     // per layer, which over sixteen layers moved the argmax.
     let proj = nb(width * dm * 4);
     let tmp = nb(width * qdim.max(dm).max(vocab) * 4);
+    // Fused qkv needs three distinct f32 outputs; the serial path
+    // reuses `tmp` because each projection is cast away before the
+    // next runs.
+    let qkv_fuse = std::env::var("ZERU_QKV_FUSE").is_ok();
+    let qkv_tq = nb(width * qdim * 4);
+    let qkv_tk = nb(width * kvdim * 4);
+    let qkv_tv = nb(width * kvdim * 4);
     // f16 scratch for the dequantise-once path. The lm_head is the
     // largest single matmul in the step -- qwen2's vocabulary is
     // 151936 -- so it is where a blocked GEMM has the most to win.
@@ -612,6 +620,38 @@ fn main() {
 
 
             // --- q, k, v -------------------------------------------
+            if qkv_fuse {
+                // One dispatch over the concatenated row space instead
+                // of three. A step spends ~46us per dispatch, so this
+                // is two fewer per layer.
+                let (pq, pk, pv) = (q4(&l.q), q4(&l.k), q4(&l.v));
+                let rows_all = (l.q.rows + l.k.rows + l.v.rows) as usize;
+                e.set_pipeline(&p_qkv);
+                e.set_buffer(0, w);
+                e.set_buffer(1, &xn);
+                e.set_buffer(2, &qkv_tq);
+                e.set_buffer(3, &qkv_tk);
+                e.set_buffer(4, &qkv_tv);
+                e.set_bytes(5, &pq);
+                e.set_bytes(6, &pk);
+                e.set_bytes(7, &pv);
+                e.set_bytes(8, &nb_u);
+                e.set_bytes(9, &(dm as u32));
+                e.dispatch((rows_all, n, 1), (matmul::BEST_THREADS_PER_GROUP, 1, 1));
+
+                for (src, dst, outn) in
+                    [(&qkv_tq, &qb, qdim), (&qkv_tk, &kb, kvdim), (&qkv_tv, &vb, kvdim)]
+                {
+                    e.set_pipeline(&p_cast);
+                    e.set_buffer(0, src);
+                    e.set_buffer(1, dst);
+                    e.set_bytes(2, &(outn as u32));
+                    e.set_bytes(3, &(outn as u32));
+                    e.set_bytes(4, &(outn as u32));
+                    e.set_bytes(5, &nb_u);
+                    e.dispatch((outn, n, 1), (64, 1, 1));
+                }
+            } else {
             for (bd, dst, outn) in
                 [(&l.q, &qb, qdim), (&l.k, &kb, kvdim), (&l.v, &vb, kvdim)]
             {
@@ -637,6 +677,7 @@ fn main() {
                 e.set_bytes(4, &(outn as u32));
                 e.set_bytes(5, &nb_u);
                 e.dispatch((outn, n, 1), (64, 1, 1));
+            }
             }
 
 

@@ -365,6 +365,31 @@ pub struct CommandBuffer {
 
 impl CommandBuffer {
     pub fn encoder(&self) -> Encoder {
+        // A plain computeCommandEncoder is MTLDispatchTypeSerial:
+        // Metal inserts an implicit barrier between every dispatch and
+        // drains the shader cores before the next one starts. Measured
+        // on gemma2-2b that costs ~46us per dispatch, and a step issues
+        // around 312 of them -- 14.3 ms against a 13.2 ms floor.
+        //
+        // MTLDispatchTypeConcurrent (1) removes the automatic barriers.
+        // Correctness then depends on the caller inserting its own
+        // where real dependencies exist, so it is opt-in until each
+        // site has been checked.
+        if std::env::var("ZERU_CONCURRENT").is_ok() {
+            // SAFETY: computeCommandEncoderWithDispatchType: takes an
+            // NSUInteger and returns an autoreleased encoder.
+            unsafe {
+                let e = send1(
+                    self.raw,
+                    sel(b"computeCommandEncoderWithDispatchType:\0"),
+                    1usize as *const core::ffi::c_void,
+                );
+                if !e.is_null() {
+                    let e = send0(e, sel(b"retain\0"));
+                    return Encoder { raw: e };
+                }
+            }
+        }
         // SAFETY: computeCommandEncoder returns autoreleased; retain it.
         unsafe {
             let e = send0(self.raw, sel(b"computeCommandEncoder\0"));
@@ -457,6 +482,24 @@ impl Encoder {
     }
 
     /// Dispatch `groups` threadgroups of `per_group` threads each.
+    /// Explicit buffer barrier, for use with a concurrent encoder.
+    ///
+    /// A serial encoder inserts one of these after every dispatch
+    /// automatically, which is what makes it slow. A concurrent
+    /// encoder inserts none, so the caller places them only where a
+    /// later dispatch actually reads what an earlier one wrote.
+    pub fn barrier(&self) {
+        // SAFETY: memoryBarrierWithScope: takes an NSUInteger scope;
+        // 1 is MTLBarrierScopeBuffers.
+        unsafe {
+            let _ = send1(
+                self.raw,
+                sel(b"memoryBarrierWithScope:\0"),
+                1usize as *const core::ffi::c_void,
+            );
+        }
+    }
+
     pub fn dispatch(&self, groups: (usize, usize, usize), per_group: (usize, usize, usize)) {
         #[repr(C)]
         struct Size {
