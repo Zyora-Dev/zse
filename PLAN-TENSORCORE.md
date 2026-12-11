@@ -608,3 +608,40 @@ one block**, so the GPU reads one coherent stream. Ours keeps weights,
 scales and biases in three separate arrays at different offsets --
 three streams per row. Testing that means changing the artifact
 layout in the compiler, not the kernel.
+
+### The layout change: built, correct, and SLOWER on the real model
+
+Implemented end to end -- emit.rs writes the interleaved blocks,
+FORMAT_VERSION 4, and every kernel that reads quantised weights was
+converted: q4_matvec_batch, q4_dequantise_mtl, moe_gate_up_batch,
+moe_down_batch, embed_lookup_batch.
+
+qwen2-0.5B produced byte-identical tokens, so the implementation was
+right. Then:
+
+  v3 (three streams)  153.2  173.4  173.1 tok/s
+  v4 (one stream)     152.7  158.2  158.7 tok/s
+
+**Slower**, by about 9%. And olmoe in v4 produced a single token at
+0.9 tok/s, so the MoE conversion also has a bug.
+
+The microbenchmark measured 2.6x on this exact change (37.1 -> 96.5
+GB/s). It did not transfer. The difference between the two settings:
+
+- the microbenchmark read ONE matrix repeatedly, 170 MB, nothing else
+  competing for cache or bandwidth
+- the real step interleaves norms, attention, KV reads and sampling
+  between the matmuls, and reads each weight exactly once
+
+So the microbenchmark measured a cache-residency effect that does not
+exist in a real decode step, where every weight is a compulsory miss
+regardless of layout. Interleaving scale and bias with the weights
+adds 12.5% to the bytes that must be read, and at batch 1 that cost
+is real while the locality gain is not.
+
+Reverted. v3 stands.
+
+What this rules out: the layout is not why we read at 54 GB/s against
+ollama's 112. The remaining candidates are the ones not yet measured
+-- how llama.cpp schedules its dispatches, and whether it keeps
+weights in a different residency class than our mmap.
