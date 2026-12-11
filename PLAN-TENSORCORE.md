@@ -488,3 +488,38 @@ a cuBLAS numerical difference that only shows on these two shapes
 rather than a logic error. The next step is to dump `gq` after the
 gate GEMM for a failing and a passing model and compare against the
 FMA kernel's output elementwise, rather than inferring from tokens.
+
+## Metal is 5-10% of roofline, measured
+
+Local M5, 16 GB unified memory. 128-token runs with warmup discarded,
+since short runs on this backend are almost entirely warmup -- a
+16-token run reported 83 tok/s for a model that sustains 55.
+
+| model | weights | batch 1 | batch 8 |
+|---|---:|---:|---:|
+| llama 1B | 17 MB | 1139-1291 | 2162-2490 |
+| qwen2 0.5B | 281 MB | 54.5 | 108 |
+| gemma2 | 1478 MB | 12.8 | 19.8 |
+| olmoe MoE | 3893 MB | 21.9 | 43.6 |
+
+gemma2 at 12.8 tok/s against 1478 MB of weights is **18.5 GB/s
+effective**. An M5's unified memory does hundreds of GB/s, so this is
+roughly 5-10% of roofline; the same model should sustain ~140 tok/s.
+
+The GPU reads 93% utilisation during the run, so it is busy rather
+than stalled -- the same signature the CUDA backend showed before the
+cuBLAS work, and the same cause: scalar kernels.
+
+`grep -rn simdgroup_matrix zeru-metal/` returns nothing. Apple Silicon
+exposes matrix units through `simdgroup_matrix` in MSL, which is the
+direct counterpart to what cuBLAS reaches on NVIDIA. Every matmul here
+is a hand-written scalar kernel, and the dequantise-once-then-GEMM
+path that took CUDA from 278 to 1864 tok/s at batch 64 today is not
+wired on Metal at all.
+
+Batch 8 gives only 1.6-2x over batch 1 here, against 2.6x on CUDA,
+which is the same lack of weight reuse showing up a second way.
+
+So the Metal work is the CUDA work over again, with `simdgroup_matrix`
+in place of cuBLAS. The diagnosis is already done; only the kernel is
+missing.
