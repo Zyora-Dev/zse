@@ -839,6 +839,105 @@ struct AttnParams {
 // This is the single-sequence kernel with `seq` taken from the grid
 // rather than fixed at 0, and every per-sequence quantity -- length,
 // block table, q and out rows -- indexed by it.
+// Attention with head_dim split across lanes.
+//
+// The existing kernel gives every thread the whole output vector:
+//
+//     float acc[ATTN_MAX_HEAD_DIM];   // 256 floats = 1 KB per thread
+//
+// and combines them through sh_acc[8][256], 8 KB of threadgroup
+// memory. llama.cpp's kernel_flash_attn_ext_vec instead declares
+// `o4_t lo[Q][DV4/NL]` -- head_dim divided across lanes -- so each
+// thread holds head_dim/NL values and the reduction happens inside a
+// simdgroup with no shared accumulator.
+//
+// maxTotalThreadsPerThreadgroup reads 1024 either way, so nothing is
+// spilling; what differs is how many THREADGROUPS stay resident per
+// core, which registers and threadgroup memory per group decide. Ours
+// uses about 8x more of both, and attention measured 10.3 ms of a
+// 27.6 ms step.
+//
+// Here one simdgroup handles one (seq, head). Every lane walks the
+// whole sequence -- so each sees the same scores and needs no score
+// exchange -- but owns only its slice of head_dim. m and l are
+// identical across lanes by construction.
+#define ATTN_LANE_VEC (ATTN_MAX_HEAD_DIM / 32 / 4)   // float4 per lane
+
+kernel void paged_attention_lane(
+    device const half*  q           [[buffer(0)]],
+    device const half*  k_pages     [[buffer(1)]],
+    device const half*  v_pages     [[buffer(2)]],
+    device const uint*  block_table [[buffer(3)]],
+    device const uint*  seq_lens    [[buffer(4)]],
+    device half*        out         [[buffer(5)]],
+    constant AttnParams& p          [[buffer(6)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint seq = gid.x, head = gid.y;
+    if (seq >= p.n_seqs || head >= p.n_heads) return;
+    if (p.head_dim > ATTN_MAX_HEAD_DIM) return;
+
+    const uint len = seq_lens[seq];
+    if (len == 0) return;
+    const uint first = (p.window != 0 && len > p.window) ? (len - p.window) : 0u;
+
+    const uint hd = p.head_dim, hd4 = hd >> 2;
+    const uint group   = p.n_heads / p.n_kv_heads;
+    const uint kv_head = head / group;
+    device const half4* qv4 =
+        (device const half4*)(q + ((ulong)seq * p.n_heads + head) * hd);
+
+    // This lane's slice of head_dim, in float4 units.
+    const uint vec_per_lane = (hd4 + 31) / 32;
+
+    float m_i = -INFINITY, l_i = 0.0f;
+    float4 acc[ATTN_LANE_VEC];
+    for (uint i = 0; i < ATTN_LANE_VEC; ++i) acc[i] = float4(0.0f);
+
+    for (uint pos = first; pos < len; ++pos) {
+        const uint page = block_table[(ulong)seq * p.max_pages + pos / p.page_size];
+        const uint slot = pos % p.page_size;
+        const ulong base = ((ulong)page * p.page_size + slot) * p.n_kv_heads * hd
+                           + (ulong)kv_head * hd;
+
+        // Every lane computes the same score, from its own slice of
+        // the dot product reduced across the simdgroup.
+        device const half4* kv4 = (device const half4*)(k_pages + base);
+        float partial = 0.0f;
+        for (uint i = 0; i < vec_per_lane; ++i) {
+            const uint d = lane + i * 32;
+            if (d < hd4) {
+                const float4 pr = float4(qv4[d]) * float4(kv4[d]);
+                partial += pr.x + pr.y + pr.z + pr.w;
+            }
+        }
+        float dot = simd_sum(partial) * p.scale;
+        if (p.softcap != 0.0f) dot = p.softcap * tanh(dot / p.softcap);
+
+        const float m_new = max(m_i, dot);
+        const float corr = exp(m_i - m_new);
+        const float w = exp(dot - m_new);
+
+        device const half4* vv4 = (device const half4*)(v_pages + base);
+        for (uint i = 0; i < vec_per_lane; ++i) {
+            const uint d = lane + i * 32;
+            if (d < hd4) acc[i] = acc[i] * corr + float4(vv4[d]) * w;
+        }
+        l_i = l_i * corr + w;
+        m_i = m_new;
+    }
+
+    // No cross-thread reduction: m and l are already identical in
+    // every lane, and each lane owns a disjoint slice of the output.
+    const float inv = (l_i > 0.0f) ? 1.0f / l_i : 0.0f;
+    device half4* o4 = (device half4*)(out + ((ulong)seq * p.n_heads + head) * hd);
+    for (uint i = 0; i < vec_per_lane; ++i) {
+        const uint d = lane + i * 32;
+        if (d < hd4) o4[d] = half4(acc[i] * inv);
+    }
+}
+
 // Chunked attention: the KV scan split across threadgroups.
 //
 // paged_attention_batch dispatches (batch, n_heads, 1). A batch-1
@@ -1670,6 +1769,7 @@ mod tests {
                     "ffn_act_mul_sg",
                     "cast_f32_f16_batch",
                     "paged_attention_batch",
+                    "paged_attention_lane",
                     "paged_attention_chunked",
                     "attention_merge_batch",
                 ][..],

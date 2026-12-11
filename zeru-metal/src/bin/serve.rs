@@ -294,6 +294,12 @@ fn main() {
     // 10-core GPU -- and measured 10.3 ms of a 27.6 ms step. The chunk
     // axis splits the KV scan the way the CUDA backend already does.
     let p_attnc = p(&lbm, "paged_attention_chunked");
+    // head_dim split across lanes instead of replicated per thread.
+    let p_attnl = p(&lbm, "paged_attention_lane");
+    // Default on: measured 1.07x to 1.31x across every local model,
+    // with identical output at batch 1, 4, 8 and 16. ZERU_NO_ATTN_LANE
+    // falls back to the replicated-accumulator kernel.
+    let attn_lane = std::env::var("ZERU_NO_ATTN_LANE").is_err();
     let p_merge = p(&lbm, "attention_merge_batch");
     let n_chunks: u32 = std::env::var("ZERU_ATTN_CHUNKS")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -863,7 +869,7 @@ fn main() {
                 e.set_bytes(5, &n_chunks);
                 e.dispatch((n, shape.n_heads as usize, 1), (hd.min(256), 1, 1));
             } else {
-            e.set_pipeline(&p_attn);
+            e.set_pipeline(if attn_lane { &p_attnl } else { &p_attn });
             e.set_buffer(0, qsrc);
             e.set_buffer(1, &kp[li]);
             e.set_buffer(2, &vp[li]);
@@ -871,7 +877,11 @@ fn main() {
             e.set_buffer(4, &lensb);
             e.set_buffer(5, &ao);
             e.set_bytes(6, &ap);
-            e.dispatch((n, shape.n_heads as usize, 1), (attention::BEST_THREADS_PER_GROUP, 1, 1));
+            // The lane kernel is one simdgroup per (seq, head): every
+            // lane walks the sequence and owns a slice of head_dim.
+            e.dispatch(
+                (n, shape.n_heads as usize, 1),
+                if attn_lane { (32, 1, 1) } else { (attention::BEST_THREADS_PER_GROUP, 1, 1) });
             }
             }
 
