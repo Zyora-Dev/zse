@@ -22,7 +22,9 @@ fn main() {
     // A Gemma-2 FFN shape, big enough to be out of cache.
     // Large enough to be well past any cache: 1.2 GB of weights,
     // the scale of a real model's full FFN stack.
-    let (rows, cols, grp) = (131072u32, 2304u32, 64u32);
+    // 1.2 GB of weights: far past any cache, same scale as a real
+    // model's full weight stream.
+    let (rows, cols, grp) = (524288u32, 2304u32, 64u32);
     let wpr = (cols >> 3) as usize;
     let gpr = (cols / grp) as usize;
     let wpg = (grp >> 3) as usize;

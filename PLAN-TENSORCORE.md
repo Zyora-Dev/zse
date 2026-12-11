@@ -645,3 +645,39 @@ What this rules out: the layout is not why we read at 54 GB/s against
 ollama's 112. The remaining candidates are the ones not yet measured
 -- how llama.cpp schedules its dispatches, and whether it keeps
 weights in a different residency class than our mmap.
+
+## Found it: the kernel is fine, the dispatch overhead is not
+
+Ran the diagnostic from the review -- isolate a single matvec outside
+the graph on a cold buffer:
+
+  604 MB of weights, 524288 x 2304, group 64
+    our kernel, standalone   6.072 ms   111.9 GB/s
+    inside the engine                    55.0 GB/s
+
+**Same kernel, half the throughput.** Standalone it matches ollama's
+112 GB/s exactly. So every kernel-level theory was wrong, and the
+measurements that rejected them were right: the arithmetic, the row
+blocking, the layout and the unpack were never the problem.
+
+The arithmetic on gemma2-2b:
+
+  step at 36 tok/s                     27.5 ms
+  1.48 GB at 111.9 GB/s                13.2 ms
+  overhead                             14.3 ms  -- 52% of the step
+
+Roughly 46us per dispatch over ~312 dispatches per token.
+
+Also checked, and not the cause:
+- **Alignment.** The weights section lands at byte 3293184: 64-, 128-
+  and page-aligned. emit.rs already pads every tensor to 64.
+- **Occupancy.** Both kernels report maxTotalThreadsPerThreadgroup
+  1024, so there is no register pressure, and sweeping 1 to 16
+  simdgroups per threadgroup moves nothing (36.0 down to 35.6).
+- **Command buffer count.** Already one per step, not one per
+  dispatch.
+
+So the fix is to issue fewer, larger dispatches. The FFN alone is
+three per layer (gate, up, down) plus an activation; qkv is three
+more. Fusing qkv into one dispatch and gate+up into one would cut
+~100 of the 312.
