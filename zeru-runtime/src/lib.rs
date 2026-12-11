@@ -7,6 +7,13 @@
 pub mod batch;
 pub mod http;
 pub mod map;
+// One `sys` surface, two implementations. Windows has no POSIX file
+// or mapping calls, so sys_windows reimplements the same signatures
+// over Win32 and everything above this line stays platform-free.
+#[cfg(not(windows))]
+pub mod sys;
+#[cfg(windows)]
+#[path = "sys_windows.rs"]
 pub mod sys;
 
 pub use map::{Artifact, OpenError};

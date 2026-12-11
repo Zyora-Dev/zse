@@ -30,6 +30,7 @@ extern "C" {
     ) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
     pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
 }
 
 /// Monotonic nanoseconds. Used for the only number that matters here.

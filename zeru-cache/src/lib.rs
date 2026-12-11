@@ -17,6 +17,11 @@
 
 pub mod io;
 pub mod policy;
+// Same surface, two implementations -- see zeru-runtime/src/sys.rs.
+#[cfg(not(windows))]
+pub mod sys;
+#[cfg(windows)]
+#[path = "sys_windows.rs"]
 pub mod sys;
 
 use std::sync::atomic::{AtomicU64, Ordering};
