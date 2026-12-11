@@ -654,6 +654,100 @@ kernel void paged_attention_batch(
         for (uint d = 0; d < hd; ++d) os[d] = half(out_acc[d] * inv);
     }
 }
+
+// ---------------------------------------------------------------
+// Dequantise once per layer per step, then GEMM on the matrix units.
+//
+// The existing q4_matvec_batch dispatches one threadgroup per weight
+// ROW. A row is ~2 KB, so each threadgroup reads a little, multiplies
+// a little, and retires -- thousands of tiny jobs with almost nothing
+// in flight. Measured on this M5 it sustains 18.4 GB/s while
+// llama.cpp reaches 174.4 on the same chip, and the GPU reads 93%
+// busy throughout, so it is working hard on the wrong shape of work.
+//
+// Same fix as the CUDA backend took today: unpack a matrix once into
+// f16 (cost is per layer per step, flat in batch) and then run a
+// blocked GEMM that uses the matrix units, instead of unpacking
+// inside every dot product on general ALUs.
+
+// One thread per packed word: reads scale and bias once for eight
+// weights and writes 16 bytes as a single store. The CUDA version of
+// this measured 1419 GB/s against 356 for one-thread-per-weight.
+kernel void q4_dequantise_mtl(
+    device const uchar* weights [[buffer(0)]],
+    device half*        out     [[buffer(1)]],
+    constant OffQ4&     p       [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint wpr = p.cols >> 3;
+    const ulong total = (ulong)p.rows * wpr;
+    if ((ulong)gid >= total) return;
+
+    const uint row = gid / wpr, wi = gid % wpr;
+    const uint word = ((device const uint*)(weights + p.w))[gid];
+    const ulong g = (ulong)row * (p.cols / p.group) + (wi * 8) / p.group;
+    const half s = ((device const half*)(weights + p.s))[g];
+    const half b = ((device const half*)(weights + p.b))[g];
+
+    device half* o = out + (ulong)gid * 8;
+    for (uint k = 0; k < 8; ++k)
+        o[k] = half(float((word >> (4 * k)) & 0xF)) * s + b;
+}
+
+// out[n][m] = a[m][k] * b[n][k]^T, all f16, using simdgroup_matrix.
+//
+// Apple's simdgroup_multiply_accumulate works on 8x8 fragments, so
+// each simdgroup owns an 8x8 output tile and walks k in steps of 8.
+// One threadgroup covers TM x TN of those tiles, which is what gives
+// a block enough memory in flight to stop being latency-bound.
+#define SG_TM 4
+#define SG_TN 1
+
+kernel void q4_gemm_sg(
+    device const half*  a   [[buffer(0)]],   // [m][k] weights, f16
+    device const half*  b   [[buffer(1)]],   // [n][k] activations
+    device float*       out [[buffer(2)]],   // [n][m] f32
+    constant uint&      m   [[buffer(3)]],
+    constant uint&      n   [[buffer(4)]],
+    constant uint&      k   [[buffer(5)]],
+    constant uint&      out_stride [[buffer(6)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    // Each simdgroup takes one 8-row slice of m; the threadgroup
+    // covers SG_TM of them.
+    const uint m0 = (gid.x * SG_TM + sgid) * 8;
+    const uint n0 = gid.y * 8;
+    if (m0 >= m || n0 >= n) return;
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 + 8 <= k; k0 += 8) {
+        simdgroup_half8x8 fa, fb;
+        // We want out[n][m] = sum_k b[n][k] * a[m][k].
+        //
+        // There is no transpose() for simdgroup_matrix, so the
+        // transpose has to happen at load: simdgroup_load's last
+        // argument transposes the tile as it is read. Loading a with
+        // transpose gives the [k][m] orientation the multiply needs.
+        simdgroup_load(fb, b + (ulong)n0 * k + k0, k);
+        simdgroup_load(fa, a + (ulong)m0 * k + k0, k, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc, fb, fa, acc);
+    }
+
+    // Store to a threadgroup staging tile, then write out the rows
+    // that exist. simdgroup_store wants a contiguous 8x8.
+    threadgroup float tile[SG_TM][64];
+    simdgroup_store(acc, &tile[sgid][0], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = 0; i < 64; ++i) {
+        const uint r = i / 8, c = i % 8;        // r indexes n, c indexes m
+        const uint nn = n0 + r, mm = m0 + c;
+        if (nn < n && mm < m)
+            out[(ulong)nn * out_stride + mm] = tile[sgid][i];
+    }
+}
 "#;
 
 /// Batched MoE / dense-FFN kernels.
@@ -962,6 +1056,8 @@ mod tests {
                 BATCHED_MATMUL_SRC,
                 &[
                     "q4_matvec_batch",
+                    "q4_dequantise_mtl",
+                    "q4_gemm_sg",
                     "cast_f32_f16_batch",
                     "paged_attention_batch",
                 ][..],

@@ -277,6 +277,8 @@ fn main() {
     let p_softcap = p(&lb, "softcap_logits_batch");
     let p_argmax = p(&lb, "argmax_batch");
     let p_q4 = p(&lbm, "q4_matvec_batch");
+    let p_deq = p(&lbm, "q4_dequantise_mtl");
+    let p_sg = p(&lbm, "q4_gemm_sg");
     let p_cast = p(&lbm, "cast_f32_f16_batch");
     let p_attn = p(&lbm, "paged_attention_batch");
     let p_gu = p(&lbe, "moe_gate_up_batch");
@@ -294,12 +296,22 @@ fn main() {
 
     let nb = |n: usize| d.new_buffer(n, Storage::Shared).unwrap();
     let x = nb(width * dm * 2);
-    let xn = nb(width * dm * 2);
+    // Rounded up to 8 rows: the simdgroup GEMM loads 8x8 fragments, so
+    // a batch of 1 still has it reading rows 0..7 of the activation.
+    // Without the padding that read runs past the buffer and the
+    // accumulator comes back zero.
+    let xn = nb(width.next_multiple_of(8) * dm * 2);
     // f32, not f16: the o-projection writes f32 and the residual
     // accumulate reads f32. Casting to half in between discards ~1e-6
     // per layer, which over sixteen layers moved the argmax.
     let proj = nb(width * dm * 4);
     let tmp = nb(width * qdim.max(dm).max(vocab) * 4);
+    // f16 scratch for the dequantise-once path. The lm_head is the
+    // largest single matmul in the step -- qwen2's vocabulary is
+    // 151936 -- so it is where a blocked GEMM has the most to win.
+    // Only allocated when the path is on, since it is vocab*dm halves.
+    let sg_gemm = std::env::var("ZERU_SG_GEMM").is_ok();
+    let sc_head = if sg_gemm { Some(nb(vocab * dm * 2)) } else { None };
     let qb = nb(width * qdim * 2);
     let kb = nb(width * kvdim * 2);
     let vb = nb(width * kvdim * 2);
@@ -911,6 +923,27 @@ fn main() {
         e.dispatch((n, 1, 1), (256, 1, 1));
 
         let ph = q4(&b.head);
+        if let Some(sh) = sc_head.as_ref() {
+            // Unpack the head once, then one blocked GEMM over it.
+            let words = (b.head.rows as usize * b.head.cols as usize) / 8;
+            e.set_pipeline(&p_deq);
+            e.set_buffer(0, w);
+            e.set_buffer(1, sh);
+            e.set_bytes(2, &ph);
+            e.dispatch((words.div_ceil(256), 1, 1), (256, 1, 1));
+
+            // 4 simdgroups per threadgroup, each owning an 8-row slice.
+            let (mm, nn, kk) = (vocab as u32, n as u32, dm as u32);
+            e.set_pipeline(&p_sg);
+            e.set_buffer(0, sh);
+            e.set_buffer(1, &xn);
+            e.set_buffer(2, &logits);
+            e.set_bytes(3, &mm);
+            e.set_bytes(4, &nn);
+            e.set_bytes(5, &kk);
+            e.set_bytes(6, &(vocab as u32));
+            e.dispatch((vocab.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
+        } else {
         e.set_pipeline(&p_q4);
         e.set_buffer(0, w);
         e.set_buffer(1, &xn);
@@ -920,6 +953,7 @@ fn main() {
         e.set_bytes(5, &(dm as u32));
         e.set_bytes(6, &(vocab as u32));
         e.dispatch((vocab, n, 1), (matmul::BEST_THREADS_PER_GROUP, 1, 1));
+        }
 
         if shape.final_softcap != 0.0 {
             e.set_pipeline(&p_softcap);
