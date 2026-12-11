@@ -105,8 +105,7 @@ fn sample(logits: &[f32], c: &zeru_runtime::http::Sampling, rng: &mut u64) -> u3
     *rng ^= *rng >> 12;
     *rng ^= *rng << 25;
     *rng ^= *rng >> 27;
-    let u = ((rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64)
-        / ((1u64 << 53) as f64);
+    let u = ((rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64) / ((1u64 << 53) as f64);
 
     let target = u * norm;
     let mut acc = 0.0f64;
@@ -197,10 +196,16 @@ fn stop_ids(sec: &[u8]) -> Vec<u32> {
     // prepends the post-processor's BOS, so every name would come back
     // as two ids and every stop token would be silently dropped --
     // which leaves generation running to the length limit.
-    ["<|im_end|>", "<|endoftext|>", "<end_of_turn>", "</s>", "<eos>"]
-        .iter()
-        .filter_map(|name| t.special_id(name))
-        .collect()
+    [
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<end_of_turn>",
+        "</s>",
+        "<eos>",
+    ]
+    .iter()
+    .filter_map(|name| t.special_id(name))
+    .collect()
 }
 
 fn main() {
@@ -211,7 +216,10 @@ fn main() {
     }
     let path = &a[1];
     let flag = |name: &str| -> Option<String> {
-        a.iter().position(|x| x == name).and_then(|i| a.get(i + 1)).cloned()
+        a.iter()
+            .position(|x| x == name)
+            .and_then(|i| a.get(i + 1))
+            .cloned()
     };
     let port: Option<u16> = flag("--port").and_then(|v| v.parse().ok());
     let width: usize = flag("--batch").and_then(|v| v.parse().ok()).unwrap_or(8);
@@ -245,7 +253,11 @@ fn main() {
     let layers = b.layers;
     let n_layers = layers.len();
     let is_dense = shape.n_experts == 0;
-    let na = if is_dense { 1 } else { shape.n_experts_active as usize };
+    let na = if is_dense {
+        1
+    } else {
+        shape.n_experts_active as usize
+    };
 
     eprintln!(
         "artifact: {:.2} GB, {} layers, {}/{} experts, vocab {}",
@@ -258,7 +270,9 @@ fn main() {
 
     // --- pipelines -------------------------------------------------
     let lb = d.compile(BATCHED_SRC).expect("batched shaders");
-    let lbm = d.compile(BATCHED_MATMUL_SRC).expect("batched matmul shaders");
+    let lbm = d
+        .compile(BATCHED_MATMUL_SRC)
+        .expect("batched matmul shaders");
     let lbe = d.compile(BATCHED_MOE_SRC).expect("batched moe shaders");
     let p = |lib: &device::Library, n: &str| d.pipeline(lib, n).expect(n);
     let p_norm = p(&lb, "rmsnorm_batch");
@@ -304,26 +318,39 @@ fn main() {
     // the row sum already reduces across simdgroups, so a wider group
     // buys nothing at these model widths.
     let norm_tg: usize = std::env::var("ZERU_NORM_TG")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
     let p_merge = p(&lbm, "attention_merge_batch");
     let n_chunks: u32 = std::env::var("ZERU_ATTN_CHUNKS")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let p_comb = p(&lbe, "moe_act_combine");
     let splitk_ffn: u32 = std::env::var("ZERU_SPLITK_FFN")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     // Diagnostic: skip a named class of dispatch so its cost shows up
     // as the difference. Output is garbage with any of these set --
     // this measures where the time goes, not what the model says.
     let skip = std::env::var("ZERU_SKIP").unwrap_or_default();
     let (skip_norm, skip_attn, skip_rope, skip_head) = (
-        skip.contains("norm"), skip.contains("attn"),
-        skip.contains("rope"), skip.contains("head"));
+        skip.contains("norm"),
+        skip.contains("attn"),
+        skip.contains("rope"),
+        skip.contains("head"),
+    );
     let splitk: u32 = std::env::var("ZERU_SPLITK")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let r4 = std::env::var("ZERU_R4").is_ok();
     const NR0: usize = 4;
     let nsg: usize = std::env::var("ZERU_NSG")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
     let rows_per_tg = NR0 * nsg;
     let p_cast = p(&lbm, "cast_f32_f16_batch");
     let p_attn = p(&lbm, "paged_attention_batch");
@@ -364,7 +391,11 @@ fn main() {
     // 151936 -- so it is where a blocked GEMM has the most to win.
     // Only allocated when the path is on, since it is vocab*dm halves.
     let sg_gemm = std::env::var("ZERU_SG_GEMM").is_ok();
-    let sc_head = if sg_gemm { Some(nb(vocab * dm * 2)) } else { None };
+    let sc_head = if sg_gemm {
+        Some(nb(vocab * dm * 2))
+    } else {
+        None
+    };
     // FFN scratch. The FFN is 59% of a Gemma-2's weight -- 26 layers
     // of gate, up and down against one lm_head -- so it is where the
     // blocked GEMM has the most left to win. One buffer per matrix,
@@ -392,7 +423,11 @@ fn main() {
     // sum, one set per (seq, head, chunk).
     let (pacc, pm, pl) = if n_chunks > 1 {
         let slots = width * shape.n_heads as usize * n_chunks as usize;
-        (Some(nb(slots * hd * 4)), Some(nb(slots * 4)), Some(nb(slots * 4)))
+        (
+            Some(nb(slots * hd * 4)),
+            Some(nb(slots * 4)),
+            Some(nb(slots * 4)),
+        )
     } else {
         (None, None, None)
     };
@@ -486,9 +521,7 @@ fn main() {
             Some(t) if t.chars().all(|c| c.is_ascii_digit() || c == ',') => {
                 t.split(',').filter_map(|v| v.trim().parse().ok()).collect()
             }
-            Some(t) => Tokenizer::from_bytes(&tsec)
-                .expect("tokenizer")
-                .encode(t),
+            Some(t) => Tokenizer::from_bytes(&tsec).expect("tokenizer").encode(t),
             // Encode real text with THIS artifact's tokenizer. A
             // hardcoded id list is only "The capital of France is" in
             // the vocabulary it was taken from: in Gemma's 256000-token
@@ -595,13 +628,8 @@ fn main() {
             std::ptr::copy_nonoverlapping(tk.as_ptr(), toks.contents() as *mut u32, n);
             std::ptr::copy_nonoverlapping(pos.as_ptr(), posb.contents() as *mut u32, n);
             std::ptr::copy_nonoverlapping(lens.as_ptr(), lensb.contents() as *mut u32, n);
-            std::ptr::copy_nonoverlapping(
-                bt.as_ptr(),
-                btab.contents() as *mut u32,
-                bt.len(),
-            );
+            std::ptr::copy_nonoverlapping(bt.as_ptr(), btab.contents() as *mut u32, bt.len());
         }
-
 
         let cb = d.command_buffer();
         let e = cb.encoder();
@@ -661,18 +689,17 @@ fn main() {
 
             // --- norm1 ---------------------------------------------
             if !skip_norm {
-            e.set_pipeline(&p_norm);
-            e.set_buffer(0, &x);
-            e.set_buffer(1, w);
-            e.set_buffer(2, &xn);
-            e.set_bytes(3, &l.norm1);
-            e.set_bytes(4, &(dm as u32));
-            e.set_bytes(5, &eps);
-            e.set_bytes(6, &nb_u);
-            e.set_bytes(7, &offset_one);
-            e.dispatch((n, 1, 1), (norm_tg, 1, 1));
+                e.set_pipeline(&p_norm);
+                e.set_buffer(0, &x);
+                e.set_buffer(1, w);
+                e.set_buffer(2, &xn);
+                e.set_bytes(3, &l.norm1);
+                e.set_bytes(4, &(dm as u32));
+                e.set_bytes(5, &eps);
+                e.set_bytes(6, &nb_u);
+                e.set_bytes(7, &offset_one);
+                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
             }
-
 
             // --- q, k, v -------------------------------------------
             if qkv_fuse {
@@ -694,9 +721,11 @@ fn main() {
                 e.set_bytes(9, &(dm as u32));
                 e.dispatch((rows_all, n, 1), (matmul::BEST_THREADS_PER_GROUP, 1, 1));
 
-                for (src, dst, outn) in
-                    [(&qkv_tq, &qb, qdim), (&qkv_tk, &kb, kvdim), (&qkv_tv, &vb, kvdim)]
-                {
+                for (src, dst, outn) in [
+                    (&qkv_tq, &qb, qdim),
+                    (&qkv_tk, &kb, kvdim),
+                    (&qkv_tv, &vb, kvdim),
+                ] {
                     e.set_pipeline(&p_cast);
                     e.set_buffer(0, src);
                     e.set_buffer(1, dst);
@@ -707,56 +736,62 @@ fn main() {
                     e.dispatch((outn, n, 1), (64, 1, 1));
                 }
             } else {
-            for (bd, dst, outn) in
-                [(&l.q, &qb, qdim), (&l.k, &kb, kvdim), (&l.v, &vb, kvdim)]
-            {
-                let pq = q4(bd);
-                if splitk > 1 {
-                    // Accumulating, so the target must start at zero.
-                    let nel = (n * outn) as u32;
-                    e.set_pipeline(&p_zero);
+                for (bd, dst, outn) in [(&l.q, &qb, qdim), (&l.k, &kb, kvdim), (&l.v, &vb, kvdim)] {
+                    let pq = q4(bd);
+                    if splitk > 1 {
+                        // Accumulating, so the target must start at zero.
+                        let nel = (n * outn) as u32;
+                        e.set_pipeline(&p_zero);
+                        e.set_buffer(0, &tmp);
+                        e.set_bytes(1, &nel);
+                        e.dispatch(((nel as usize).div_ceil(256), 1, 1), (256, 1, 1));
+
+                        e.set_pipeline(&p_sk);
+                        e.set_buffer(0, w);
+                        e.set_buffer(1, &xn);
+                        e.set_buffer(2, &tmp);
+                        e.set_bytes(3, &pq);
+                        e.set_bytes(4, &nb_u);
+                        e.set_bytes(5, &(dm as u32));
+                        e.set_bytes(6, &(outn as u32));
+                        e.set_bytes(7, &splitk);
+                        e.dispatch(
+                            (bd.rows as usize, splitk as usize, n),
+                            (matmul::BEST_THREADS_PER_GROUP, 1, 1),
+                        );
+                    } else {
+                        e.set_pipeline(if r4 { &p_r4 } else { &p_q4 });
+                        e.set_buffer(0, w);
+                        e.set_buffer(1, &xn);
+                        e.set_buffer(2, &tmp);
+                        e.set_bytes(3, &pq);
+                        e.set_bytes(4, &nb_u);
+                        e.set_bytes(5, &(dm as u32));
+                        e.set_bytes(6, &(outn as u32));
+                        e.dispatch(
+                            if r4 {
+                                ((bd.rows as usize).div_ceil(rows_per_tg), n, 1)
+                            } else {
+                                (bd.rows as usize, n, 1)
+                            },
+                            if r4 {
+                                (nsg * 32, 1, 1)
+                            } else {
+                                (matmul::BEST_THREADS_PER_GROUP, 1, 1)
+                            },
+                        );
+                    }
+
+                    e.set_pipeline(&p_cast);
                     e.set_buffer(0, &tmp);
-                    e.set_bytes(1, &nel);
-                    e.dispatch(((nel as usize).div_ceil(256), 1, 1), (256, 1, 1));
-
-                    e.set_pipeline(&p_sk);
-                    e.set_buffer(0, w);
-                    e.set_buffer(1, &xn);
-                    e.set_buffer(2, &tmp);
-                    e.set_bytes(3, &pq);
-                    e.set_bytes(4, &nb_u);
-                    e.set_bytes(5, &(dm as u32));
-                    e.set_bytes(6, &(outn as u32));
-                    e.set_bytes(7, &splitk);
-                    e.dispatch(
-                        (bd.rows as usize, splitk as usize, n),
-                        (matmul::BEST_THREADS_PER_GROUP, 1, 1));
-                } else {
-                e.set_pipeline(if r4 { &p_r4 } else { &p_q4 });
-                e.set_buffer(0, w);
-                e.set_buffer(1, &xn);
-                e.set_buffer(2, &tmp);
-                e.set_bytes(3, &pq);
-                e.set_bytes(4, &nb_u);
-                e.set_bytes(5, &(dm as u32));
-                e.set_bytes(6, &(outn as u32));
-                e.dispatch(
-                    if r4 { ((bd.rows as usize).div_ceil(rows_per_tg), n, 1) } else { (bd.rows as usize, n, 1) },
-                    if r4 { (nsg * 32, 1, 1) } else { (matmul::BEST_THREADS_PER_GROUP, 1, 1) });
+                    e.set_buffer(1, dst);
+                    e.set_bytes(2, &(outn as u32));
+                    e.set_bytes(3, &(outn as u32));
+                    e.set_bytes(4, &(outn as u32));
+                    e.set_bytes(5, &nb_u);
+                    e.dispatch((outn, n, 1), (64, 1, 1));
                 }
-
-
-                e.set_pipeline(&p_cast);
-                e.set_buffer(0, &tmp);
-                e.set_buffer(1, dst);
-                e.set_bytes(2, &(outn as u32));
-                e.set_bytes(3, &(outn as u32));
-                e.set_bytes(4, &(outn as u32));
-                e.set_bytes(5, &nb_u);
-                e.dispatch((outn, n, 1), (64, 1, 1));
             }
-            }
-
 
             // --- q/k norms, where the artifact carries them --------
             //
@@ -770,35 +805,38 @@ fn main() {
             // repeat from about position 8.
             if l.q_norm != 0 {
                 if !skip_norm {
-            e.set_pipeline(&p_norm);
-                e.set_buffer(0, &qb);
-                e.set_buffer(1, w);
-                e.set_buffer(2, &qn);
-                e.set_bytes(3, &l.q_norm);
-                e.set_bytes(4, &(qdim as u32));
-                e.set_bytes(5, &eps);
-                e.set_bytes(6, &nb_u);
-                e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
-            }
+                    e.set_pipeline(&p_norm);
+                    e.set_buffer(0, &qb);
+                    e.set_buffer(1, w);
+                    e.set_buffer(2, &qn);
+                    e.set_bytes(3, &l.q_norm);
+                    e.set_bytes(4, &(qdim as u32));
+                    e.set_bytes(5, &eps);
+                    e.set_bytes(6, &nb_u);
+                    e.set_bytes(7, &offset_one);
+                    e.dispatch((n, 1, 1), (norm_tg, 1, 1));
+                }
 
                 if !skip_norm {
-            e.set_pipeline(&p_norm);
-                e.set_buffer(0, &kb);
-                e.set_buffer(1, w);
-                e.set_buffer(2, &kn);
-                e.set_bytes(3, &l.k_norm);
-                e.set_bytes(4, &(kvdim as u32));
-                e.set_bytes(5, &eps);
-                e.set_bytes(6, &nb_u);
-                e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
-            }
+                    e.set_pipeline(&p_norm);
+                    e.set_buffer(0, &kb);
+                    e.set_buffer(1, w);
+                    e.set_buffer(2, &kn);
+                    e.set_bytes(3, &l.k_norm);
+                    e.set_bytes(4, &(kvdim as u32));
+                    e.set_bytes(5, &eps);
+                    e.set_bytes(6, &nb_u);
+                    e.set_bytes(7, &offset_one);
+                    e.dispatch((n, 1, 1), (norm_tg, 1, 1));
+                }
             }
             // Post-norm buffers where the family has q/k norms, the raw
             // projections where it does not.
-            let (qsrc, ksrc) = if l.q_norm != 0 { (&qn, &kn) } else { (&qb, &kb) };
-
+            let (qsrc, ksrc) = if l.q_norm != 0 {
+                (&qn, &kn)
+            } else {
+                (&qb, &kb)
+            };
 
             // --- RoPE, at each sequence's own position -------------
             // qsrc/ksrc, NOT qb/kb: on a family with q/k norms the
@@ -806,95 +844,100 @@ fn main() {
             // ones rotates a buffer nothing downstream reads while the
             // KV write and attention see unrotated vectors.
             if !skip_rope {
-            e.set_pipeline(&p_rope);
-            e.set_buffer(0, qsrc);
-            e.set_buffer(1, &posb);
-            e.set_bytes(2, &shape.n_heads);
-            e.set_bytes(3, &(hd as u32));
-            e.set_bytes(4, &theta);
-            e.set_bytes(5, &nb_u);
-            e.dispatch((hd / 2, shape.n_heads as usize, n), (32, 1, 1));
+                e.set_pipeline(&p_rope);
+                e.set_buffer(0, qsrc);
+                e.set_buffer(1, &posb);
+                e.set_bytes(2, &shape.n_heads);
+                e.set_bytes(3, &(hd as u32));
+                e.set_bytes(4, &theta);
+                e.set_bytes(5, &nb_u);
+                e.dispatch((hd / 2, shape.n_heads as usize, n), (32, 1, 1));
             }
 
             if !skip_rope {
-            e.set_pipeline(&p_rope);
-            e.set_buffer(0, ksrc);
-            e.set_buffer(1, &posb);
-            e.set_bytes(2, &shape.n_kv_heads);
-            e.set_bytes(3, &(hd as u32));
-            e.set_bytes(4, &theta);
-            e.set_bytes(5, &nb_u);
-            e.dispatch((hd / 2, shape.n_kv_heads as usize, n), (32, 1, 1));
+                e.set_pipeline(&p_rope);
+                e.set_buffer(0, ksrc);
+                e.set_buffer(1, &posb);
+                e.set_bytes(2, &shape.n_kv_heads);
+                e.set_bytes(3, &(hd as u32));
+                e.set_bytes(4, &theta);
+                e.set_bytes(5, &nb_u);
+                e.dispatch((hd / 2, shape.n_kv_heads as usize, n), (32, 1, 1));
             }
-
 
             // --- write this token's KV, then attend ----------------
             if !skip_rope {
-            e.set_pipeline(&p_kv);
-            e.set_buffer(0, ksrc);
-            e.set_buffer(1, &vb);
-            e.set_buffer(2, &kp[li]);
-            e.set_buffer(3, &vp[li]);
-            e.set_buffer(4, &btab);
-            e.set_buffer(5, &lensb);
-            e.set_bytes(6, &shape.n_kv_heads);
-            e.set_bytes(7, &(hd as u32));
-            e.set_bytes(8, &page);
-            e.set_bytes(9, &pages_per_seq);
-            e.set_bytes(10, &nb_u);
-            e.dispatch((kvdim, n, 1), (64, 1, 1));
+                e.set_pipeline(&p_kv);
+                e.set_buffer(0, ksrc);
+                e.set_buffer(1, &vb);
+                e.set_buffer(2, &kp[li]);
+                e.set_buffer(3, &vp[li]);
+                e.set_buffer(4, &btab);
+                e.set_buffer(5, &lensb);
+                e.set_bytes(6, &shape.n_kv_heads);
+                e.set_bytes(7, &(hd as u32));
+                e.set_bytes(8, &page);
+                e.set_bytes(9, &pages_per_seq);
+                e.set_bytes(10, &nb_u);
+                e.dispatch((kvdim, n, 1), (64, 1, 1));
             }
-
 
             if !skip_attn {
-            if let (Some(pa), Some(pmm), Some(pll)) =
-                (pacc.as_ref(), pm.as_ref(), pl.as_ref())
-            {
-                e.set_pipeline(&p_attnc);
-                e.set_buffer(0, qsrc);
-                e.set_buffer(1, &kp[li]);
-                e.set_buffer(2, &vp[li]);
-                e.set_buffer(3, &btab);
-                e.set_buffer(4, &lensb);
-                e.set_buffer(5, pa);
-                e.set_buffer(6, pmm);
-                e.set_buffer(7, pll);
-                e.set_bytes(8, &ap);
-                e.set_bytes(9, &n_chunks);
-                e.dispatch(
-                    (n, shape.n_heads as usize, n_chunks as usize),
-                    (attention::BEST_THREADS_PER_GROUP, 1, 1));
+                if let (Some(pa), Some(pmm), Some(pll)) = (pacc.as_ref(), pm.as_ref(), pl.as_ref())
+                {
+                    e.set_pipeline(&p_attnc);
+                    e.set_buffer(0, qsrc);
+                    e.set_buffer(1, &kp[li]);
+                    e.set_buffer(2, &vp[li]);
+                    e.set_buffer(3, &btab);
+                    e.set_buffer(4, &lensb);
+                    e.set_buffer(5, pa);
+                    e.set_buffer(6, pmm);
+                    e.set_buffer(7, pll);
+                    e.set_bytes(8, &ap);
+                    e.set_bytes(9, &n_chunks);
+                    e.dispatch(
+                        (n, shape.n_heads as usize, n_chunks as usize),
+                        (attention::BEST_THREADS_PER_GROUP, 1, 1),
+                    );
 
-                e.set_pipeline(&p_merge);
-                e.set_buffer(0, pa);
-                e.set_buffer(1, pmm);
-                e.set_buffer(2, pll);
-                e.set_buffer(3, &ao);
-                e.set_bytes(4, &ap);
-                e.set_bytes(5, &n_chunks);
-                e.dispatch((n, shape.n_heads as usize, 1), (hd.min(256), 1, 1));
-            } else {
-            e.set_pipeline(if attn_lane { &p_attnl } else { &p_attn });
-            e.set_buffer(0, qsrc);
-            e.set_buffer(1, &kp[li]);
-            e.set_buffer(2, &vp[li]);
-            e.set_buffer(3, &btab);
-            e.set_buffer(4, &lensb);
-            e.set_buffer(5, &ao);
-            e.set_bytes(6, &ap);
-            // The lane kernel is one simdgroup per (seq, head): every
-            // lane walks the sequence and owns a slice of head_dim.
-            e.dispatch(
-                (n, shape.n_heads as usize, 1),
-                if attn_lane { (32, 1, 1) } else { (attention::BEST_THREADS_PER_GROUP, 1, 1) });
-            }
+                    e.set_pipeline(&p_merge);
+                    e.set_buffer(0, pa);
+                    e.set_buffer(1, pmm);
+                    e.set_buffer(2, pll);
+                    e.set_buffer(3, &ao);
+                    e.set_bytes(4, &ap);
+                    e.set_bytes(5, &n_chunks);
+                    e.dispatch((n, shape.n_heads as usize, 1), (hd.min(256), 1, 1));
+                } else {
+                    e.set_pipeline(if attn_lane { &p_attnl } else { &p_attn });
+                    e.set_buffer(0, qsrc);
+                    e.set_buffer(1, &kp[li]);
+                    e.set_buffer(2, &vp[li]);
+                    e.set_buffer(3, &btab);
+                    e.set_buffer(4, &lensb);
+                    e.set_buffer(5, &ao);
+                    e.set_bytes(6, &ap);
+                    // The lane kernel is one simdgroup per (seq, head): every
+                    // lane walks the sequence and owns a slice of head_dim.
+                    e.dispatch(
+                        (n, shape.n_heads as usize, 1),
+                        if attn_lane {
+                            (32, 1, 1)
+                        } else {
+                            (attention::BEST_THREADS_PER_GROUP, 1, 1)
+                        },
+                    );
+                }
             }
 
             // ZERU_SERVE_STAGE=<name> dumps the first few values of a
             // layer-0 buffer, so the two paths can be compared stage by
             // stage the way run's ZERU_STAGE does.
             let stage_li: usize = std::env::var("ZERU_SERVE_STAGE_LAYER")
-                .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             if li == stage_li {
                 if let Ok(want) = std::env::var("ZERU_SERVE_STAGE") {
                     macro_rules! dump {
@@ -903,15 +946,10 @@ fn main() {
                                 e.end();
                                 cb.commit_and_wait();
                                 let v: &[u16] = unsafe {
-                                    core::slice::from_raw_parts(
-                                        $buf.contents() as *const u16,
-                                        $len,
-                                    )
+                                    core::slice::from_raw_parts($buf.contents() as *const u16, $len)
                                 };
-                                let vals: Vec<f32> = v[..$len.min(8)]
-                                    .iter()
-                                    .map(|&b| half_to_f32(b))
-                                    .collect();
+                                let vals: Vec<f32> =
+                                    v[..$len.min(8)].iter().map(|&b| half_to_f32(b)).collect();
                                 eprintln!("  {:<10} {:?}", $nm, vals);
                                 std::process::exit(0);
                             }
@@ -941,8 +979,17 @@ fn main() {
             e.set_bytes(5, &(qdim as u32));
             e.set_bytes(6, &(dm as u32));
             e.dispatch(
-                    if r4 { ((dm).div_ceil(rows_per_tg), n, 1) } else { (dm, n, 1) },
-                    if r4 { (nsg * 32, 1, 1) } else { (matmul::BEST_THREADS_PER_GROUP, 1, 1) });
+                if r4 {
+                    ((dm).div_ceil(rows_per_tg), n, 1)
+                } else {
+                    (dm, n, 1)
+                },
+                if r4 {
+                    (nsg * 32, 1, 1)
+                } else {
+                    (matmul::BEST_THREADS_PER_GROUP, 1, 1)
+                },
+            );
 
             // --- residual + norm2 ----------------------------------
             if sandwich {
@@ -950,57 +997,57 @@ fn main() {
                 // residual; the MLP input comes from a separate
                 // pre-feedforward norm.
                 if !skip_norm {
-            e.set_pipeline(&p_norm_accum);
-                e.set_buffer(0, &x);
-                // `proj`, not `tmp`: the o-projection writes f32 there.
-                e.set_buffer(1, &proj);
-                e.set_buffer(2, w);
-                e.set_bytes(3, &l.norm2);
-                e.set_bytes(4, &(dm as u32));
-                e.set_bytes(5, &eps);
-                e.set_bytes(6, &nb_u);
-                e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
-            }
+                    e.set_pipeline(&p_norm_accum);
+                    e.set_buffer(0, &x);
+                    // `proj`, not `tmp`: the o-projection writes f32 there.
+                    e.set_buffer(1, &proj);
+                    e.set_buffer(2, w);
+                    e.set_bytes(3, &l.norm2);
+                    e.set_bytes(4, &(dm as u32));
+                    e.set_bytes(5, &eps);
+                    e.set_bytes(6, &nb_u);
+                    e.set_bytes(7, &offset_one);
+                    e.dispatch((n, 1, 1), (norm_tg, 1, 1));
+                }
 
                 if !skip_norm {
-            e.set_pipeline(&p_norm);
-                e.set_buffer(0, &x);
-                e.set_buffer(1, w);
-                e.set_buffer(2, &xn);
-                e.set_bytes(3, &l.pre_ffn);
-                e.set_bytes(4, &(dm as u32));
-                e.set_bytes(5, &eps);
-                e.set_bytes(6, &nb_u);
-                e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
-            }
+                    e.set_pipeline(&p_norm);
+                    e.set_buffer(0, &x);
+                    e.set_buffer(1, w);
+                    e.set_buffer(2, &xn);
+                    e.set_bytes(3, &l.pre_ffn);
+                    e.set_bytes(4, &(dm as u32));
+                    e.set_bytes(5, &eps);
+                    e.set_bytes(6, &nb_u);
+                    e.set_bytes(7, &offset_one);
+                    e.dispatch((n, 1, 1), (norm_tg, 1, 1));
+                }
             } else {
                 // Accumulate, then norm: two dispatches, as `run` does.
                 // The fused version differs by one f16 ULP per element.
                 let one = 1.0f32;
                 if !skip_norm {
-            e.set_pipeline(&p_accum);
-                e.set_buffer(0, &x);
-                e.set_buffer(1, &proj);
-                e.set_bytes(2, &one);
-                e.set_bytes(3, &(dm as u32));
-                e.set_bytes(4, &nb_u);
-                e.dispatch((dm, n, 1), (64, 1, 1));
-            }
+                    e.set_pipeline(&p_accum);
+                    e.set_buffer(0, &x);
+                    e.set_buffer(1, &proj);
+                    e.set_bytes(2, &one);
+                    e.set_bytes(3, &(dm as u32));
+                    e.set_bytes(4, &nb_u);
+                    e.dispatch((dm, n, 1), (64, 1, 1));
+                }
 
                 if !skip_norm {
-            e.set_pipeline(&p_norm);
-                e.set_buffer(0, &x);
-                e.set_buffer(1, w);
-                e.set_buffer(2, &xn);
-                e.set_bytes(3, &l.norm2);
-                e.set_bytes(4, &(dm as u32));
-                e.set_bytes(5, &eps);
-                e.set_bytes(6, &nb_u);
-                e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
-            }
+                    e.set_pipeline(&p_norm);
+                    e.set_buffer(0, &x);
+                    e.set_buffer(1, w);
+                    e.set_buffer(2, &xn);
+                    e.set_bytes(3, &l.norm2);
+                    e.set_bytes(4, &(dm as u32));
+                    e.set_bytes(5, &eps);
+                    e.set_bytes(6, &nb_u);
+                    e.set_bytes(7, &offset_one);
+                    e.dispatch((n, 1, 1), (norm_tg, 1, 1));
+                }
             }
 
             if li == stage_li {
@@ -1067,87 +1114,129 @@ fn main() {
             // Measured on gemma2, M5: 0.22x at batch 1, 0.78x at 8,
             // 1.20x at 16.
             let sg_min: usize = std::env::var("ZERU_SG_MIN")
-                .ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16);
             if n >= sg_min {
-            if let (Some(sg), Some(su), Some(sd), Some(fg), Some(fu)) = (
-                sc_g.as_ref(), sc_u2.as_ref(), sc_d2.as_ref(),
-                ffn_g.as_ref(), ffn_u.as_ref(),
-            ) {
-                // Unpack gate, up and down once, then three GEMMs.
-                // The FFN is 59% of a Gemma-2's weight, so this is
-                // where the blocked kernel has the most to win.
-                let qg = q4(&l.gate);
-                let qu = q4(&l.up);
-                let qd = q4(&l.down);
-                let wg = (l.gate.rows as usize * l.gate.cols as usize) / 8;
-                let wd = (l.down.rows as usize * l.down.cols as usize) / 8;
-                for (qq, dst, nw) in [(&qg, sg, wg), (&qu, su, wg), (&qd, sd, wd)] {
-                    e.set_pipeline(&p_deq);
-                    e.set_buffer(0, w);
-                    e.set_buffer(1, dst);
-                    e.set_bytes(2, qq);
-                    e.dispatch((nw.div_ceil(256), 1, 1), (256, 1, 1));
-                }
-                let (fm, fnn, fk) = (ffn as u32, n as u32, dm as u32);
-                for (src, dst) in [(sg, fg), (su, fu)] {
+                if let (Some(sg), Some(su), Some(sd), Some(fg), Some(fu)) = (
+                    sc_g.as_ref(),
+                    sc_u2.as_ref(),
+                    sc_d2.as_ref(),
+                    ffn_g.as_ref(),
+                    ffn_u.as_ref(),
+                ) {
+                    // Unpack gate, up and down once, then three GEMMs.
+                    // The FFN is 59% of a Gemma-2's weight, so this is
+                    // where the blocked kernel has the most to win.
+                    let qg = q4(&l.gate);
+                    let qu = q4(&l.up);
+                    let qd = q4(&l.down);
+                    let wg = (l.gate.rows as usize * l.gate.cols as usize) / 8;
+                    let wd = (l.down.rows as usize * l.down.cols as usize) / 8;
+                    for (qq, dst, nw) in [(&qg, sg, wg), (&qu, su, wg), (&qd, sd, wd)] {
+                        e.set_pipeline(&p_deq);
+                        e.set_buffer(0, w);
+                        e.set_buffer(1, dst);
+                        e.set_bytes(2, qq);
+                        e.dispatch((nw.div_ceil(256), 1, 1), (256, 1, 1));
+                    }
+                    let (fm, fnn, fk) = (ffn as u32, n as u32, dm as u32);
+                    for (src, dst) in [(sg, fg), (su, fu)] {
+                        e.set_pipeline(&p_sg);
+                        e.set_buffer(0, src);
+                        e.set_buffer(1, &xn);
+                        e.set_buffer(2, dst);
+                        e.set_bytes(3, &fm);
+                        e.set_bytes(4, &fnn);
+                        e.set_bytes(5, &fk);
+                        e.set_bytes(6, &(ffn as u32));
+                        e.dispatch((ffn.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
+                    }
+                    let nel = (n * ffn) as u32;
+                    let gelu_u = u32::from(b.dense_gelu);
+                    e.set_pipeline(&p_actmul);
+                    e.set_buffer(0, fg);
+                    e.set_buffer(1, fu);
+                    e.set_buffer(2, &acts);
+                    e.set_bytes(3, &nel);
+                    e.set_bytes(4, &gelu_u);
+                    e.dispatch(((n * ffn).div_ceil(256), 1, 1), (256, 1, 1));
+
+                    let (dmm, dkk) = (dm as u32, ffn as u32);
                     e.set_pipeline(&p_sg);
-                    e.set_buffer(0, src);
-                    e.set_buffer(1, &xn);
-                    e.set_buffer(2, dst);
-                    e.set_bytes(3, &fm);
+                    e.set_buffer(0, sd);
+                    e.set_buffer(1, &acts);
+                    e.set_buffer(2, &parts);
+                    e.set_bytes(3, &dmm);
                     e.set_bytes(4, &fnn);
-                    e.set_bytes(5, &fk);
-                    e.set_bytes(6, &(ffn as u32));
-                    e.dispatch((ffn.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
+                    e.set_bytes(5, &dkk);
+                    e.set_bytes(6, &(dm as u32));
+                    e.dispatch((dm.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
+                } else if let Some(fp) = ffn_part.as_ref().filter(|_| splitk_ffn > 1) {
+                    // gate+up with K split across threadgroups, then one
+                    // pass to apply the activation and narrow to f16.
+                    let nz = (n * na * ffn * 2) as u32;
+                    e.set_pipeline(&p_zero);
+                    e.set_buffer(0, fp);
+                    e.set_bytes(1, &nz);
+                    e.dispatch(((nz as usize).div_ceil(256), 1, 1), (256, 1, 1));
+
+                    e.set_pipeline(&p_gusk);
+                    e.set_buffer(0, w);
+                    e.set_buffer(1, &xn);
+                    e.set_buffer(2, &sel);
+                    e.set_buffer(3, fp);
+                    e.set_bytes(4, &om);
+                    e.set_bytes(5, &nb_u);
+                    e.set_bytes(6, &splitk_ffn);
+                    e.dispatch((ffn * splitk_ffn as usize, na, n), (64, 1, 1));
+
+                    let nel = (n * na * ffn) as u32;
+                    let gelu_u = u32::from(b.dense_gelu);
+                    e.set_pipeline(&p_comb);
+                    e.set_buffer(0, fp);
+                    e.set_buffer(1, &acts);
+                    e.set_bytes(2, &(ffn as u32));
+                    e.set_bytes(3, &nel);
+                    e.set_bytes(4, &gelu_u);
+                    e.dispatch(((nel as usize).div_ceil(256), 1, 1), (256, 1, 1));
+
+                    e.set_pipeline(&p_dn);
+                    e.set_buffer(0, w);
+                    e.set_buffer(1, &acts);
+                    e.set_buffer(2, &sel);
+                    e.set_buffer(3, &parts);
+                    e.set_bytes(4, &om);
+                    e.set_bytes(5, &nb_u);
+                    e.dispatch((dm, na, n), (32, 1, 1));
+                } else {
+                    e.set_pipeline(&p_gu);
+                    e.set_buffer(0, w);
+                    e.set_buffer(1, &xn);
+                    e.set_buffer(2, &sel);
+                    e.set_buffer(3, &acts);
+                    e.set_bytes(4, &om);
+                    e.set_bytes(5, &nb_u);
+                    e.dispatch((ffn, na, n), (64, 1, 1));
+
+                    e.set_pipeline(&p_dn);
+                    e.set_buffer(0, w);
+                    e.set_buffer(1, &acts);
+                    e.set_buffer(2, &sel);
+                    e.set_buffer(3, &parts);
+                    e.set_bytes(4, &om);
+                    e.set_bytes(5, &nb_u);
+                    e.dispatch((dm, na, n), (32, 1, 1));
                 }
-                let nel = (n * ffn) as u32;
-                let gelu_u = u32::from(b.dense_gelu);
-                e.set_pipeline(&p_actmul);
-                e.set_buffer(0, fg);
-                e.set_buffer(1, fu);
-                e.set_buffer(2, &acts);
-                e.set_bytes(3, &nel);
-                e.set_bytes(4, &gelu_u);
-                e.dispatch(((n * ffn).div_ceil(256), 1, 1), (256, 1, 1));
-
-                let (dmm, dkk) = (dm as u32, ffn as u32);
-                e.set_pipeline(&p_sg);
-                e.set_buffer(0, sd);
-                e.set_buffer(1, &acts);
-                e.set_buffer(2, &parts);
-                e.set_bytes(3, &dmm);
-                e.set_bytes(4, &fnn);
-                e.set_bytes(5, &dkk);
-                e.set_bytes(6, &(dm as u32));
-                e.dispatch((dm.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
-            } else if let Some(fp) = ffn_part.as_ref().filter(|_| splitk_ffn > 1) {
-                // gate+up with K split across threadgroups, then one
-                // pass to apply the activation and narrow to f16.
-                let nz = (n * na * ffn * 2) as u32;
-                e.set_pipeline(&p_zero);
-                e.set_buffer(0, fp);
-                e.set_bytes(1, &nz);
-                e.dispatch(((nz as usize).div_ceil(256), 1, 1), (256, 1, 1));
-
-                e.set_pipeline(&p_gusk);
+            } else {
+                e.set_pipeline(&p_gu);
                 e.set_buffer(0, w);
                 e.set_buffer(1, &xn);
                 e.set_buffer(2, &sel);
-                e.set_buffer(3, fp);
+                e.set_buffer(3, &acts);
                 e.set_bytes(4, &om);
                 e.set_bytes(5, &nb_u);
-                e.set_bytes(6, &splitk_ffn);
-                e.dispatch((ffn * splitk_ffn as usize, na, n), (64, 1, 1));
-
-                let nel = (n * na * ffn) as u32;
-                let gelu_u = u32::from(b.dense_gelu);
-                e.set_pipeline(&p_comb);
-                e.set_buffer(0, fp);
-                e.set_buffer(1, &acts);
-                e.set_bytes(2, &(ffn as u32));
-                e.set_bytes(3, &nel);
-                e.set_bytes(4, &gelu_u);
-                e.dispatch(((nel as usize).div_ceil(256), 1, 1), (256, 1, 1));
+                e.dispatch((ffn, na, n), (64, 1, 1));
 
                 e.set_pipeline(&p_dn);
                 e.set_buffer(0, w);
@@ -1157,58 +1246,21 @@ fn main() {
                 e.set_bytes(4, &om);
                 e.set_bytes(5, &nb_u);
                 e.dispatch((dm, na, n), (32, 1, 1));
-            } else {
-            e.set_pipeline(&p_gu);
-            e.set_buffer(0, w);
-            e.set_buffer(1, &xn);
-            e.set_buffer(2, &sel);
-            e.set_buffer(3, &acts);
-            e.set_bytes(4, &om);
-            e.set_bytes(5, &nb_u);
-            e.dispatch((ffn, na, n), (64, 1, 1));
-
-            e.set_pipeline(&p_dn);
-            e.set_buffer(0, w);
-            e.set_buffer(1, &acts);
-            e.set_buffer(2, &sel);
-            e.set_buffer(3, &parts);
-            e.set_bytes(4, &om);
-            e.set_bytes(5, &nb_u);
-            e.dispatch((dm, na, n), (32, 1, 1));
-            }
-            } else {
-            e.set_pipeline(&p_gu);
-            e.set_buffer(0, w);
-            e.set_buffer(1, &xn);
-            e.set_buffer(2, &sel);
-            e.set_buffer(3, &acts);
-            e.set_bytes(4, &om);
-            e.set_bytes(5, &nb_u);
-            e.dispatch((ffn, na, n), (64, 1, 1));
-
-            e.set_pipeline(&p_dn);
-            e.set_buffer(0, w);
-            e.set_buffer(1, &acts);
-            e.set_buffer(2, &sel);
-            e.set_buffer(3, &parts);
-            e.set_bytes(4, &om);
-            e.set_bytes(5, &nb_u);
-            e.dispatch((dm, na, n), (32, 1, 1));
             }
 
             if sandwich {
                 if !skip_norm {
-            e.set_pipeline(&p_norm_accum);
-                e.set_buffer(0, &x);
-                e.set_buffer(1, &parts);
-                e.set_buffer(2, w);
-                e.set_bytes(3, &l.post_ffn);
-                e.set_bytes(4, &(dm as u32));
-                e.set_bytes(5, &eps);
-                e.set_bytes(6, &nb_u);
-                e.set_bytes(7, &offset_one);
-                e.dispatch((n, 1, 1), (norm_tg, 1, 1));
-            }
+                    e.set_pipeline(&p_norm_accum);
+                    e.set_buffer(0, &x);
+                    e.set_buffer(1, &parts);
+                    e.set_buffer(2, w);
+                    e.set_bytes(3, &l.post_ffn);
+                    e.set_bytes(4, &(dm as u32));
+                    e.set_bytes(5, &eps);
+                    e.set_bytes(6, &nb_u);
+                    e.set_bytes(7, &offset_one);
+                    e.dispatch((n, 1, 1), (norm_tg, 1, 1));
+                }
             } else {
                 e.set_pipeline(&p_rd);
                 e.set_buffer(0, &parts);
@@ -1220,7 +1272,6 @@ fn main() {
                 e.dispatch((dm, n, 1), (64, 1, 1));
             }
 
-
             // ZERU_SERVE_LAYER=<n> dumps the residual after layer n,
             // the same point and the same form as run's stage!("layer").
         }
@@ -1228,22 +1279,24 @@ fn main() {
         // --- final norm, head, cap, argmax -------------------------
         if !skip_norm {
             e.set_pipeline(&p_norm);
-        e.set_buffer(0, &x);
-        e.set_buffer(1, w);
-        e.set_buffer(2, &xn);
-        e.set_bytes(3, &b.final_norm);
-        e.set_bytes(4, &(dm as u32));
-        e.set_bytes(5, &eps);
-        e.set_bytes(6, &nb_u);
-        e.set_bytes(7, &offset_one);
-        e.dispatch((n, 1, 1), (norm_tg, 1, 1));
-            }
+            e.set_buffer(0, &x);
+            e.set_buffer(1, w);
+            e.set_buffer(2, &xn);
+            e.set_bytes(3, &b.final_norm);
+            e.set_bytes(4, &(dm as u32));
+            e.set_bytes(5, &eps);
+            e.set_bytes(6, &nb_u);
+            e.set_bytes(7, &offset_one);
+            e.dispatch((n, 1, 1), (norm_tg, 1, 1));
+        }
 
         let ph = q4(&b.head);
         // Same gate as the FFN: unpacking a 590 MB head to serve one
         // row of activations costs far more than it saves.
         let sg_min_h: usize = std::env::var("ZERU_SG_MIN")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
         if let Some(sh) = sc_head.as_ref().filter(|_| n >= sg_min_h) {
             // Unpack the head once, then one blocked GEMM over it.
             let words = (b.head.rows as usize * b.head.cols as usize) / 8;
@@ -1265,17 +1318,26 @@ fn main() {
             e.set_bytes(6, &(vocab as u32));
             e.dispatch((vocab.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
         } else {
-        e.set_pipeline(if r4 { &p_r4 } else { &p_q4 });
-        e.set_buffer(0, w);
-        e.set_buffer(1, &xn);
-        e.set_buffer(2, &logits);
-        e.set_bytes(3, &ph);
-        e.set_bytes(4, &nb_u);
-        e.set_bytes(5, &(dm as u32));
-        e.set_bytes(6, &(vocab as u32));
-        e.dispatch(
-                    if r4 { ((vocab).div_ceil(rows_per_tg), n, 1) } else { (vocab, n, 1) },
-                    if r4 { (nsg * 32, 1, 1) } else { (matmul::BEST_THREADS_PER_GROUP, 1, 1) });
+            e.set_pipeline(if r4 { &p_r4 } else { &p_q4 });
+            e.set_buffer(0, w);
+            e.set_buffer(1, &xn);
+            e.set_buffer(2, &logits);
+            e.set_bytes(3, &ph);
+            e.set_bytes(4, &nb_u);
+            e.set_bytes(5, &(dm as u32));
+            e.set_bytes(6, &(vocab as u32));
+            e.dispatch(
+                if r4 {
+                    ((vocab).div_ceil(rows_per_tg), n, 1)
+                } else {
+                    (vocab, n, 1)
+                },
+                if r4 {
+                    (nsg * 32, 1, 1)
+                } else {
+                    (matmul::BEST_THREADS_PER_GROUP, 1, 1)
+                },
+            );
         }
 
         if shape.final_softcap != 0.0 {
@@ -1305,21 +1367,19 @@ fn main() {
         // logits. Greedy requests never touch the CPU-side path, so the
         // numbers measured before sampling existed do not move.
         let ids_now: Vec<u64> = sched.seqs().iter().map(|q| q.id).collect();
-        let mut sampled: Vec<u32> = unsafe {
-            core::slice::from_raw_parts(ntok.contents() as *const u32, n).to_vec()
-        };
+        let mut sampled: Vec<u32> =
+            unsafe { core::slice::from_raw_parts(ntok.contents() as *const u32, n).to_vec() };
         for (k, id) in ids_now.iter().enumerate() {
-            let Some(cfg) = sampling.get(id) else { continue };
+            let Some(cfg) = sampling.get(id) else {
+                continue;
+            };
             if cfg.temperature <= 0.0 {
                 continue;
             }
             // SAFETY: Shared buffer holding `width * vocab` f32, written
             // by the command buffer that has just completed.
             let row: &[f32] = unsafe {
-                core::slice::from_raw_parts(
-                    (logits.contents() as *const f32).add(k * vocab),
-                    vocab,
-                )
+                core::slice::from_raw_parts((logits.contents() as *const f32).add(k * vocab), vocab)
             };
             let rng = rng_state.entry(*id).or_insert(0x2545_f491_4f6c_dd1d);
             sampled[k] = sample(row, cfg, rng);

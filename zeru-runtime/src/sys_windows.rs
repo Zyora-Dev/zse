@@ -139,7 +139,11 @@ pub unsafe fn open(path: *const c_char, _flags: c_int) -> c_int {
 /// `fd` must come from `open` and not have been closed.
 pub unsafe fn close(fd: c_int) -> c_int {
     // SAFETY: as documented.
-    if unsafe { CloseHandle(fd as Handle) } != 0 { 0 } else { -1 }
+    if unsafe { CloseHandle(fd as Handle) } != 0 {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Positional read. Win32 has no `pread`, but an OVERLAPPED carrying
@@ -162,15 +166,7 @@ pub unsafe fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> i
         };
         let mut got: u32 = 0;
         // SAFETY: buf+done is in range per the loop bound; ov is ours.
-        let ok = unsafe {
-            ReadFile(
-                fd as Handle,
-                buf.add(done),
-                chunk,
-                &mut got,
-                &mut ov,
-            )
-        };
+        let ok = unsafe { ReadFile(fd as Handle, buf.add(done), chunk, &mut got, &mut ov) };
         if ok == 0 {
             return if done > 0 { done as isize } else { -1 };
         }
@@ -210,15 +206,8 @@ pub unsafe fn mmap(
     }
     let off = offset as u64;
     // SAFETY: mapping came from a successful CreateFileMappingW.
-    let view = unsafe {
-        MapViewOfFile(
-            mapping,
-            FILE_MAP_READ,
-            (off >> 32) as u32,
-            off as u32,
-            len,
-        )
-    };
+    let view =
+        unsafe { MapViewOfFile(mapping, FILE_MAP_READ, (off >> 32) as u32, off as u32, len) };
     // The view keeps the file alive, so the mapping handle is not
     // needed past this point. Closing it here means munmap only has to
     // unmap the view.
@@ -234,7 +223,11 @@ pub unsafe fn mmap(
 /// `addr` must come from `mmap` and be unmapped once.
 pub unsafe fn munmap(addr: *mut c_void, _len: usize) -> c_int {
     // SAFETY: as documented.
-    if unsafe { UnmapViewOfFile(addr) } != 0 { 0 } else { -1 }
+    if unsafe { UnmapViewOfFile(addr) } != 0 {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Advisory prefetch. `MADV_WILLNEED` maps to PrefetchVirtualMemory;

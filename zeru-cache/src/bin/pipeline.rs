@@ -54,7 +54,10 @@ fn main() {
         &ids[b..b + na]
     };
 
-    let art = "/tmp/zeru_pipeline_artifact.bin";
+    // Platform temp dir, not /tmp: this binary builds on Windows too.
+    let art_path = std::env::temp_dir().join("zeru_pipeline_artifact.bin");
+    let art = art_path.to_string_lossy();
+    let art = art.as_ref();
     {
         let mut f = std::fs::File::create(art).unwrap();
         let block = vec![7u8; expert_bytes];

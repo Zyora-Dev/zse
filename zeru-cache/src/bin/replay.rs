@@ -43,7 +43,10 @@ fn main() {
         .collect();
 
     // Build a backing file with real bytes: one tagged block per expert.
-    let art = "/tmp/zeru_replay_artifact.bin";
+    // Platform temp dir, not /tmp: this binary builds on Windows too.
+    let art_path = std::env::temp_dir().join("zeru_replay_artifact.bin");
+    let art = art_path.to_string_lossy();
+    let art = art.as_ref();
     let total = n_layers * n_experts * expert_bytes;
     println!("writing {:.2} GB artifact ...", total as f64 / 1e9);
     {

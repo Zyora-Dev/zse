@@ -7,8 +7,8 @@
 //! the wrong layout. This is that walk, written once, so the two paths
 //! cannot drift apart.
 
-use zeru_format::tape::{OpKind, TensorDesc};
 use crate::artifact::Artifact;
+use zeru_format::tape::{OpKind, TensorDesc};
 
 /// Byte offsets of one quantised tensor within the weights buffer.
 #[derive(Clone, Copy)]
@@ -277,20 +277,19 @@ pub fn walk(art: &Artifact) -> Binding {
             OpKind::LmHead => {
                 final_norm = t(0).data_offset;
                 head = Some(bind(t(1)));
-            }
-            // No catch-all: every OpKind is handled above, so a variant
-            // added later becomes a compile error here rather than a
-            // silently ignored op. Metal has diverged from CUDA three
-            // times already by quietly skipping a tape op.
+            } // No catch-all: every OpKind is handled above, so a variant
+              // added later becomes a compile error here rather than a
+              // silently ignored op. Metal has diverged from CUDA three
+              // times already by quietly skipping a tape op.
         }
     }
 
-        Binding {
-            layers,
-            embed: embed.expect("tape has no Embed op"),
-            embed_f16,
-            head: head.expect("tape has no LmHead op"),
-            final_norm,
-            dense_gelu,
-        }
+    Binding {
+        layers,
+        embed: embed.expect("tape has no Embed op"),
+        embed_f16,
+        head: head.expect("tape has no LmHead op"),
+        final_norm,
+        dense_gelu,
     }
+}

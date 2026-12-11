@@ -224,7 +224,10 @@ impl Batch {
     /// Only sequences that still have prompt left are offered: a
     /// decoding sequence has nothing to prefill.
     pub fn take_prefill(&self, width: usize) -> Option<(u64, Vec<u32>, u32)> {
-        let s = self.seqs.iter().find(|s| s.prefilling() && s.finished.is_none())?;
+        let s = self
+            .seqs
+            .iter()
+            .find(|s| s.prefilling() && s.finished.is_none())?;
         let mut toks = vec![s.next_token];
         let take = s.pending.len().min(width.saturating_sub(1));
         toks.extend_from_slice(&s.pending[..take]);
@@ -451,7 +454,8 @@ mod tests {
     #[test]
     fn prefill_batch_caps_each_sequence() {
         let mut b = Batch::new(64, 16, 8);
-        b.admit_prompt(&(1..=20).collect::<Vec<u32>>(), 0, 64).unwrap();
+        b.admit_prompt(&(1..=20).collect::<Vec<u32>>(), 0, 64)
+            .unwrap();
         b.admit_prompt(&[7, 8], 0, 64).unwrap();
         let got = b.take_prefill_batch(8, 4);
         assert_eq!(got.len(), 2, "the short prompt must still get a slot");

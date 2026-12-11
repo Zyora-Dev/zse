@@ -274,9 +274,7 @@ pub fn chat_prompt(body: &str, style: Chat) -> String {
                 // Gemma has no system turn and calls the assistant
                 // "model".
                 let r = if role == "assistant" { "model" } else { "user" };
-                out.push_str(&format!(
-                    "<start_of_turn>{r}\n{content}<end_of_turn>\n"
-                ));
+                out.push_str(&format!("<start_of_turn>{r}\n{content}<end_of_turn>\n"));
             }
             Chat::Llama => {
                 out.push_str(&format!("<|{role}|>\n{content}</s>\n"));
@@ -406,7 +404,11 @@ fn handle(stream: &mut TcpStream, req: &Http, s: &Serving) {
                 return;
             }
 
-            let obj = if chat { "chat.completion.chunk" } else { "text_completion" };
+            let obj = if chat {
+                "chat.completion.chunk"
+            } else {
+                "text_completion"
+            };
 
             if streaming {
                 let _ = write!(
@@ -551,7 +553,11 @@ Connection: close\r\n\r\n"
                         esc(&out)
                     )
                 };
-                let obj = if chat { "chat.completion" } else { "text_completion" };
+                let obj = if chat {
+                    "chat.completion"
+                } else {
+                    "text_completion"
+                };
                 let b = format!(
                     "{{\"id\":\"zeru-{now}\",\"object\":\"{obj}\",\"created\":{now},\
 \"model\":\"{}\",\"choices\":[{choice}],\

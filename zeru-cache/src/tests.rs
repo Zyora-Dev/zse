@@ -8,6 +8,14 @@ use std::io::Write;
 
 // ---------------- policy ----------------
 
+/// A writable scratch path for this test, under the platform's temp
+/// directory. Hardcoding /tmp made every one of these fail on Windows
+/// for a reason that had nothing to do with what they test.
+fn temp_path(name: &str) -> String {
+    let dir = std::env::temp_dir();
+    dir.join(name).to_string_lossy().into_owned()
+}
+
 #[test]
 fn hit_after_insert() {
     let mut c = LruSet::new(4, 16);
@@ -144,7 +152,7 @@ fn tag_for(l: usize, e: usize, n_experts: usize) -> u8 {
 
 #[test]
 fn reads_land_in_the_right_slot() {
-    let path = "/tmp/zeru_cache_test_a.bin";
+    let path = &temp_path("zeru_cache_test_a.bin");
     let (nl, ne, len) = (4usize, 16usize, 8192usize);
     let locs = make_artifact(path, nl, ne, len);
 
@@ -169,7 +177,7 @@ fn reads_land_in_the_right_slot() {
 
 #[test]
 fn hits_avoid_io() {
-    let path = "/tmp/zeru_cache_test_b.bin";
+    let path = &temp_path("zeru_cache_test_b.bin");
     let (nl, ne, len) = (2usize, 8usize, 4096usize);
     let locs = make_artifact(path, nl, ne, len);
 
@@ -197,7 +205,7 @@ fn hits_avoid_io() {
 fn eviction_then_reload_gives_correct_bytes() {
     // The dangerous path: a slot is reused for a different expert. If the
     // read is skipped or lands late, we would serve stale bytes.
-    let path = "/tmp/zeru_cache_test_c.bin";
+    let path = &temp_path("zeru_cache_test_c.bin");
     let (nl, ne, len) = (1usize, 32usize, 16384usize);
     let locs = make_artifact(path, nl, ne, len);
 
@@ -227,7 +235,7 @@ fn eviction_then_reload_gives_correct_bytes() {
 
 #[test]
 fn parallel_reads_all_complete() {
-    let path = "/tmp/zeru_cache_test_d.bin";
+    let path = &temp_path("zeru_cache_test_d.bin");
     let (nl, ne, len) = (8usize, 64usize, 65536usize);
     let locs = make_artifact(path, nl, ne, len);
 
@@ -254,7 +262,7 @@ fn parallel_reads_all_complete() {
 
 #[test]
 fn rejects_bad_configuration() {
-    let path = "/tmp/zeru_cache_test_e.bin";
+    let path = &temp_path("zeru_cache_test_e.bin");
     let locs = make_artifact(path, 2, 8, 1024);
     assert!(
         ExpertCache::open(
@@ -293,7 +301,7 @@ fn rejects_bad_configuration() {
 
 #[test]
 fn arena_size_is_what_we_promised() {
-    let path = "/tmp/zeru_cache_test_f.bin";
+    let path = &temp_path("zeru_cache_test_f.bin");
     let (nl, ne, len) = (16usize, 64usize, 3_145_728usize); // OLMoE expert size
     let locs = make_artifact(path, nl, ne, 4096); // small file, big slots
     let c = ExpertCache::open(path, nl, ne, 32, len, locs, 2, crate::policy::Policy::Lru).unwrap();
@@ -308,7 +316,7 @@ fn arena_size_is_what_we_promised() {
 
 #[test]
 fn prefetch_issues_reads_for_absent_experts() {
-    let path = "/tmp/zeru_cache_test_pf.bin";
+    let path = &temp_path("zeru_cache_test_pf.bin");
     let (nl, ne, len) = (2usize, 16usize, 4096usize);
     let locs = make_artifact(path, nl, ne, len);
     let mut c =

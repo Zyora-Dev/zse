@@ -7,9 +7,9 @@
 //! This maps the artifact and binds its whole weights section as one GPU
 //! buffer. Tensors become offsets. Startup is an mmap.
 
-use zeru_metal::binding::Bound;
 use zeru_metal::artifact::Artifact;
 use zeru_metal::attention::BEST_THREADS_PER_GROUP as ATTN_T;
+use zeru_metal::binding::Bound;
 use zeru_metal::matmul::BEST_THREADS_PER_GROUP as Q4_T;
 use zeru_metal::*;
 
@@ -27,7 +27,6 @@ fn half_to_f32(h: u16) -> f32 {
     }
     f32::from_bits(sign | ((exp + 112) << 23) | (man << 13))
 }
-
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -287,9 +286,8 @@ fn main() {
         };
         // SAFETY: Shared buffer, no GPU work in flight.
         unsafe { *(bl.contents() as *mut u32) = pos + 1 };
-        let mut ap =
-            AttnParams::new(1, shape.n_heads, shape.n_kv_heads, hd as u32, page, pages)
-                .unwrap_or_else(|e| panic!("attention params rejected: {e}"));
+        let mut ap = AttnParams::new(1, shape.n_heads, shape.n_kv_heads, hd as u32, page, pages)
+            .unwrap_or_else(|e| panic!("attention params rejected: {e}"));
         // Constant across layers; the window is not, and is set below.
         ap.softcap = shape.attn_softcap;
         // The softmax denominator is head_dim on every family except the

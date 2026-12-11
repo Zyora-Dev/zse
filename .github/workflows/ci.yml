@@ -7,9 +7,11 @@ name: CI
 # benchmarks, and not the generation correctness check can run here.
 #
 # What this workflow does verify:
-#   - every crate builds on macOS and Linux
+#   - every crate builds on macOS, Linux and Windows
 #   - the CPU-only test suites pass (format, cache, cachesim)
 #   - zeru-metal still COMPILES, which catches most refactor breakage
+#   - the Win32 syscall layer builds AND RUNS, which is the only place
+#     it is exercised: there is no Windows machine in the loop otherwise
 #   - formatting and lints
 #
 # The GPU tests are run locally. A change that passes CI can still be wrong
@@ -31,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 

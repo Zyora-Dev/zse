@@ -92,7 +92,11 @@ pub unsafe fn open(path: *const c_char, _flags: c_int) -> c_int {
 /// `fd` must come from `open` and be closed once.
 pub unsafe fn close(fd: c_int) -> c_int {
     // SAFETY: as documented.
-    if unsafe { CloseHandle(fd as Handle) } != 0 { 0 } else { -1 }
+    if unsafe { CloseHandle(fd as Handle) } != 0 {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Positional read, via an OVERLAPPED carrying the offset so the file
