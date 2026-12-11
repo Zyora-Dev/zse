@@ -459,11 +459,17 @@ struct OffQ4 {
 //   NR0=4, nsg=4                   31.5
 //   NR0=8, nsg=1 or 2              36.1
 //
-// 3%, not the 2x the GB/s numbers suggested. So on this chip the
-// activation reload was not what held us at 55 GB/s against ollama's
-// 112 -- their advantage is elsewhere in the kernel, most likely the
-// shift-free unpack (mask with 0x0F00 against a pre-divided
-// activation cache) which this version does not yet copy.
+// 3%, not the 2x the GB/s numbers suggested.
+//
+// The shift-free unpack below was then added too -- both of
+// llama.cpp's tricks, ported. It measured 36.4 against 37.3 with
+// plain shifts, so it does not help here either.
+//
+// Neither trick moved the number, and time per layer is NOT constant
+// across models (30us on llama-1B, 2841us on olmoe), so this is not
+// dispatch overhead either. It scales with weights: we are genuinely
+// reading memory at 55 GB/s where ollama reads at 112, and the
+// reason is not in the arithmetic.
 #define NR0 4
 
 kernel void q4_matvec_rows4(
@@ -503,18 +509,32 @@ kernel void q4_matvec_rows4(
         const float sumy = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
         const uint g = v / words_per_group;
 
+        // Shift-free unpack, after llama.cpp's block_q_n_dot_y.
+        //
+        // A nibble masked in place is already scaled by its bit
+        // position: (w & 0x0F00) is the nibble times 256. Dividing the
+        // matching activation by 256 cancels that, so the nibble never
+        // has to be shifted down. Eight shifts per word disappear.
+        //
+        // Reading the word as two uint16 halves bounds the divisors to
+        // 1, 16, 256 and 4096 -- a single uint32 would need up to
+        // 2^28, which underflows f16 activations.
+        const float4 xar = xa / float4(1.0f, 16.0f, 256.0f, 4096.0f);
+        const float4 xbr = xb / float4(1.0f, 16.0f, 256.0f, 4096.0f);
+
         for (uint r = 0; r < NR0; ++r) {
             const uint row = row0 + r;
             if (row >= p.rows) continue;
             const uint word = wbase[(ulong)row * words_per_row + v];
             const float sv = float(sbase[(ulong)row * groups_per_row + g]);
             const float bv = float(bbase[(ulong)row * groups_per_row + g]);
+            const uint lo = word & 0xFFFF, hi = word >> 16;
             float4 na, nb;
-            na.x=float((word>>0)&0xF);  na.y=float((word>>4)&0xF);
-            na.z=float((word>>8)&0xF);  na.w=float((word>>12)&0xF);
-            nb.x=float((word>>16)&0xF); nb.y=float((word>>20)&0xF);
-            nb.z=float((word>>24)&0xF); nb.w=float((word>>28)&0xF);
-            sumf[r] += sv * (dot(na,xa)+dot(nb,xb)) + bv * sumy;
+            na.x = float(lo & 0x000F);  na.y = float(lo & 0x00F0);
+            na.z = float(lo & 0x0F00);  na.w = float(lo & 0xF000);
+            nb.x = float(hi & 0x000F);  nb.y = float(hi & 0x00F0);
+            nb.z = float(hi & 0x0F00);  nb.w = float(hi & 0xF000);
+            sumf[r] += sv * (dot(na,xar)+dot(nb,xbr)) + bv * sumy;
         }
     }
 
