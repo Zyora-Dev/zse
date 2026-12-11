@@ -564,3 +564,47 @@ new, and the kernel is small -- Apple's `simdgroup_multiply_accumulate`
 takes 8x8 fragments, so it is the same loop structure as the WMMA
 attempt in Stage 1 above, without the dequantise-in-the-inner-loop
 mistake that made that attempt slow.
+
+## Metal batch 1: measured against ollama, and two fixes that did nothing
+
+Three engines on gemma2-2b, this M5, batch 1, same prompt:
+
+| engine | file | tok/s | RAM | GB/s |
+|---|---:|---:|---:|---:|
+| ollama | 1.6 GB Q4_0 | 69.3 | 2151 MB | 112 |
+| llama.cpp (ollama's own blob) | 1.51 GiB | 66.3 | - | 107 |
+| zeru | 1.48 GB int4 | 36.7 | **158 MB** | 54 |
+
+llama.cpp was pointed at ollama's blob, so those two read byte-identical
+weights; 69 vs 66 is the server overhead.
+
+So: **1.9x slower, 13.6x less resident memory.** Per MB of RAM we get
+7.2x their throughput, which is the honest statement of the trade --
+we mmap and let the OS page, they load resident and pay for it.
+
+The gap is bandwidth, not arithmetic and not dispatch count:
+
+- speed tracks WEIGHTS, not layers. qwen2 (24 layers, 0.28 GB) does
+  176 tok/s; gemma2 (26 layers, 1.48 GB) does 37. Weight ratio 5.3x,
+  speed ratio 4.8x. A dispatch-bound engine would track layer count.
+- ollama at 112 GB/s is near this chip's roofline. We are at 54.
+
+Two fixes tried, both measured, both no-ops:
+
+1. **Multi-row matvec** (`q4_matvec_rows`, 8 rows per threadgroup, one
+   simdgroup each). 37.0 -> 37.2. The reason it cannot help: the
+   existing kernel already dispatches `BEST_THREADS_PER_GROUP = 32`,
+   exactly one simdgroup per row, so packing eight of them into one
+   threadgroup issues the same loads. I should have read that constant
+   before writing the kernel.
+
+2. **Hoisting the scale/bias loads** out of the inner loop, so the two
+   scalar reads happen once per uint4 instead of four times. 37.0 ->
+   36.4. Slightly worse.
+
+What is still untested, and is the remaining structural difference:
+ollama's Q4_0 packs 32 weights and their f16 scale **contiguously in
+one block**, so the GPU reads one coherent stream. Ours keeps weights,
+scales and biases in three separate arrays at different offsets --
+three streams per row. Testing that means changing the artifact
+layout in the compiler, not the kernel.

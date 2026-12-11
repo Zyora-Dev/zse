@@ -442,6 +442,96 @@ struct OffQ4 {
 // One threadgroup per (row, sequence). `x_stride` and `out_stride` are
 // element counts, not bytes: the activation rows are d_model apart but
 // the output rows are `rows` apart, and they are rarely equal.
+// Several rows per threadgroup, one simdgroup each.
+//
+// q4_matvec_batch gives one weight row to one threadgroup. A gemma2
+// row is 2304 nibbles = 1.1 KB, so each threadgroup reads a little,
+// reduces, and retires. Measured on this M5 that path reads weights
+// at 54 GB/s while ollama reaches 112 on the same model -- near the
+// chip's roofline -- and the GPU is 93% busy throughout, so it is not
+// stalled, it is starved of outstanding requests.
+//
+// Here each simdgroup owns one row and a threadgroup holds MV_ROWS of
+// them, so the same work issues MV_ROWS times as many loads before
+// anything has to complete. Costs no extra memory: no scratch, no
+// dequantised copy, same weights read once.
+#define MV_ROWS 8
+
+kernel void q4_matvec_rows(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  x       [[buffer(1)]],
+    device float*       out     [[buffer(2)]],
+    constant OffQ4&     p       [[buffer(3)]],
+    constant uint&      batch   [[buffer(4)]],
+    constant uint&      x_stride   [[buffer(5)]],
+    constant uint&      out_stride [[buffer(6)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = gid.x * MV_ROWS + sgid;
+    const uint seq = gid.y;
+    if (row >= p.rows || seq >= batch) return;
+
+    const uint words_per_row = p.cols >> 3;
+    const uint quads = words_per_row >> 2;
+    const uint groups_per_row = p.cols / p.group;
+    const uint words_per_group = p.group >> 3;
+
+    device const uint4* wr =
+        (device const uint4*)(weights + p.w) + (ulong)row * quads;
+    device const half* sc =
+        (device const half*)(weights + p.s) + (ulong)row * groups_per_row;
+    device const half* bi =
+        (device const half*)(weights + p.b) + (ulong)row * groups_per_row;
+    device const half* xs = x + (ulong)seq * x_stride;
+
+    // 32 lanes walk one row, so loads inside a simdgroup stay
+    // contiguous -- the thing that made the CUDA "rows per thread"
+    // attempt 0.6x when it broke coalescing.
+    float acc = 0.0f;
+    for (uint q = lane; q < quads; q += 32) {
+        const uint4 packed = wr[q];
+        const uint vbase = q << 2;
+        // Hoist the scale/bias loads: all four words in a uint4 fall in
+        // the same group whenever words_per_group >= 4 (group >= 32),
+        // so the two scalar loads happen once per quad instead of four
+        // times, and they issue alongside the weight load rather than
+        // inside the dependency chain.
+        const uint g0 = vbase / words_per_group;
+        const float s0 = float(sc[g0]);
+        const float b0 = float(bi[g0]);
+        const bool same_group = (words_per_group >= 4);
+        for (uint j = 0; j < 4; ++j) {
+            const uint v = vbase + j;
+            const uint g = same_group ? g0 : (v / words_per_group);
+            device const half4* x4 = (device const half4*)(xs + (v << 3));
+            const float4 xa = float4(x4[0]);
+            const float4 xb = float4(x4[1]);
+            const float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+            const uint word = (j==0)?packed.x:(j==1)?packed.y:(j==2)?packed.z:packed.w;
+            float4 na, nb;
+            na.x=float((word>>0)&0xF);  na.y=float((word>>4)&0xF);
+            na.z=float((word>>8)&0xF);  na.w=float((word>>12)&0xF);
+            nb.x=float((word>>16)&0xF); nb.y=float((word>>20)&0xF);
+            nb.z=float((word>>24)&0xF); nb.w=float((word>>28)&0xF);
+            const float sv = same_group ? s0 : float(sc[g]);
+            const float bv = same_group ? b0 : float(bi[g]);
+            acc += sv * (dot(na,xa)+dot(nb,xb)) + bv * sx;
+        }
+    }
+
+    // Each simdgroup reduces its own row within itself: no threadgroup
+    // scratch and no barrier.
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        if (p.has_bias)
+            acc += float(((device const half*)(weights + p.bias))[row]);
+        out[(ulong)seq * out_stride + row] = acc;
+    }
+}
+
 kernel void q4_matvec_batch(
     device const uchar* weights [[buffer(0)]],
     device const half*  x       [[buffer(1)]],
@@ -1080,6 +1170,7 @@ mod tests {
                 BATCHED_MATMUL_SRC,
                 &[
                     "q4_matvec_batch",
+                    "q4_matvec_rows",
                     "q4_dequantise_mtl",
                     "q4_gemm_sg",
                     "ffn_act_mul_sg",
