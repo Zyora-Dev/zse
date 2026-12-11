@@ -289,6 +289,14 @@ fn main() {
     let p_sk = p(&lbm, "q4_matvec_splitk");
     let p_zero = p(&lbm, "zero_f32");
     let p_gusk = p(&lbe, "moe_gate_up_splitk");
+    // Chunked attention. The single-dispatch form gives one
+    // threadgroup per (seq, head) -- 8 on a batch-1 Gemma-2 against a
+    // 10-core GPU -- and measured 10.3 ms of a 27.6 ms step. The chunk
+    // axis splits the KV scan the way the CUDA backend already does.
+    let p_attnc = p(&lbm, "paged_attention_chunked");
+    let p_merge = p(&lbm, "attention_merge_batch");
+    let n_chunks: u32 = std::env::var("ZERU_ATTN_CHUNKS")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let p_comb = p(&lbe, "moe_act_combine");
     let splitk_ffn: u32 = std::env::var("ZERU_SPLITK_FFN")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -369,6 +377,14 @@ fn main() {
     // because the norm reads every element to form its scale.
     let qn = nb(width * qdim * 2);
     let kn = nb(width * kvdim * 2);
+    // Per-chunk attention partials: accumulator, running max, running
+    // sum, one set per (seq, head, chunk).
+    let (pacc, pm, pl) = if n_chunks > 1 {
+        let slots = width * shape.n_heads as usize * n_chunks as usize;
+        (Some(nb(slots * hd * 4)), Some(nb(slots * 4)), Some(nb(slots * 4)))
+    } else {
+        (None, None, None)
+    };
     let acts = nb(width * na * ffn * 2);
     // Split-K gate+up accumulates f32 partials: gate and up halves per
     // slot, combined by moe_act_combine into `acts`.
@@ -820,6 +836,33 @@ fn main() {
 
 
             if !skip_attn {
+            if let (Some(pa), Some(pmm), Some(pll)) =
+                (pacc.as_ref(), pm.as_ref(), pl.as_ref())
+            {
+                e.set_pipeline(&p_attnc);
+                e.set_buffer(0, qsrc);
+                e.set_buffer(1, &kp[li]);
+                e.set_buffer(2, &vp[li]);
+                e.set_buffer(3, &btab);
+                e.set_buffer(4, &lensb);
+                e.set_buffer(5, pa);
+                e.set_buffer(6, pmm);
+                e.set_buffer(7, pll);
+                e.set_bytes(8, &ap);
+                e.set_bytes(9, &n_chunks);
+                e.dispatch(
+                    (n, shape.n_heads as usize, n_chunks as usize),
+                    (attention::BEST_THREADS_PER_GROUP, 1, 1));
+
+                e.set_pipeline(&p_merge);
+                e.set_buffer(0, pa);
+                e.set_buffer(1, pmm);
+                e.set_buffer(2, pll);
+                e.set_buffer(3, &ao);
+                e.set_bytes(4, &ap);
+                e.set_bytes(5, &n_chunks);
+                e.dispatch((n, shape.n_heads as usize, 1), (hd.min(256), 1, 1));
+            } else {
             e.set_pipeline(&p_attn);
             e.set_buffer(0, qsrc);
             e.set_buffer(1, &kp[li]);
@@ -829,6 +872,7 @@ fn main() {
             e.set_buffer(5, &ao);
             e.set_bytes(6, &ap);
             e.dispatch((n, shape.n_heads as usize, 1), (attention::BEST_THREADS_PER_GROUP, 1, 1));
+            }
             }
 
             // ZERU_SERVE_STAGE=<name> dumps the first few values of a

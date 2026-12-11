@@ -839,6 +839,198 @@ struct AttnParams {
 // This is the single-sequence kernel with `seq` taken from the grid
 // rather than fixed at 0, and every per-sequence quantity -- length,
 // block table, q and out rows -- indexed by it.
+// Chunked attention: the KV scan split across threadgroups.
+//
+// paged_attention_batch dispatches (batch, n_heads, 1). A batch-1
+// Gemma-2 has 8 heads, so eight threadgroups run on a ten-core GPU
+// and each scans the whole KV cache alone. Measured by stubbing the
+// dispatch out, attention is 10.3 ms of a 27.6 ms step.
+//
+// This adds a chunk axis, as the CUDA backend already has: chunk c
+// covers its slice of the sequence and writes a partial (max, sum,
+// accumulator), and attention_merge_batch combines them with the same
+// online-softmax rescaling the single kernel uses internally.
+kernel void paged_attention_chunked(
+    device const half*  q           [[buffer(0)]],
+    device const half*  k_pages     [[buffer(1)]],
+    device const half*  v_pages     [[buffer(2)]],
+    device const uint*  block_table [[buffer(3)]],
+    device const uint*  seq_lens    [[buffer(4)]],
+    device float*       part_acc    [[buffer(5)]],
+    device float*       part_m      [[buffer(6)]],
+    device float*       part_l      [[buffer(7)]],
+    constant AttnParams& p          [[buffer(8)]],
+    constant uint&      n_chunks    [[buffer(9)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]])
+{
+    const uint seq = gid.x, head = gid.y, chunk = gid.z;
+    if (seq >= p.n_seqs || head >= p.n_heads || chunk >= n_chunks) return;
+    if (p.head_dim > ATTN_MAX_HEAD_DIM) return;
+
+    const uint hd = p.head_dim;
+    const ulong pbase = ((ulong)seq * p.n_heads + head) * n_chunks + chunk;
+
+    const uint len = seq_lens[seq];
+    const uint first = (p.window != 0 && len > p.window) ? (len - p.window) : 0u;
+
+    // This chunk's slice of the sequence.
+    const uint span = (len > first) ? (len - first) : 0u;
+    const uint per = (span + n_chunks - 1) / n_chunks;
+    const uint lo = first + chunk * per;
+    const uint hi = min(lo + per, len);
+
+    const uint tid = tid3.x, tcount = tpg.x;
+
+    if (len == 0 || lo >= hi) {
+        if (tid == 0) {
+            part_m[pbase] = -INFINITY;
+            part_l[pbase] = 0.0f;
+            for (uint d = 0; d < hd; ++d) part_acc[pbase * hd + d] = 0.0f;
+        }
+        return;
+    }
+
+    const uint group   = p.n_heads / p.n_kv_heads;
+    const uint kv_head = head / group;
+    device const half* qv = q + ((ulong)seq * p.n_heads + head) * hd;
+
+    float m_i = -INFINITY, l_i = 0.0f;
+    float acc[ATTN_MAX_HEAD_DIM];
+    for (uint d = 0; d < hd; ++d) acc[d] = 0.0f;
+
+    for (uint pos = lo + tid; pos < hi; pos += tcount) {
+        const uint page = block_table[(ulong)seq * p.max_pages + pos / p.page_size];
+        const uint slot = pos % p.page_size;
+        const ulong base = ((ulong)page * p.page_size + slot) * p.n_kv_heads * hd
+                           + (ulong)kv_head * hd;
+
+        device const half4* kv4 = (device const half4*)(k_pages + base);
+        device const half4* qv4 = (device const half4*)qv;
+        const uint hd4 = hd >> 2;
+        float4 dotv = float4(0.0f);
+        for (uint d = 0; d < hd4; ++d) dotv += float4(qv4[d]) * float4(kv4[d]);
+        float dot = (dotv.x + dotv.y + dotv.z + dotv.w) * p.scale;
+        if (p.softcap != 0.0f) dot = p.softcap * tanh(dot / p.softcap);
+
+        const float m_new = max(m_i, dot);
+        const float corr = exp(m_i - m_new);
+        const float w = exp(dot - m_new);
+
+        device const half4* vv4 = (device const half4*)(v_pages + base);
+        for (uint d = 0; d < hd4; ++d) {
+            const float4 val = float4(vv4[d]);
+            const uint b = d << 2;
+            acc[b+0] = acc[b+0]*corr + w*val.x;
+            acc[b+1] = acc[b+1]*corr + w*val.y;
+            acc[b+2] = acc[b+2]*corr + w*val.z;
+            acc[b+3] = acc[b+3]*corr + w*val.w;
+        }
+        l_i = l_i*corr + w;
+        m_i = m_new;
+    }
+
+    // Combine this threadgroup's threads, then write one partial.
+    const uint MAX_SLOTS = 8;
+    threadgroup float sh_m[8];
+    threadgroup float sh_l[8];
+    threadgroup float sh_acc[8][ATTN_MAX_HEAD_DIM];
+
+    for (uint s = tid; s < MAX_SLOTS; s += tcount) {
+        sh_m[s] = -INFINITY;
+        sh_l[s] = 0.0f;
+        for (uint d = 0; d < hd; ++d) sh_acc[s][d] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint my_slot = tid % MAX_SLOTS;
+    const uint rounds  = (tcount + MAX_SLOTS - 1) / MAX_SLOTS;
+    for (uint r = 0; r < rounds; ++r) {
+        if (tid / MAX_SLOTS == r) {
+            const float m_new = max(sh_m[my_slot], m_i);
+            const float c_s = (sh_m[my_slot] == -INFINITY)
+                ? 0.0f : exp(sh_m[my_slot] - m_new);
+            const float c_t = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
+            for (uint d = 0; d < hd; ++d)
+                sh_acc[my_slot][d] = sh_acc[my_slot][d]*c_s + acc[d]*c_t;
+            sh_l[my_slot] = sh_l[my_slot]*c_s + l_i*c_t;
+            sh_m[my_slot] = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0) {
+        float m_f = -INFINITY, l_f = 0.0f;
+        float out_acc[ATTN_MAX_HEAD_DIM];
+        for (uint d = 0; d < hd; ++d) out_acc[d] = 0.0f;
+        for (uint s = 0; s < MAX_SLOTS; ++s) {
+            if (sh_m[s] == -INFINITY) continue;
+            const float m_new = max(m_f, sh_m[s]);
+            const float c_f = (m_f == -INFINITY) ? 0.0f : exp(m_f - m_new);
+            const float c_s = exp(sh_m[s] - m_new);
+            for (uint d = 0; d < hd; ++d)
+                out_acc[d] = out_acc[d]*c_f + sh_acc[s][d]*c_s;
+            l_f = l_f*c_f + sh_l[s]*c_s;
+            m_f = m_new;
+        }
+        part_m[pbase] = m_f;
+        part_l[pbase] = l_f;
+        for (uint d = 0; d < hd; ++d) part_acc[pbase * hd + d] = out_acc[d];
+    }
+}
+
+// Combine the per-chunk partials with the same online-softmax
+// rescaling the chunk kernel uses across its own threads.
+kernel void attention_merge_batch(
+    device const float* part_acc [[buffer(0)]],
+    device const float* part_m   [[buffer(1)]],
+    device const float* part_l   [[buffer(2)]],
+    device half*        out      [[buffer(3)]],
+    constant AttnParams& p       [[buffer(4)]],
+    constant uint&      n_chunks [[buffer(5)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg [[threads_per_threadgroup]])
+{
+    const uint seq = gid.x, head = gid.y;
+    if (seq >= p.n_seqs || head >= p.n_heads) return;
+    const uint hd = p.head_dim;
+    const uint tid = tid3.x, tcount = tpg.x;
+    const ulong base = ((ulong)seq * p.n_heads + head) * n_chunks;
+
+    // One pass for the running max and sum, shared by every thread.
+    threadgroup float sh_m, sh_l;
+    if (tid == 0) {
+        float m_f = -INFINITY, l_f = 0.0f;
+        for (uint c = 0; c < n_chunks; ++c) {
+            const float mc = part_m[base + c];
+            if (mc == -INFINITY) continue;
+            const float m_new = max(m_f, mc);
+            const float c_f = (m_f == -INFINITY) ? 0.0f : exp(m_f - m_new);
+            l_f = l_f * c_f + part_l[base + c] * exp(mc - m_new);
+            m_f = m_new;
+        }
+        sh_m = m_f;
+        sh_l = l_f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float m_f = sh_m, l_f = sh_l;
+    const float inv = (l_f > 0.0f) ? 1.0f / l_f : 0.0f;
+
+    // Each thread owns a slice of head_dim.
+    for (uint d = tid; d < hd; d += tcount) {
+        float v = 0.0f;
+        for (uint c = 0; c < n_chunks; ++c) {
+            const float mc = part_m[base + c];
+            if (mc == -INFINITY) continue;
+            v += part_acc[(base + c) * hd + d] * exp(mc - m_f);
+        }
+        out[((ulong)seq * p.n_heads + head) * hd + d] = half(v * inv);
+    }
+}
+
 kernel void paged_attention_batch(
     device const half*  q           [[buffer(0)]],
     device const half*  k_pages     [[buffer(1)]],
@@ -1478,6 +1670,8 @@ mod tests {
                     "ffn_act_mul_sg",
                     "cast_f32_f16_batch",
                     "paged_attention_batch",
+                    "paged_attention_chunked",
+                    "attention_merge_batch",
                 ][..],
             ),
             (
