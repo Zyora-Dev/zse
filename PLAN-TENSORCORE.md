@@ -713,3 +713,42 @@ backend never got that axis.
 So the fix is to port the chunked attention the CUDA side already has.
 Eight chunks would take 8 threadgroups to 64, which is the first time
 today a change has a measured 10 ms to aim at rather than a theory.
+
+### What llama.cpp's attention does differently
+
+Read `fa_vec_common.metal`, `kernel_flash_attn_ext_vec`.
+
+Their output accumulator is declared:
+
+```
+o4_t lo[Q][DV4/NL];      // NL = NW/NE, lanes per head-dim slice
+```
+
+`DV4` is head_dim/4 and `NL` divides it further, so each THREAD holds
+only head_dim/NL values. At DV=128 and NL=4 that is 32 floats per
+thread.
+
+Ours is:
+
+```
+float acc[ATTN_MAX_HEAD_DIM];   // 256
+```
+
+Every thread holds the ENTIRE head_dim. 1 KB of accumulator per
+thread against their 128 bytes.
+
+The reduction differs the same way. Ours builds
+`sh_acc[8][ATTN_MAX_HEAD_DIM]` -- 8 KB of threadgroup memory -- to
+combine partial results across threads. Theirs reduces across lanes
+within a simdgroup and needs no shared array for the accumulator at
+all.
+
+This is why the occupancy check was misleading: the pipeline reports
+maxTotalThreadsPerThreadgroup 1024, so nothing is spilling, but how
+many THREADGROUPS can be resident per core is set by registers and
+threadgroup memory per group, and ours uses roughly 8x more of both.
+
+So the fix is to split head_dim across lanes rather than giving every
+thread the whole vector. That is a rewrite of the accumulator and the
+reduction, not a parameter change, and it is the first Metal finding
+today that explains the 10.3 ms rather than guessing at it.
