@@ -282,6 +282,18 @@ fn main() {
     let p_actmul = p(&lbm, "ffn_act_mul_sg");
     let p_r4 = p(&lbm, "q4_matvec_rows4");
     let p_qkv = p(&lbm, "q4_qkv_fused_mtl");
+    // Split-K: several threadgroups share one weight row, each taking
+    // a slice of K and atomically accumulating. A threadgroup that
+    // walks all of K serially cannot keep enough loads in flight;
+    // measured, halving K nearly doubled bandwidth.
+    let p_sk = p(&lbm, "q4_matvec_splitk");
+    let p_zero = p(&lbm, "zero_f32");
+    let p_gusk = p(&lbe, "moe_gate_up_splitk");
+    let p_comb = p(&lbe, "moe_act_combine");
+    let splitk_ffn: u32 = std::env::var("ZERU_SPLITK_FFN")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let splitk: u32 = std::env::var("ZERU_SPLITK")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let r4 = std::env::var("ZERU_R4").is_ok();
     const NR0: usize = 4;
     let nsg: usize = std::env::var("ZERU_NSG")
@@ -351,6 +363,13 @@ fn main() {
     let qn = nb(width * qdim * 2);
     let kn = nb(width * kvdim * 2);
     let acts = nb(width * na * ffn * 2);
+    // Split-K gate+up accumulates f32 partials: gate and up halves per
+    // slot, combined by moe_act_combine into `acts`.
+    let ffn_part = if std::env::var("ZERU_SPLITK_FFN").is_ok() {
+        Some(nb(width * na * ffn * 2 * 4))
+    } else {
+        None
+    };
     let parts = nb(width * na * dm * 4);
     let rlog = nb(width * shape.n_experts.max(1) as usize * 4);
     let sel = nb(width * na * 4);
@@ -656,6 +675,27 @@ fn main() {
                 [(&l.q, &qb, qdim), (&l.k, &kb, kvdim), (&l.v, &vb, kvdim)]
             {
                 let pq = q4(bd);
+                if splitk > 1 {
+                    // Accumulating, so the target must start at zero.
+                    let nel = (n * outn) as u32;
+                    e.set_pipeline(&p_zero);
+                    e.set_buffer(0, &tmp);
+                    e.set_bytes(1, &nel);
+                    e.dispatch(((nel as usize).div_ceil(256), 1, 1), (256, 1, 1));
+
+                    e.set_pipeline(&p_sk);
+                    e.set_buffer(0, w);
+                    e.set_buffer(1, &xn);
+                    e.set_buffer(2, &tmp);
+                    e.set_bytes(3, &pq);
+                    e.set_bytes(4, &nb_u);
+                    e.set_bytes(5, &(dm as u32));
+                    e.set_bytes(6, &(outn as u32));
+                    e.set_bytes(7, &splitk);
+                    e.dispatch(
+                        (bd.rows as usize, splitk as usize, n),
+                        (matmul::BEST_THREADS_PER_GROUP, 1, 1));
+                } else {
                 e.set_pipeline(if r4 { &p_r4 } else { &p_q4 });
                 e.set_buffer(0, w);
                 e.set_buffer(1, &xn);
@@ -667,6 +707,7 @@ fn main() {
                 e.dispatch(
                     if r4 { ((bd.rows as usize).div_ceil(rows_per_tg), n, 1) } else { (bd.rows as usize, n, 1) },
                     if r4 { (nsg * 32, 1, 1) } else { (matmul::BEST_THREADS_PER_GROUP, 1, 1) });
+                }
 
 
                 e.set_pipeline(&p_cast);
@@ -991,6 +1032,43 @@ fn main() {
                 e.set_bytes(5, &dkk);
                 e.set_bytes(6, &(dm as u32));
                 e.dispatch((dm.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
+            } else if let Some(fp) = ffn_part.as_ref().filter(|_| splitk_ffn > 1) {
+                // gate+up with K split across threadgroups, then one
+                // pass to apply the activation and narrow to f16.
+                let nz = (n * na * ffn * 2) as u32;
+                e.set_pipeline(&p_zero);
+                e.set_buffer(0, fp);
+                e.set_bytes(1, &nz);
+                e.dispatch(((nz as usize).div_ceil(256), 1, 1), (256, 1, 1));
+
+                e.set_pipeline(&p_gusk);
+                e.set_buffer(0, w);
+                e.set_buffer(1, &xn);
+                e.set_buffer(2, &sel);
+                e.set_buffer(3, fp);
+                e.set_bytes(4, &om);
+                e.set_bytes(5, &nb_u);
+                e.set_bytes(6, &splitk_ffn);
+                e.dispatch((ffn * splitk_ffn as usize, na, n), (64, 1, 1));
+
+                let nel = (n * na * ffn) as u32;
+                let gelu_u = u32::from(b.dense_gelu);
+                e.set_pipeline(&p_comb);
+                e.set_buffer(0, fp);
+                e.set_buffer(1, &acts);
+                e.set_bytes(2, &(ffn as u32));
+                e.set_bytes(3, &nel);
+                e.set_bytes(4, &gelu_u);
+                e.dispatch(((nel as usize).div_ceil(256), 1, 1), (256, 1, 1));
+
+                e.set_pipeline(&p_dn);
+                e.set_buffer(0, w);
+                e.set_buffer(1, &acts);
+                e.set_buffer(2, &sel);
+                e.set_buffer(3, &parts);
+                e.set_bytes(4, &om);
+                e.set_bytes(5, &nb_u);
+                e.dispatch((dm, na, n), (32, 1, 1));
             } else {
             e.set_pipeline(&p_gu);
             e.set_buffer(0, w);

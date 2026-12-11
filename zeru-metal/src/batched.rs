@@ -642,6 +642,102 @@ kernel void q4_qkv_fused_mtl(
     }
 }
 
+// Split-K matvec: several threadgroups share one row.
+//
+// q4_matvec_batch gives a whole row to one threadgroup, which then
+// walks all K columns in order. Each load waits on the last, so the
+// memory system never has enough in flight to hide DRAM latency.
+//
+// Measured on this M5, holding bytes constant and changing only the
+// shape (timed properly, many dispatches per command buffer):
+//
+//   rows   cols     MB    GB/s
+//   2304   2304    2.7    48.7
+//   4608   1152    2.7    87.6     <- half the K, nearly double
+//   9216   2304   10.6   114.0
+//
+// So the K walk is the limit. Here SPLIT threadgroups each cover
+// 1/SPLIT of the row and atomically add their partial sum, which
+// gives SPLIT times as many independent loads in flight per row.
+//
+// The output must be zeroed first: this accumulates rather than
+// assigns, and float atomics have no ordering guarantee, so the bias
+// is applied by the caller's cast step rather than here.
+kernel void q4_matvec_splitk(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  x       [[buffer(1)]],
+    device atomic_float* out    [[buffer(2)]],
+    constant OffQ4&     p       [[buffer(3)]],
+    constant uint&      batch   [[buffer(4)]],
+    constant uint&      x_stride   [[buffer(5)]],
+    constant uint&      out_stride [[buffer(6)]],
+    constant uint&      split   [[buffer(7)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = gid.x, part = gid.y, seq = gid.z;
+    if (row >= p.rows || part >= split || seq >= batch) return;
+
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint words_per_row = p.cols >> 3;
+    const uint groups_per_row = p.cols / p.group;
+    const uint words_per_group = p.group >> 3;
+
+    // This threadgroup's slice of K.
+    const uint per_part = (words_per_row + split - 1) / split;
+    const uint w0 = part * per_part;
+    const uint w1 = min(w0 + per_part, words_per_row);
+
+    device const uint* wr =
+        (device const uint*)(weights + p.w) + (ulong)row * words_per_row;
+    device const half* sc =
+        (device const half*)(weights + p.s) + (ulong)row * groups_per_row;
+    device const half* bi =
+        (device const half*)(weights + p.b) + (ulong)row * groups_per_row;
+    device const half* xs = x + (ulong)seq * x_stride;
+
+    float acc = 0.0f;
+    for (uint v = w0 + tid; v < w1; v += tcount) {
+        const uint g = v / words_per_group;
+        device const half4* x4 = (device const half4*)(xs + (v << 3));
+        const float4 xa = float4(x4[0]);
+        const float4 xb = float4(x4[1]);
+        const float sx = (xa.x+xa.y+xa.z+xa.w) + (xb.x+xb.y+xb.z+xb.w);
+        const uint word = wr[v];
+        float4 na, nb;
+        na.x=float((word>>0)&0xF);  na.y=float((word>>4)&0xF);
+        na.z=float((word>>8)&0xF);  na.w=float((word>>12)&0xF);
+        nb.x=float((word>>16)&0xF); nb.y=float((word>>20)&0xF);
+        nb.z=float((word>>24)&0xF); nb.w=float((word>>28)&0xF);
+        acc += float(sc[g]) * (dot(na,xa)+dot(nb,xb)) + float(bi[g]) * sx;
+    }
+
+    acc = simd_sum(acc);
+    threadgroup float partial[32];
+    if (lane == 0) partial[sgid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const uint nsg = (tcount + 31) / 32;
+        float t = 0.0f;
+        for (uint i = 0; i < nsg; ++i) t += partial[i];
+        atomic_fetch_add_explicit(&out[(ulong)seq * out_stride + row],
+                                  t, memory_order_relaxed);
+    }
+}
+
+// Zero a f32 buffer, so the split-K accumulate starts from a known
+// value. Cheaper than a blit and stays inside the same encoder.
+kernel void zero_f32(
+    device float* buf [[buffer(0)]],
+    constant uint& n  [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n) buf[gid] = 0.0f;
+}
+
 kernel void q4_matvec_batch(
     device const uchar* weights [[buffer(0)]],
     device const half*  x       [[buffer(1)]],
@@ -1019,6 +1115,99 @@ inline float q4_dot8_off(uint word, device const half* xp, float s, float b)
     return s * (dot(na,xa)+dot(nb,xb)) + b * sx;
 }
 
+// Split-K gate+up. The FFN is ~80% of a layer's weight read, and its
+// K is d_model -- 2304 on a Gemma-2, the exact length where halving K
+// nearly doubled measured bandwidth. One threadgroup walking all of it
+// cannot keep enough loads in flight; SPLIT threadgroups each take a
+// slice and accumulate atomically.
+// Combine the split-K partials: act(gate) * up, f32 in, f16 out.
+kernel void moe_act_combine(
+    device const float* part [[buffer(0)]],   // [.. ][2*ffn] gate then up
+    device half*        acts [[buffer(1)]],
+    constant uint&      ffn  [[buffer(2)]],
+    constant uint&      nel  [[buffer(3)]],
+    constant uint&      gelu [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= nel) return;
+    const uint slotbase = (gid / ffn) * 2 * ffn;
+    const uint i = gid % ffn;
+    const float g = part[slotbase + i];
+    const float u = part[slotbase + ffn + i];
+    float a;
+    if (gelu != 0) {
+        const float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+        a = 0.5f * g * (1.0f + tanh(c));
+    } else {
+        a = g / (1.0f + exp(-g));
+    }
+    acts[gid] = half(a * u);
+}
+
+kernel void moe_gate_up_splitk(
+    device const uchar* weights [[buffer(0)]],
+    device const half*  x       [[buffer(1)]],
+    device const uint*  sel     [[buffer(2)]],
+    device atomic_float* acts   [[buffer(3)]],
+    constant OffMoe&    p       [[buffer(4)]],
+    constant uint&      batch   [[buffer(5)]],
+    constant uint&      split   [[buffer(6)]],
+    uint3 gid  [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg  [[threads_per_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]])
+{
+    // gid.x packs (row, part) so the slot/seq axes stay free.
+    const uint row = gid.x / split, part = gid.x % split;
+    const uint slot = gid.y, seq = gid.z;
+    if (row >= p.ffn_dim || slot >= p.n_active || seq >= batch) return;
+
+    const uint expert = sel[(ulong)seq * p.n_active + slot];
+    const uint tid = tid3.x, tcount = tpg.x;
+    const uint words_per_row = p.d_model >> 3;
+    const uint groups_per_row = p.d_model / p.group_size;
+    const uint words_per_group = p.group_size >> 3;
+
+    const uint per_part = (words_per_row + split - 1) / split;
+    const uint w0 = part * per_part;
+    const uint w1 = min(w0 + per_part, words_per_row);
+
+    const ulong wrow = (ulong)expert * p.e_rows + row;
+    device const uint* wg = (device const uint*)(weights + p.gw) + wrow*words_per_row;
+    device const uint* wu = (device const uint*)(weights + p.uw) + wrow*words_per_row;
+    device const half* sg = (device const half*)(weights + p.gs) + wrow*groups_per_row;
+    device const half* bg = (device const half*)(weights + p.gb) + wrow*groups_per_row;
+    device const half* su = (device const half*)(weights + p.us) + wrow*groups_per_row;
+    device const half* bu = (device const half*)(weights + p.ub) + wrow*groups_per_row;
+    device const half* xs = x + (ulong)seq * p.d_model;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (uint v = w0 + tid; v < w1; v += tcount) {
+        const uint g = v / words_per_group;
+        device const half* xp = xs + (v << 3);
+        acc_g += q4_dot8_off(wg[v], xp, float(sg[g]), float(bg[g]));
+        acc_u += q4_dot8_off(wu[v], xp, float(su[g]), float(bu[g]));
+    }
+
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);
+    threadgroup float gs_sh[32], us_sh[32];
+    if (lane == 0) { gs_sh[sgid] = acc_g; us_sh[sgid] = acc_u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        const uint nsg = (tcount + 31) / 32;
+        float tg = 0.0f, tu = 0.0f;
+        for (uint i = 0; i < nsg; ++i) { tg += gs_sh[i]; tu += us_sh[i]; }
+        // Partial sums land in two halves of the scratch; the caller's
+        // activation pass combines them once every part has added.
+        const ulong base = ((ulong)seq * p.n_active + slot) * p.ffn_dim * 2;
+        atomic_fetch_add_explicit(&acts[base + row], tg, memory_order_relaxed);
+        atomic_fetch_add_explicit(&acts[base + p.ffn_dim + row], tu,
+                                  memory_order_relaxed);
+    }
+}
+
 kernel void moe_gate_up_batch(
     device const uchar* weights [[buffer(0)]],
     device const half*  x       [[buffer(1)]],
@@ -1280,6 +1469,8 @@ mod tests {
                 BATCHED_MATMUL_SRC,
                 &[
                     "q4_matvec_batch",
+                    "q4_matvec_splitk",
+                    "zero_f32",
                     "q4_qkv_fused_mtl",
                     "q4_matvec_rows4",
                     "q4_dequantise_mtl",
@@ -1293,6 +1484,8 @@ mod tests {
                 BATCHED_MOE_SRC,
                 &[
                     "moe_gate_up_batch",
+                    "moe_gate_up_splitk",
+                    "moe_act_combine",
                     "moe_down_batch",
                     "moe_reduce_batch",
                     "router_topk_batch",
