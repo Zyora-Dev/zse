@@ -681,3 +681,35 @@ So the fix is to issue fewer, larger dispatches. The FFN alone is
 three per layer (gate, up, down) plus an activation; qkv is three
 more. Fusing qkv into one dispatch and gate+up into one would cut
 ~100 of the 312.
+
+## It is attention, not the matmuls
+
+The review was right that the gap is entirely between the matvecs.
+Stubbing out each class of dispatch and timing the step located it in
+one run -- gemma2-2b, batch 1, output garbage, timing only:
+
+  skipped            tok/s   ms/step
+  nothing             36.2      27.6
+  norms               39.4      25.4
+  rope + kv write     40.4      24.8
+  **attention**       57.8      17.3
+  all three           60.3      16.6
+
+**Attention is 10.3 ms of a 27.6 ms step.** The matmuls, which I spent
+the day optimising, were never the problem -- the real FFN shape
+already reads at 112.5 GB/s standalone, matching ollama.
+
+The cause is parallelism, not arithmetic. Metal dispatches attention
+as `(batch, n_heads, 1)`, so a batch-1 Gemma-2 with 8 heads launches
+**8 threadgroups on a 10-core GPU** and each one scans the entire KV
+cache serially.
+
+The CUDA backend already solves this: there `paged_attention_batch`
+dispatches `(n_heads, n_chunks, batch)` and `attention_merge` combines
+the per-chunk partials, so the KV scan is split across threadgroups.
+`grep attention_merge zeru-metal/` returns nothing -- the Metal
+backend never got that axis.
+
+So the fix is to port the chunked attention the CUDA side already has.
+Eight chunks would take 8 threadgroups to 64, which is the first time
+today a change has a measured 10 ms to aim at rather than a theory.

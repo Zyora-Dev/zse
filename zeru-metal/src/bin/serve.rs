@@ -292,6 +292,13 @@ fn main() {
     let p_comb = p(&lbe, "moe_act_combine");
     let splitk_ffn: u32 = std::env::var("ZERU_SPLITK_FFN")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // Diagnostic: skip a named class of dispatch so its cost shows up
+    // as the difference. Output is garbage with any of these set --
+    // this measures where the time goes, not what the model says.
+    let skip = std::env::var("ZERU_SKIP").unwrap_or_default();
+    let (skip_norm, skip_attn, skip_rope, skip_head) = (
+        skip.contains("norm"), skip.contains("attn"),
+        skip.contains("rope"), skip.contains("head"));
     let splitk: u32 = std::env::var("ZERU_SPLITK")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let r4 = std::env::var("ZERU_R4").is_ok();
@@ -626,6 +633,7 @@ fn main() {
             ap.window = window;
 
             // --- norm1 ---------------------------------------------
+            if !skip_norm {
             e.set_pipeline(&p_norm);
             e.set_buffer(0, &x);
             e.set_buffer(1, w);
@@ -636,6 +644,7 @@ fn main() {
             e.set_bytes(6, &nb_u);
             e.set_bytes(7, &offset_one);
             e.dispatch((n, 1, 1), (256, 1, 1));
+            }
 
 
             // --- q, k, v -------------------------------------------
@@ -733,7 +742,8 @@ fn main() {
             // the residual is small early -- and drifted into a stuck
             // repeat from about position 8.
             if l.q_norm != 0 {
-                e.set_pipeline(&p_norm);
+                if !skip_norm {
+            e.set_pipeline(&p_norm);
                 e.set_buffer(0, &qb);
                 e.set_buffer(1, w);
                 e.set_buffer(2, &qn);
@@ -743,8 +753,10 @@ fn main() {
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
                 e.dispatch((n, 1, 1), (256, 1, 1));
+            }
 
-                e.set_pipeline(&p_norm);
+                if !skip_norm {
+            e.set_pipeline(&p_norm);
                 e.set_buffer(0, &kb);
                 e.set_buffer(1, w);
                 e.set_buffer(2, &kn);
@@ -754,6 +766,7 @@ fn main() {
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
                 e.dispatch((n, 1, 1), (256, 1, 1));
+            }
             }
             // Post-norm buffers where the family has q/k norms, the raw
             // projections where it does not.
@@ -765,6 +778,7 @@ fn main() {
             // normalised projections live in qn/kn, and roping the raw
             // ones rotates a buffer nothing downstream reads while the
             // KV write and attention see unrotated vectors.
+            if !skip_rope {
             e.set_pipeline(&p_rope);
             e.set_buffer(0, qsrc);
             e.set_buffer(1, &posb);
@@ -773,7 +787,9 @@ fn main() {
             e.set_bytes(4, &theta);
             e.set_bytes(5, &nb_u);
             e.dispatch((hd / 2, shape.n_heads as usize, n), (32, 1, 1));
+            }
 
+            if !skip_rope {
             e.set_pipeline(&p_rope);
             e.set_buffer(0, ksrc);
             e.set_buffer(1, &posb);
@@ -782,9 +798,11 @@ fn main() {
             e.set_bytes(4, &theta);
             e.set_bytes(5, &nb_u);
             e.dispatch((hd / 2, shape.n_kv_heads as usize, n), (32, 1, 1));
+            }
 
 
             // --- write this token's KV, then attend ----------------
+            if !skip_rope {
             e.set_pipeline(&p_kv);
             e.set_buffer(0, ksrc);
             e.set_buffer(1, &vb);
@@ -798,8 +816,10 @@ fn main() {
             e.set_bytes(9, &pages_per_seq);
             e.set_bytes(10, &nb_u);
             e.dispatch((kvdim, n, 1), (64, 1, 1));
+            }
 
 
+            if !skip_attn {
             e.set_pipeline(&p_attn);
             e.set_buffer(0, qsrc);
             e.set_buffer(1, &kp[li]);
@@ -809,6 +829,7 @@ fn main() {
             e.set_buffer(5, &ao);
             e.set_bytes(6, &ap);
             e.dispatch((n, shape.n_heads as usize, 1), (attention::BEST_THREADS_PER_GROUP, 1, 1));
+            }
 
             // ZERU_SERVE_STAGE=<name> dumps the first few values of a
             // layer-0 buffer, so the two paths can be compared stage by
@@ -869,7 +890,8 @@ fn main() {
                 // Gemma norms the attention OUTPUT and adds that to the
                 // residual; the MLP input comes from a separate
                 // pre-feedforward norm.
-                e.set_pipeline(&p_norm_accum);
+                if !skip_norm {
+            e.set_pipeline(&p_norm_accum);
                 e.set_buffer(0, &x);
                 // `proj`, not `tmp`: the o-projection writes f32 there.
                 e.set_buffer(1, &proj);
@@ -880,8 +902,10 @@ fn main() {
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
                 e.dispatch((n, 1, 1), (256, 1, 1));
+            }
 
-                e.set_pipeline(&p_norm);
+                if !skip_norm {
+            e.set_pipeline(&p_norm);
                 e.set_buffer(0, &x);
                 e.set_buffer(1, w);
                 e.set_buffer(2, &xn);
@@ -891,19 +915,23 @@ fn main() {
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
                 e.dispatch((n, 1, 1), (256, 1, 1));
+            }
             } else {
                 // Accumulate, then norm: two dispatches, as `run` does.
                 // The fused version differs by one f16 ULP per element.
                 let one = 1.0f32;
-                e.set_pipeline(&p_accum);
+                if !skip_norm {
+            e.set_pipeline(&p_accum);
                 e.set_buffer(0, &x);
                 e.set_buffer(1, &proj);
                 e.set_bytes(2, &one);
                 e.set_bytes(3, &(dm as u32));
                 e.set_bytes(4, &nb_u);
                 e.dispatch((dm, n, 1), (64, 1, 1));
+            }
 
-                e.set_pipeline(&p_norm);
+                if !skip_norm {
+            e.set_pipeline(&p_norm);
                 e.set_buffer(0, &x);
                 e.set_buffer(1, w);
                 e.set_buffer(2, &xn);
@@ -913,6 +941,7 @@ fn main() {
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
                 e.dispatch((n, 1, 1), (256, 1, 1));
+            }
             }
 
             if li == stage_li {
@@ -1109,7 +1138,8 @@ fn main() {
             }
 
             if sandwich {
-                e.set_pipeline(&p_norm_accum);
+                if !skip_norm {
+            e.set_pipeline(&p_norm_accum);
                 e.set_buffer(0, &x);
                 e.set_buffer(1, &parts);
                 e.set_buffer(2, w);
@@ -1119,6 +1149,7 @@ fn main() {
                 e.set_bytes(6, &nb_u);
                 e.set_bytes(7, &offset_one);
                 e.dispatch((n, 1, 1), (256, 1, 1));
+            }
             } else {
                 e.set_pipeline(&p_rd);
                 e.set_buffer(0, &parts);
@@ -1136,7 +1167,8 @@ fn main() {
         }
 
         // --- final norm, head, cap, argmax -------------------------
-        e.set_pipeline(&p_norm);
+        if !skip_norm {
+            e.set_pipeline(&p_norm);
         e.set_buffer(0, &x);
         e.set_buffer(1, w);
         e.set_buffer(2, &xn);
@@ -1146,6 +1178,7 @@ fn main() {
         e.set_bytes(6, &nb_u);
         e.set_bytes(7, &offset_one);
         e.dispatch((n, 1, 1), (256, 1, 1));
+            }
 
         let ph = q4(&b.head);
         // Same gate as the FFN: unpacking a 590 MB head to serve one
