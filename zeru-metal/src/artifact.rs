@@ -57,11 +57,18 @@ impl Artifact {
                 fd: i32,
                 off: i64,
             ) -> *mut c_void;
+            fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
         }
         const O_RDONLY: i32 = 0;
         const PROT_READ: i32 = 1;
         const MAP_PRIVATE: i32 = 2;
         const SEEK_END: i32 = 2;
+        // Tell the kernel we will read all of it. Without this the
+        // pages fault in one at a time on first touch, during decode,
+        // and every fault stalls the GPU mid-step. ollama loads its
+        // weights resident up front, which is the same thing by a
+        // different route.
+        const MADV_WILLNEED: i32 = 3;
 
         let mut cpath = [0u8; 4096];
         if path.len() >= cpath.len() {
@@ -120,6 +127,11 @@ impl Artifact {
         unsafe { close(fd) };
         if base as usize == usize::MAX {
             return Err("mmap failed".into());
+        }
+        // SAFETY: base/file_len came from the successful mmap above.
+        // Advisory only: a failure costs speed, not correctness.
+        unsafe {
+            madvise(base as *mut c_void, file_len as usize, MADV_WILLNEED);
         }
         let base = base as *const u8;
 

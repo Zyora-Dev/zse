@@ -280,13 +280,12 @@ fn main() {
     let p_deq = p(&lbm, "q4_dequantise_mtl");
     let p_sg = p(&lbm, "q4_gemm_sg");
     let p_actmul = p(&lbm, "ffn_act_mul_sg");
-    // Multi-row matvec: one simdgroup per row, MV_ROWS rows per
-    // threadgroup. No extra memory, and it targets batch 1 -- the case
-    // the GEMM path cannot help, since one activation row cannot
-    // amortise a per-step unpack.
-    let mv_rows = std::env::var("ZERU_MV_ROWS").is_ok();
-    let p_mvr = p(&lbm, "q4_matvec_rows");
-    const MV_ROWS: usize = 8;
+    let p_r4 = p(&lbm, "q4_matvec_rows4");
+    let r4 = std::env::var("ZERU_R4").is_ok();
+    const NR0: usize = 4;
+    let nsg: usize = std::env::var("ZERU_NSG")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let rows_per_tg = NR0 * nsg;
     let p_cast = p(&lbm, "cast_f32_f16_batch");
     let p_attn = p(&lbm, "paged_attention_batch");
     let p_gu = p(&lbe, "moe_gate_up_batch");
@@ -617,7 +616,7 @@ fn main() {
                 [(&l.q, &qb, qdim), (&l.k, &kb, kvdim), (&l.v, &vb, kvdim)]
             {
                 let pq = q4(bd);
-                e.set_pipeline(if mv_rows { &p_mvr } else { &p_q4 });
+                e.set_pipeline(if r4 { &p_r4 } else { &p_q4 });
                 e.set_buffer(0, w);
                 e.set_buffer(1, &xn);
                 e.set_buffer(2, &tmp);
@@ -625,8 +624,9 @@ fn main() {
                 e.set_bytes(4, &nb_u);
                 e.set_bytes(5, &(dm as u32));
                 e.set_bytes(6, &(outn as u32));
-                if mv_rows { e.dispatch(((bd.rows as usize).div_ceil(MV_ROWS), n, 1), (MV_ROWS * 32, 1, 1)); }
-                else { e.dispatch((bd.rows as usize, n, 1), (matmul::BEST_THREADS_PER_GROUP, 1, 1)); }
+                e.dispatch(
+                    if r4 { ((bd.rows as usize).div_ceil(rows_per_tg), n, 1) } else { (bd.rows as usize, n, 1) },
+                    if r4 { (nsg * 32, 1, 1) } else { (matmul::BEST_THREADS_PER_GROUP, 1, 1) });
 
 
                 e.set_pipeline(&p_cast);
@@ -770,7 +770,7 @@ fn main() {
             // Straight into `proj` as f32, with no cast: `run` does the
             // same and the residual accumulate below reads f32.
             let po = q4(&l.o);
-            e.set_pipeline(if mv_rows { &p_mvr } else { &p_q4 });
+            e.set_pipeline(if r4 { &p_r4 } else { &p_q4 });
             e.set_buffer(0, w);
             e.set_buffer(1, &ao);
             e.set_buffer(2, &proj);
@@ -778,8 +778,9 @@ fn main() {
             e.set_bytes(4, &nb_u);
             e.set_bytes(5, &(qdim as u32));
             e.set_bytes(6, &(dm as u32));
-            if mv_rows { e.dispatch((dm.div_ceil(MV_ROWS), n, 1), (MV_ROWS * 32, 1, 1)); }
-            else { e.dispatch((dm, n, 1), (matmul::BEST_THREADS_PER_GROUP, 1, 1)); }
+            e.dispatch(
+                    if r4 { ((dm).div_ceil(rows_per_tg), n, 1) } else { (dm, n, 1) },
+                    if r4 { (nsg * 32, 1, 1) } else { (matmul::BEST_THREADS_PER_GROUP, 1, 1) });
 
             // --- residual + norm2 ----------------------------------
             if sandwich {
@@ -847,7 +848,7 @@ fn main() {
             // --- route, where there are experts to route to --------
             if !is_dense {
                 let pr = q4(&l.router);
-                e.set_pipeline(if mv_rows { &p_mvr } else { &p_q4 });
+                e.set_pipeline(if r4 { &p_r4 } else { &p_q4 });
                 e.set_buffer(0, w);
                 e.set_buffer(1, &xn);
                 e.set_buffer(2, &rlog);
@@ -1053,7 +1054,7 @@ fn main() {
             e.set_bytes(6, &(vocab as u32));
             e.dispatch((vocab.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
         } else {
-        e.set_pipeline(if mv_rows { &p_mvr } else { &p_q4 });
+        e.set_pipeline(if r4 { &p_r4 } else { &p_q4 });
         e.set_buffer(0, w);
         e.set_buffer(1, &xn);
         e.set_buffer(2, &logits);
@@ -1061,8 +1062,9 @@ fn main() {
         e.set_bytes(4, &nb_u);
         e.set_bytes(5, &(dm as u32));
         e.set_bytes(6, &(vocab as u32));
-        if mv_rows { e.dispatch((vocab.div_ceil(MV_ROWS), n, 1), (MV_ROWS * 32, 1, 1)); }
-        else { e.dispatch((vocab, n, 1), (matmul::BEST_THREADS_PER_GROUP, 1, 1)); }
+        e.dispatch(
+                    if r4 { ((vocab).div_ceil(rows_per_tg), n, 1) } else { (vocab, n, 1) },
+                    if r4 { (nsg * 32, 1, 1) } else { (matmul::BEST_THREADS_PER_GROUP, 1, 1) });
         }
 
         if shape.final_softcap != 0.0 {
