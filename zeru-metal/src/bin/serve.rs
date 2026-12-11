@@ -279,6 +279,7 @@ fn main() {
     let p_q4 = p(&lbm, "q4_matvec_batch");
     let p_deq = p(&lbm, "q4_dequantise_mtl");
     let p_sg = p(&lbm, "q4_gemm_sg");
+    let p_actmul = p(&lbm, "ffn_act_mul_sg");
     let p_cast = p(&lbm, "cast_f32_f16_batch");
     let p_attn = p(&lbm, "paged_attention_batch");
     let p_gu = p(&lbe, "moe_gate_up_batch");
@@ -312,6 +313,21 @@ fn main() {
     // Only allocated when the path is on, since it is vocab*dm halves.
     let sg_gemm = std::env::var("ZERU_SG_GEMM").is_ok();
     let sc_head = if sg_gemm { Some(nb(vocab * dm * 2)) } else { None };
+    // FFN scratch. The FFN is 59% of a Gemma-2's weight -- 26 layers
+    // of gate, up and down against one lm_head -- so it is where the
+    // blocked GEMM has the most left to win. One buffer per matrix,
+    // reused across layers.
+    let (sc_g, sc_u2, sc_d2, ffn_g, ffn_u) = if sg_gemm && is_dense {
+        (
+            Some(nb(ffn * dm * 2)),
+            Some(nb(ffn * dm * 2)),
+            Some(nb(dm * ffn * 2)),
+            Some(nb(width.next_multiple_of(8) * ffn * 2)),
+            Some(nb(width.next_multiple_of(8) * ffn * 2)),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
     let qb = nb(width * qdim * 2);
     let kb = nb(width * kvdim * 2);
     let vb = nb(width * kvdim * 2);
@@ -865,6 +881,66 @@ fn main() {
                 d_rows: l.down.rows,
                 gelu: u32::from(b.dense_gelu),
             };
+            // Gated on width, like the CUDA path: the unpack is per
+            // layer per step and flat in batch, so it only pays once
+            // there are enough activation rows to amortise it.
+            // Measured on gemma2, M5: 0.22x at batch 1, 0.78x at 8,
+            // 1.20x at 16.
+            let sg_min: usize = std::env::var("ZERU_SG_MIN")
+                .ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+            if n >= sg_min {
+            if let (Some(sg), Some(su), Some(sd), Some(fg), Some(fu)) = (
+                sc_g.as_ref(), sc_u2.as_ref(), sc_d2.as_ref(),
+                ffn_g.as_ref(), ffn_u.as_ref(),
+            ) {
+                // Unpack gate, up and down once, then three GEMMs.
+                // The FFN is 59% of a Gemma-2's weight, so this is
+                // where the blocked kernel has the most to win.
+                let qg = q4(&l.gate);
+                let qu = q4(&l.up);
+                let qd = q4(&l.down);
+                let wg = (l.gate.rows as usize * l.gate.cols as usize) / 8;
+                let wd = (l.down.rows as usize * l.down.cols as usize) / 8;
+                for (qq, dst, nw) in [(&qg, sg, wg), (&qu, su, wg), (&qd, sd, wd)] {
+                    e.set_pipeline(&p_deq);
+                    e.set_buffer(0, w);
+                    e.set_buffer(1, dst);
+                    e.set_bytes(2, qq);
+                    e.dispatch((nw.div_ceil(256), 1, 1), (256, 1, 1));
+                }
+                let (fm, fnn, fk) = (ffn as u32, n as u32, dm as u32);
+                for (src, dst) in [(sg, fg), (su, fu)] {
+                    e.set_pipeline(&p_sg);
+                    e.set_buffer(0, src);
+                    e.set_buffer(1, &xn);
+                    e.set_buffer(2, dst);
+                    e.set_bytes(3, &fm);
+                    e.set_bytes(4, &fnn);
+                    e.set_bytes(5, &fk);
+                    e.set_bytes(6, &(ffn as u32));
+                    e.dispatch((ffn.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
+                }
+                let nel = (n * ffn) as u32;
+                let gelu_u = u32::from(b.dense_gelu);
+                e.set_pipeline(&p_actmul);
+                e.set_buffer(0, fg);
+                e.set_buffer(1, fu);
+                e.set_buffer(2, &acts);
+                e.set_bytes(3, &nel);
+                e.set_bytes(4, &gelu_u);
+                e.dispatch(((n * ffn).div_ceil(256), 1, 1), (256, 1, 1));
+
+                let (dmm, dkk) = (dm as u32, ffn as u32);
+                e.set_pipeline(&p_sg);
+                e.set_buffer(0, sd);
+                e.set_buffer(1, &acts);
+                e.set_buffer(2, &parts);
+                e.set_bytes(3, &dmm);
+                e.set_bytes(4, &fnn);
+                e.set_bytes(5, &dkk);
+                e.set_bytes(6, &(dm as u32));
+                e.dispatch((dm.div_ceil(32), n.div_ceil(8), 1), (128, 1, 1));
+            } else {
             e.set_pipeline(&p_gu);
             e.set_buffer(0, w);
             e.set_buffer(1, &xn);
@@ -882,6 +958,26 @@ fn main() {
             e.set_bytes(4, &om);
             e.set_bytes(5, &nb_u);
             e.dispatch((dm, na, n), (32, 1, 1));
+            }
+            } else {
+            e.set_pipeline(&p_gu);
+            e.set_buffer(0, w);
+            e.set_buffer(1, &xn);
+            e.set_buffer(2, &sel);
+            e.set_buffer(3, &acts);
+            e.set_bytes(4, &om);
+            e.set_bytes(5, &nb_u);
+            e.dispatch((ffn, na, n), (64, 1, 1));
+
+            e.set_pipeline(&p_dn);
+            e.set_buffer(0, w);
+            e.set_buffer(1, &acts);
+            e.set_buffer(2, &sel);
+            e.set_buffer(3, &parts);
+            e.set_bytes(4, &om);
+            e.set_bytes(5, &nb_u);
+            e.dispatch((dm, na, n), (32, 1, 1));
+            }
 
             if sandwich {
                 e.set_pipeline(&p_norm_accum);
@@ -923,7 +1019,11 @@ fn main() {
         e.dispatch((n, 1, 1), (256, 1, 1));
 
         let ph = q4(&b.head);
-        if let Some(sh) = sc_head.as_ref() {
+        // Same gate as the FFN: unpacking a 590 MB head to serve one
+        // row of activations costs far more than it saves.
+        let sg_min_h: usize = std::env::var("ZERU_SG_MIN")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        if let Some(sh) = sc_head.as_ref().filter(|_| n >= sg_min_h) {
             // Unpack the head once, then one blocked GEMM over it.
             let words = (b.head.rows as usize * b.head.cols as usize) / 8;
             e.set_pipeline(&p_deq);

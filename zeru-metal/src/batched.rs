@@ -748,6 +748,30 @@ kernel void q4_gemm_sg(
             out[(ulong)nn * out_stride + mm] = tile[sgid][i];
     }
 }
+
+// act(gate) * up, f32 in and f16 out, so the down GEMM can read it.
+// When the gate and up GEMMs are separate dispatches the fused
+// activation inside moe_gate_up_batch has nowhere to live; this is it.
+kernel void ffn_act_mul_sg(
+    device const float* gate [[buffer(0)]],
+    device const float* up   [[buffer(1)]],
+    device half*        out  [[buffer(2)]],
+    constant uint&      nel  [[buffer(3)]],
+    constant uint&      gelu [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= nel) return;
+    const float g = gate[gid];
+    float a;
+    if (gelu != 0) {
+        // tanh approximation, matching the kernel path.
+        const float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+        a = 0.5f * g * (1.0f + tanh(c));
+    } else {
+        a = g / (1.0f + exp(-g));
+    }
+    out[gid] = half(a * up[gid]);
+}
 "#;
 
 /// Batched MoE / dense-FFN kernels.
@@ -1058,6 +1082,7 @@ mod tests {
                     "q4_matvec_batch",
                     "q4_dequantise_mtl",
                     "q4_gemm_sg",
+                    "ffn_act_mul_sg",
                     "cast_f32_f16_batch",
                     "paged_attention_batch",
                 ][..],
