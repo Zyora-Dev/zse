@@ -523,3 +523,44 @@ which is the same lack of weight reuse showing up a second way.
 So the Metal work is the CUDA work over again, with `simdgroup_matrix`
 in place of cuBLAS. The diagnosis is already done; only the kernel is
 missing.
+
+## The Metal target: llama.cpp, measured on the same machine
+
+llama.cpp b12845 on this M5, a 4.92 GiB Q4_K_M model, `llama-bench
+-n 64`:
+
+```
+gemma4 E4B Q4_K_M   4.92 GiB   7.46B   MTL,BLAS   tg64   35.45 ± 0.08 t/s
+```
+
+Normalised against our own run, since the models differ in size:
+
+| engine | weights | tok/s | effective GB/s |
+|---|---:|---:|---:|
+| llama.cpp | 4.92 GiB | 35.45 | **174.4** |
+| zeru (gemma2) | 1.44 GiB | 12.8 | **18.4** |
+
+**9.5x behind per byte moved.** At llama.cpp's efficiency our gemma2
+would sustain ~121 tok/s instead of 12.8.
+
+Note `MTL,BLAS` in their backend column: llama.cpp reaches Apple's
+Accelerate/BLAS and the matrix units. We reach neither.
+
+The cause is the same shape the CUDA backend had. Our dispatch is
+`(n_rows, 1, 1)` threadgroups -- one row per threadgroup -- and the
+inner loop is a 4-byte `uint` load per thread with scalar unpacking.
+That is the kernel that measured ~150 GB/s on an A100 against a 1935
+GB/s roofline, and it measures 18.4 GB/s here.
+
+So the Metal plan is the CUDA plan with `simdgroup_matrix` in place of
+cuBLAS:
+
+1. dequantise a layer's weights once per step into f16 scratch
+2. `simdgroup_matrix` GEMM over that scratch
+3. gate it on batch size, measured, as cublas_min was
+
+Steps 1 and 3 are already written and proven on CUDA. Only step 2 is
+new, and the kernel is small -- Apple's `simdgroup_multiply_accumulate`
+takes 8x8 fragments, so it is the same loop structure as the WMMA
+attempt in Stage 1 above, without the dequantise-in-the-inner-loop
+mistake that made that attempt slow.
