@@ -31,7 +31,9 @@ impl<'a> Mat<'a> {
         group: usize,
         out: &mut [f32],
         pool: &crate::pool::Pool,
-        int8: bool,
+        // Only the aarch64 path reads this; x86 has no vdotq_s32
+        // equivalent wired yet and takes the float route regardless.
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))] int8: bool,
     ) {
         let wpr = self.cols / 8;
         let gpr = self.cols / group;

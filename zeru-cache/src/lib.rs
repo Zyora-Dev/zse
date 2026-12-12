@@ -132,6 +132,13 @@ impl ExpertCache {
     /// `slots_per_layer` is the capacity knob. Measured hit rates on a real
     /// OLMoE trace (64 experts, 8 active): 16 slots -> 54%, 32 -> 78%,
     /// 48 -> 93%. Memory cost is slots * layers * expert_bytes.
+    // Eight, because an expert cache is genuinely parameterised by
+    // that many independent things: where the file is, the model's
+    // layer and expert counts, how many slots to keep, how big an
+    // expert is, where each one lives, how many reader threads, and
+    // the policy. Bundling them into a struct would move the argument
+    // list rather than shorten it.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         path: &str,
         n_layers: usize,

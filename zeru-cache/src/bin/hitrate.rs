@@ -60,6 +60,10 @@ fn main() {
                 .collect();
             let (mut hits, mut total, mut evictions) = (0u64, 0u64, 0u64);
             for t in 0..n_tokens {
+                // `l` indexes both `sets` and a computed offset into
+                // `experts`, so iterating `sets` directly would still
+                // need the counter.
+                #[allow(clippy::needless_range_loop)]
                 for l in 0..n_layers {
                     let base = (t * n_layers + l) * n_active;
                     for &e in &experts[base..base + n_active] {

@@ -142,8 +142,7 @@ impl SafeTensors {
         let mut files: Vec<String> = Vec::new();
         let mut shard_of: HashMap<String, usize> = HashMap::new();
         let mut i = body.find('{').ok_or("malformed weight_map")? + 1;
-        loop {
-            let Some(k0) = body[i..].find('"') else { break };
+        while let Some(k0) = body[i..].find('"') {
             let ks = i + k0 + 1;
             let Some(k1) = body[ks..].find('"') else {
                 break;

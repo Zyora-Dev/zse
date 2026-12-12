@@ -180,7 +180,9 @@ impl Tokenizer {
             o += len;
         }
         // Longest first, so "<|im_start|>" wins over "<".
-        special.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        // Longest first, so a longer special token wins over a
+        // prefix of itself.
+        special.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
 
         Ok(Tokenizer {
             family,
@@ -310,7 +312,7 @@ impl Tokenizer {
                 None => parts.push(u32::MAX),
             }
         }
-        if parts.iter().any(|&p| p == u32::MAX) {
+        if parts.contains(&u32::MAX) {
             out.extend(parts.iter().filter(|&&p| p != u32::MAX));
             return;
         }
