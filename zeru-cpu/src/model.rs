@@ -25,7 +25,14 @@ impl<'a> Mat<'a> {
     /// dependency -- a thread pool would be faster for the very small
     /// matrices, but spawning is cheap next to a 10 MB weight read and
     /// this keeps the crate at zero dependencies.
-    fn matvec(&self, x: &[f32], group: usize, out: &mut [f32], pool: &crate::pool::Pool) {
+    fn matvec(
+        &self,
+        x: &[f32],
+        group: usize,
+        out: &mut [f32],
+        pool: &crate::pool::Pool,
+        int8: bool,
+    ) {
         let wpr = self.cols / 8;
         let gpr = self.cols / group;
 
@@ -52,11 +59,30 @@ impl<'a> Mat<'a> {
         let (words, scales, biases) = (self.words, self.scales, self.biases);
         let out_ptr = out.as_mut_ptr() as usize;
 
+        // Quantise the activation once per matvec when the integer
+        // path is on. It costs O(cols) against the matvec's
+        // O(rows*cols), so it disappears.
+        #[cfg(target_arch = "aarch64")]
+        let xq = if int8 { Some(quantise_act(x)) } else { None };
+
         pool.run(|wi, n| {
             let per = rows.div_ceil(n);
             let lo = wi * per;
             let hi = (lo + per).min(rows);
             for r in lo..hi {
+                #[cfg(target_arch = "aarch64")]
+                if let Some(qa) = xq.as_ref() {
+                    let v = q4_dot_i8(
+                        &words[r * wpr..(r + 1) * wpr],
+                        &scales[r * gpr..(r + 1) * gpr],
+                        &biases[r * gpr..(r + 1) * gpr],
+                        qa,
+                        group,
+                    );
+                    // SAFETY: as below -- worker wi owns rows lo..hi.
+                    unsafe { *(out_ptr as *mut f32).add(r) = v };
+                    continue;
+                }
                 let v = q4_dot(
                     &words[r * wpr..(r + 1) * wpr],
                     &scales[r * gpr..(r + 1) * gpr],
@@ -121,6 +147,11 @@ pub struct Model {
     ///
     /// ZERU_CPU_THREADS overrides; 1 disables the split entirely.
     pool: crate::pool::Pool,
+    /// Integer dot product: nibbles against int8 activations, which
+    /// lets vdotq_s32 do sixteen multiply-accumulates per instruction.
+    /// Off by default -- it trades a little accuracy for speed, and
+    /// the float path matches the GPU backends exactly.
+    int8: bool,
 }
 
 impl Model {
@@ -270,6 +301,7 @@ impl Model {
                     .unwrap_or(1)
                     .max(1),
             ),
+            int8: std::env::var("ZERU_CPU_INT8").is_ok(),
         })
     }
 
@@ -431,9 +463,12 @@ impl Model {
             if li == 0 {
                 dump!("norm1", xn);
             }
-            self.mat(q).matvec(&xn, group, &mut qb, &self.pool);
-            self.mat(k).matvec(&xn, group, &mut kb, &self.pool);
-            self.mat(v).matvec(&xn, group, &mut vb, &self.pool);
+            self.mat(q)
+                .matvec(&xn, group, &mut qb, &self.pool, self.int8);
+            self.mat(k)
+                .matvec(&xn, group, &mut kb, &self.pool, self.int8);
+            self.mat(v)
+                .matvec(&xn, group, &mut vb, &self.pool, self.int8);
             // Additive bias, where the family has one.
             for (bid, buf) in [
                 (self.layers[li].bias_q, &mut qb),
@@ -516,7 +551,8 @@ impl Model {
             if li == 0 {
                 dump!("attn", ao);
             }
-            self.mat(o).matvec(&ao, group, &mut proj, &self.pool);
+            self.mat(o)
+                .matvec(&ao, group, &mut proj, &self.pool, self.int8);
             if sandwich {
                 // Gemma norms the attention OUTPUT and adds that to the
                 // residual, rather than norming the residual after. The
@@ -548,10 +584,13 @@ impl Model {
                 norm2
             };
             rmsnorm(&x, self.vecf16(ffn_in_norm), eps, offset_one, &mut xn);
-            self.mat(gt).matvec(&xn, group, &mut gate, &self.pool);
-            self.mat(upi).matvec(&xn, group, &mut up, &self.pool);
+            self.mat(gt)
+                .matvec(&xn, group, &mut gate, &self.pool, self.int8);
+            self.mat(upi)
+                .matvec(&xn, group, &mut up, &self.pool, self.int8);
             act_mul(&gate, &up, gelu, &mut act);
-            self.mat(dn).matvec(&act, group, &mut proj, &self.pool);
+            self.mat(dn)
+                .matvec(&act, group, &mut proj, &self.pool, self.int8);
             if let Some(pf) = post_ffn {
                 let mut tmp = vec![0.0f32; dm];
                 rmsnorm(&proj, self.vecf16(pf), eps, offset_one, &mut tmp);
@@ -565,7 +604,7 @@ impl Model {
         rmsnorm(&x, self.vecf16(self.final_norm), eps, offset_one, &mut xn);
         let hm = self.mat(self.head);
         let mut logits = vec![0.0f32; hm.rows];
-        hm.matvec(&xn, group, &mut logits, &self.pool);
+        hm.matvec(&xn, group, &mut logits, &self.pool, self.int8);
         if s.final_softcap != 0.0 {
             for v in logits.iter_mut() {
                 *v = s.final_softcap * (*v / s.final_softcap).tanh();

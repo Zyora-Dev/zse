@@ -312,6 +312,35 @@ mod tests {
 
     /// f16 round-trips through the conversion pair unchanged, which is
     /// what lets a quantised weight read back as the compiler wrote it.
+    /// The int8 path trades a little accuracy for integer throughput,
+    /// so it is checked against the float one with a tolerance rather
+    /// than for equality. A packing bug shows up as a large relative
+    /// error, not a small one.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn int8_close_to_float() {
+        let group = 64usize;
+        for cols in [64usize, 256, 896, 2048] {
+            let words: Vec<u32> = (0..cols / 8)
+                .map(|i| (i as u32).wrapping_mul(2_654_435_761))
+                .collect();
+            let n_groups = cols / group;
+            let scales: Vec<u16> = (0..n_groups)
+                .map(|i| 0x3400u16.wrapping_add(i as u16))
+                .collect();
+            let biases: Vec<u16> = (0..n_groups)
+                .map(|i| 0x3000u16.wrapping_add(i as u16))
+                .collect();
+            let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.013).sin()).collect();
+
+            let f = q4_dot(&words, &scales, &biases, &x, group);
+            let qa = quantise_act(&x);
+            let q = q4_dot_i8(&words, &scales, &biases, &qa, group);
+            let rel = (f - q).abs() / f.abs().max(1e-3);
+            assert!(rel < 0.05, "cols {cols}: float {f} vs int8 {q} (rel {rel})");
+        }
+    }
+
     #[test]
     fn f16_roundtrip() {
         for bits in [0u16, 0x3c00, 0x3400, 0xbc00, 0x7bff, 0x0400, 0x8000] {
@@ -319,4 +348,105 @@ mod tests {
             assert_eq!(f32_to_f16(v), bits, "bits {bits:#06x} -> {v}");
         }
     }
+}
+
+/// An activation vector quantised to int8, for the integer dot path.
+///
+/// One scale for the whole vector, not per group: the activation is a
+/// single row and its dynamic range is narrow, where the weights span
+/// a whole matrix and need per-group scales.
+pub struct QuantAct {
+    pub q: Vec<i8>,
+    pub scale: f32,
+}
+
+/// Quantise once per matvec, not once per row. The cost is O(cols)
+/// against the O(rows * cols) of the matvec it feeds, so it vanishes.
+pub fn quantise_act(x: &[f32]) -> QuantAct {
+    let mut amax = 0.0f32;
+    for &v in x {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+    let inv = 1.0 / scale;
+    let q = x.iter().map(|&v| (v * inv).round() as i8).collect();
+    QuantAct { q, scale }
+}
+
+/// The integer dot product: nibbles against int8 activations.
+///
+/// A nibble is already an integer in 0..15, so with the activation
+/// quantised too the whole inner loop is integer and `vdotq_s32`
+/// does sixteen multiply-accumulates per instruction. The f32 path
+/// converts every nibble first and manages four at a time.
+///
+/// The arithmetic is the same identity the float path uses --
+/// `sum (n*s + b) * x = s * sum(n*x) + b * sum(x)` -- with both sums
+/// accumulated as int32 and scaled once per group.
+///
+/// # Safety
+/// Slices must be sized as `q4_dot` requires, and `xq` must hold
+/// `words.len() * 8` values.
+#[cfg(target_arch = "aarch64")]
+pub fn q4_dot_i8(
+    words: &[u32],
+    scales: &[u16],
+    biases: &[u16],
+    xq: &QuantAct,
+    group: usize,
+) -> f32 {
+    use core::arch::aarch64::*;
+
+    let words_per_group = group / 8;
+    let mut acc = 0.0f32;
+
+    for (g, chunk) in words.chunks(words_per_group).enumerate() {
+        let s = f16_to_f32(scales[g]) * xq.scale;
+        let b = f16_to_f32(biases[g]) * xq.scale;
+
+        // SAFETY: NEON and dotprod are baseline on aarch64 targets
+        // Rust supports; every operand below is an initialised vector.
+        let (nsum, xsum) = unsafe {
+            let mut vn = vdupq_n_s32(0);
+            let mut vx = vdupq_n_s32(0);
+            let ones16 = vdupq_n_s8(1);
+
+            for (wi, &w) in chunk.iter().enumerate() {
+                let base = (g * words_per_group + wi) * 8;
+                // Eight int8 activations for this word.
+                let x8 = vld1_s8(xq.q.as_ptr().add(base));
+
+                // Eight nibbles, one per byte, in order 0..7.
+                //
+                // Masking the word gives the even nibbles at bytes
+                // 0..3 and, after a 4-bit shift, the odd ones at the
+                // same places. vzip interleaves them back into the
+                // original order -- doing it by shift-and-or instead
+                // reorders the nibbles, which reads as a 50% error
+                // rather than a rounding one.
+                let lo4 = (w & 0x0F0F_0F0F) as u32;
+                let hi4 = ((w >> 4) & 0x0F0F_0F0F) as u32;
+                let vlo = vreinterpret_u8_u32(vdup_n_u32(lo4));
+                let vhi = vreinterpret_u8_u32(vdup_n_u32(hi4));
+                // zip1 of the low four bytes of each gives
+                // n0,n1,n2,n3,... interleaved as even,odd pairs.
+                let zipped = vzip1_u8(vlo, vhi);
+                let n8 = vreinterpret_s8_u8(zipped);
+
+                // Only the low eight bytes carry data; the high half
+                // is zeroed so it contributes nothing to the dot.
+                let zero8 = vdup_n_s8(0);
+                let n16 = vcombine_s8(n8, zero8);
+                let x16 = vcombine_s8(x8, zero8);
+                vn = vdotq_s32(vn, n16, x16);
+                vx = vdotq_s32(vx, ones16, x16);
+            }
+            (vaddvq_s32(vn) as f32, vaddvq_s32(vx) as f32)
+        };
+        acc += s * nsum + b * xsum;
+    }
+    acc
 }
