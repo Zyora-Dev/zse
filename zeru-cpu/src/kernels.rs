@@ -181,21 +181,26 @@ unsafe fn q4_dot_neon(
                 )
             };
 
-            // Nibbles 0..3 and 4..7, widened to f32 lanes.
-            let na = [
-                (w & 0xF) as f32,
-                ((w >> 4) & 0xF) as f32,
-                ((w >> 8) & 0xF) as f32,
-                ((w >> 12) & 0xF) as f32,
-            ];
-            let nb = [
-                ((w >> 16) & 0xF) as f32,
-                ((w >> 20) & 0xF) as f32,
-                ((w >> 24) & 0xF) as f32,
-                ((w >> 28) & 0xF) as f32,
-            ];
-            // SAFETY: both arrays are four contiguous f32.
-            let (vna, vnb) = unsafe { (vld1q_f32(na.as_ptr()), vld1q_f32(nb.as_ptr())) };
+            // Unpack the nibbles in vector registers.
+            //
+            // Building two [f32; 4] arrays and loading them back costs
+            // eight scalar int-to-float converts plus a round trip
+            // through the stack, per eight weights. Splatting the word
+            // and shifting it by a vector of amounts keeps all of it
+            // in registers: one duplicate, one shift, one mask, one
+            // convert, per four nibbles.
+            // SAFETY: NEON is baseline on this target and every
+            // operand below is an initialised vector.
+            let (vna, vnb) = unsafe {
+                let vw = vdupq_n_u32(w);
+                // Negative shift counts mean a right shift.
+                let sh_lo: [i32; 4] = [0, -4, -8, -12];
+                let sh_hi: [i32; 4] = [-16, -20, -24, -28];
+                let mask = vdupq_n_u32(0xF);
+                let lo = vandq_u32(vshlq_u32(vw, vld1q_s32(sh_lo.as_ptr())), mask);
+                let hi = vandq_u32(vshlq_u32(vw, vld1q_s32(sh_hi.as_ptr())), mask);
+                (vcvtq_f32_u32(lo), vcvtq_f32_u32(hi))
+            };
 
             // SAFETY: all operands are initialised vectors.
             unsafe {

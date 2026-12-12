@@ -11,3 +11,7 @@ zeru-runtime = { path = "../zeru-runtime" }
 [[bin]]
 name = "zeru-cpu-run"
 path = "src/bin/run.rs"
+
+[[bin]]
+name = "vcheck"
+path = "src/bin/vcheck.rs"

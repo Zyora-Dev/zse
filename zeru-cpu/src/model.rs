@@ -25,11 +25,12 @@ impl<'a> Mat<'a> {
     /// dependency -- a thread pool would be faster for the very small
     /// matrices, but spawning is cheap next to a 10 MB weight read and
     /// this keeps the crate at zero dependencies.
-    fn matvec(&self, x: &[f32], group: usize, out: &mut [f32], threads: usize) {
+    fn matvec(&self, x: &[f32], group: usize, out: &mut [f32], pool: &crate::pool::Pool) {
         let wpr = self.cols / 8;
         let gpr = self.cols / group;
 
-        // Below this a split costs more in spawning than it saves.
+        // Below this the coordination costs more than it saves.
+        let threads = pool.workers();
         if threads <= 1 || self.rows < 64 {
             for r in 0..self.rows {
                 out[r] = q4_dot(
@@ -43,25 +44,33 @@ impl<'a> Mat<'a> {
             return;
         }
 
-        let per = self.rows.div_ceil(threads);
-        std::thread::scope(|sc| {
-            for (ti, chunk) in out[..self.rows].chunks_mut(per).enumerate() {
-                let base = ti * per;
-                let (words, scales, biases) = (self.words, self.scales, self.biases);
-                sc.spawn(move || {
-                    for (i, o) in chunk.iter_mut().enumerate() {
-                        let r = base + i;
-                        *o = q4_dot(
-                            &words[r * wpr..(r + 1) * wpr],
-                            &scales[r * gpr..(r + 1) * gpr],
-                            &biases[r * gpr..(r + 1) * gpr],
-                            x,
-                            group,
-                        );
-                    }
-                });
+        // The output is split by worker index. Each writes a disjoint
+        // slice, so the raw pointer below is never aliased -- which is
+        // what lets the pool take a plain Fn rather than a FnMut.
+        let rows = self.rows;
+        let per = rows.div_ceil(threads);
+        let (words, scales, biases) = (self.words, self.scales, self.biases);
+        let out_ptr = out.as_mut_ptr() as usize;
+
+        pool.run(|wi, n| {
+            let per = rows.div_ceil(n);
+            let lo = wi * per;
+            let hi = (lo + per).min(rows);
+            for r in lo..hi {
+                let v = q4_dot(
+                    &words[r * wpr..(r + 1) * wpr],
+                    &scales[r * gpr..(r + 1) * gpr],
+                    &biases[r * gpr..(r + 1) * gpr],
+                    x,
+                    group,
+                );
+                // SAFETY: worker wi owns rows lo..hi exclusively, and
+                // hi <= rows <= out.len(), so no two workers write the
+                // same element and none writes past the end.
+                unsafe { *(out_ptr as *mut f32).add(r) = v };
             }
         });
+        let _ = per;
     }
 }
 
@@ -111,7 +120,7 @@ pub struct Model {
     /// does not have one yet.
     ///
     /// ZERU_CPU_THREADS overrides; 1 disables the split entirely.
-    threads: usize,
+    pool: crate::pool::Pool,
 }
 
 impl Model {
@@ -242,23 +251,25 @@ impl Model {
             k_cache,
             v_cache,
             pos: 0,
-            threads: std::env::var("ZERU_CPU_THREADS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .or_else(|| {
-                    // Capped at 8. Threads are spawned per matvec, so
-                    // on a small model the spawn cost overtakes the
-                    // work past that: qwen2-0.5B measures 52.1 tok/s
-                    // at 4 threads, 43.1 at 6 and 45.1 at 8, while
-                    // gemma2-2b still climbs to 14.0 at 8 because its
-                    // matrices are larger. 8 is the compromise until
-                    // there is a persistent pool.
-                    std::thread::available_parallelism()
-                        .ok()
-                        .map(|n| n.get().min(8))
-                })
-                .unwrap_or(1)
-                .max(1),
+            pool: crate::pool::Pool::new(
+                std::env::var("ZERU_CPU_THREADS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .or_else(|| {
+                        // Capped at 8. Threads are spawned per matvec, so
+                        // on a small model the spawn cost overtakes the
+                        // work past that: qwen2-0.5B measures 52.1 tok/s
+                        // at 4 threads, 43.1 at 6 and 45.1 at 8, while
+                        // gemma2-2b still climbs to 14.0 at 8 because its
+                        // matrices are larger. 8 is the compromise until
+                        // there is a persistent pool.
+                        std::thread::available_parallelism()
+                            .ok()
+                            .map(|n| n.get().min(8))
+                    })
+                    .unwrap_or(1)
+                    .max(1),
+            ),
         })
     }
 
@@ -420,9 +431,9 @@ impl Model {
             if li == 0 {
                 dump!("norm1", xn);
             }
-            self.mat(q).matvec(&xn, group, &mut qb, self.threads);
-            self.mat(k).matvec(&xn, group, &mut kb, self.threads);
-            self.mat(v).matvec(&xn, group, &mut vb, self.threads);
+            self.mat(q).matvec(&xn, group, &mut qb, &self.pool);
+            self.mat(k).matvec(&xn, group, &mut kb, &self.pool);
+            self.mat(v).matvec(&xn, group, &mut vb, &self.pool);
             // Additive bias, where the family has one.
             for (bid, buf) in [
                 (self.layers[li].bias_q, &mut qb),
@@ -505,7 +516,7 @@ impl Model {
             if li == 0 {
                 dump!("attn", ao);
             }
-            self.mat(o).matvec(&ao, group, &mut proj, self.threads);
+            self.mat(o).matvec(&ao, group, &mut proj, &self.pool);
             if sandwich {
                 // Gemma norms the attention OUTPUT and adds that to the
                 // residual, rather than norming the residual after. The
@@ -537,10 +548,10 @@ impl Model {
                 norm2
             };
             rmsnorm(&x, self.vecf16(ffn_in_norm), eps, offset_one, &mut xn);
-            self.mat(gt).matvec(&xn, group, &mut gate, self.threads);
-            self.mat(upi).matvec(&xn, group, &mut up, self.threads);
+            self.mat(gt).matvec(&xn, group, &mut gate, &self.pool);
+            self.mat(upi).matvec(&xn, group, &mut up, &self.pool);
             act_mul(&gate, &up, gelu, &mut act);
-            self.mat(dn).matvec(&act, group, &mut proj, self.threads);
+            self.mat(dn).matvec(&act, group, &mut proj, &self.pool);
             if let Some(pf) = post_ffn {
                 let mut tmp = vec![0.0f32; dm];
                 rmsnorm(&proj, self.vecf16(pf), eps, offset_one, &mut tmp);
@@ -554,7 +565,7 @@ impl Model {
         rmsnorm(&x, self.vecf16(self.final_norm), eps, offset_one, &mut xn);
         let hm = self.mat(self.head);
         let mut logits = vec![0.0f32; hm.rows];
-        hm.matvec(&xn, group, &mut logits, self.threads);
+        hm.matvec(&xn, group, &mut logits, &self.pool);
         if s.final_softcap != 0.0 {
             for v in logits.iter_mut() {
                 *v = s.final_softcap * (*v / s.final_softcap).tanh();

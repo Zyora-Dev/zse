@@ -13,5 +13,6 @@
 
 pub mod kernels;
 pub mod model;
+pub mod pool;
 
 pub use model::Model;
