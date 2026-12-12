@@ -12,6 +12,9 @@ name: CI
 #   - zeru-metal still COMPILES, which catches most refactor breakage
 #   - the Win32 syscall layer builds AND RUNS, which is the only place
 #     it is exercised: there is no Windows machine in the loop otherwise
+#   - zeru-cpu, the backend that exists for machines with no usable GPU,
+#     builds and its kernel tests pass on all three platforms. Its NEON
+#     path is aarch64-only, so the x86 runners cover the scalar one
 #   - formatting and lints
 #
 # The GPU tests are run locally. A change that passes CI can still be wrong
@@ -45,10 +48,10 @@ jobs:
 
       # zeru-metal links Metal and Foundation, so it only builds on macOS.
       - name: Build portable crates
-        run: cargo build --release -p zeru-format -p zeru-runtime -p zeru-cache -p zeru-cachesim
+        run: cargo build --release -p zeru-format -p zeru-runtime -p zeru-cache -p zeru-cachesim -p zeru-cpu
 
       - name: Test portable crates
-        run: cargo test --release -p zeru-format -p zeru-runtime -p zeru-cache -p zeru-cachesim
+        run: cargo test --release -p zeru-format -p zeru-runtime -p zeru-cache -p zeru-cachesim -p zeru-cpu
 
       - name: Build Metal backend (macOS only)
         if: runner.os == 'macOS'
