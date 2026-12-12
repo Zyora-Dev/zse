@@ -113,6 +113,10 @@ struct Layer {
     down: usize,
     /// Gemma norms the attention and FFN outputs as well as the inputs.
     post_attn: Option<usize>,
+    /// Gemma's pre- and post-feedforward norms. They arrive on a
+    /// Prefetch with imm==3 and are separate from norm2, which stays
+    /// the attention-output norm under sandwich norms.
+    pre_ffn: Option<usize>,
     post_ffn: Option<usize>,
     /// Learned additive biases on q/k/v. Qwen2 has them; most families
     /// do not. They ride on a Prefetch with imm==2 because AttnQkv's
@@ -216,6 +220,7 @@ impl Model {
                             up: usize::MAX,
                             down: usize::MAX,
                             post_attn: id(op.tensors[1]),
+                            pre_ffn: None,
                             post_ffn: None,
                             bias_q: pend_bias.0,
                             bias_k: pend_bias.1,
@@ -229,15 +234,13 @@ impl Model {
                         l.norm2 = id(op.tensors[0]).unwrap_or(usize::MAX);
                         l.gate = id(op.tensors[1]).unwrap_or(usize::MAX);
                         l.up = id(op.tensors[2]).unwrap_or(usize::MAX);
-                        // Gemma's pre/post feedforward norms arrive on
-                        // an earlier Prefetch, since FfnDense has no
-                        // spare slot for them.
-                        if let Some(pf) = pend_ffn_norms.1 {
-                            l.post_ffn = Some(pf);
-                        }
-                        if let Some(pn) = pend_ffn_norms.0 {
-                            l.norm2 = pn;
-                        }
+                        // These are separate from norm2: under
+                        // sandwich norms norm2 norms the ATTENTION
+                        // output, and pre_ffn norms the residual that
+                        // feeds the MLP. Overwriting norm2 with
+                        // pre_ffn made gemma2 fluent and wrong.
+                        l.pre_ffn = pend_ffn_norms.0;
+                        l.post_ffn = pend_ffn_norms.1;
                         pend_ffn_norms = (None, None);
                     }
                 }
@@ -260,6 +263,15 @@ impl Model {
             }
         }
 
+        // MoE needs a router and per-expert weights, which this
+        // backend does not implement yet. Refusing is better than the
+        // panic a missing expert tensor produces deep in a kernel.
+        if s.n_experts > 0 {
+            return Err(format!(
+                "this model is MoE ({} experts) and the CPU backend is dense-only",
+                s.n_experts
+            ));
+        }
         if layers.len() != s.n_layers as usize {
             return Err(format!(
                 "tape has {} layers, header says {}",
@@ -456,7 +468,7 @@ impl Model {
             let l = &self.layers[li];
             let (norm1, q, k, v, o) = (l.norm1, l.q, l.k, l.v, l.o);
             let (norm2, gt, upi, dn) = (l.norm2, l.gate, l.up, l.down);
-            let (post_attn, post_ffn) = (l.post_attn, l.post_ffn);
+            let (post_attn, pre_ffn, post_ffn) = (l.post_attn, l.pre_ffn, l.post_ffn);
 
             rmsnorm(&x, self.vecf16(norm1), eps, offset_one, &mut xn);
 
@@ -579,7 +591,7 @@ impl Model {
             // one carried in post_attn; otherwise norm2 is the FFN's
             // input norm and was not used above.
             let ffn_in_norm = if sandwich {
-                post_attn.unwrap_or(norm2)
+                pre_ffn.unwrap_or(norm2)
             } else {
                 norm2
             };
