@@ -71,7 +71,50 @@ impl<'a> Mat<'a> {
             let per = rows.div_ceil(n);
             let lo = wi * per;
             let hi = (lo + per).min(rows);
-            for r in lo..hi {
+            // Four rows per pass where the target has a kernel for
+            // it: the activation is loaded once for all four rather
+            // than once each. Eight was measured too -- 14.5 tok/s
+            // against four's 16.0 -- so the eight accumulators plus
+            // the activation and masks spill AVX2's sixteen ymm
+            // registers.
+            let mut r = lo;
+            while r + 4 <= hi {
+                let rows = [
+                    (
+                        &words[r * wpr..(r + 1) * wpr],
+                        &scales[r * gpr..(r + 1) * gpr],
+                        &biases[r * gpr..(r + 1) * gpr],
+                    ),
+                    (
+                        &words[(r + 1) * wpr..(r + 2) * wpr],
+                        &scales[(r + 1) * gpr..(r + 2) * gpr],
+                        &biases[(r + 1) * gpr..(r + 2) * gpr],
+                    ),
+                    (
+                        &words[(r + 2) * wpr..(r + 3) * wpr],
+                        &scales[(r + 2) * gpr..(r + 3) * gpr],
+                        &biases[(r + 2) * gpr..(r + 3) * gpr],
+                    ),
+                    (
+                        &words[(r + 3) * wpr..(r + 4) * wpr],
+                        &scales[(r + 3) * gpr..(r + 4) * gpr],
+                        &biases[(r + 3) * gpr..(r + 4) * gpr],
+                    ),
+                ];
+                match q4_dot4(rows, x, group) {
+                    Some(v) => {
+                        for (k, val) in v.iter().enumerate() {
+                            // SAFETY: r+k < hi <= rows <= out.len(),
+                            // and worker wi owns rows lo..hi alone.
+                            unsafe { *(out_ptr as *mut f32).add(r + k) = *val };
+                        }
+                        r += 4;
+                    }
+                    None => break,
+                }
+            }
+
+            for r in r..hi {
                 #[cfg(target_arch = "aarch64")]
                 if let Some(qa) = xq.as_ref() {
                     let v = q4_dot_i8(

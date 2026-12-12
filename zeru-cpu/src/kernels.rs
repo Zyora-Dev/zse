@@ -557,3 +557,96 @@ unsafe fn q4_dot_avx2(
     }
     acc
 }
+
+/// Four rows against one activation, in a single pass.
+///
+/// A matvec reads the activation once per row. Four rows in one loop
+/// body read it once for all four, so the load count falls 4x while
+/// the arithmetic stays the same. llama.cpp gets this by repacking
+/// weights into `block_q4_0x4` at load time; doing it in the loop
+/// instead costs no extra memory and leaves the artifact alone, which
+/// matters when the weights are mmapped read-only.
+///
+/// `rows` must hold four (words, scales, biases) triples. The output
+/// is four dot products.
+///
+/// # Safety
+/// AVX2 and FMA must be available, and each row's slices must be
+/// sized as the scalar path requires.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q4_dot4_avx2<const NR: usize>(
+    rows: [(&[u32], &[u16], &[u16]); NR],
+    x: &[f32],
+    group: usize,
+) -> [f32; NR] {
+    use core::arch::x86_64::*;
+
+    let words_per_group = group / 8;
+    let n_groups = rows[0].1.len();
+    let mut out = [0.0f32; NR];
+
+    // SAFETY: AVX2/FMA confirmed by the caller; every load is inside
+    // the slices the caller guarantees.
+    unsafe {
+        let low_mask = _mm256_set1_epi32(0xF);
+        let sh = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+
+        for g in 0..n_groups {
+            let mut vnx = [_mm256_setzero_ps(); NR];
+            let mut vsx = _mm256_setzero_ps();
+
+            for wi in 0..words_per_group {
+                let base = (g * words_per_group + wi) * 8;
+                // One activation load serving all four rows.
+                let xv = _mm256_loadu_ps(x.as_ptr().add(base));
+                vsx = _mm256_add_ps(vsx, xv);
+
+                for r in 0..NR {
+                    let w = *rows[r].0.get_unchecked(g * words_per_group + wi);
+                    let vw = _mm256_set1_epi32(w as i32);
+                    let nib = _mm256_and_si256(_mm256_srlv_epi32(vw, sh), low_mask);
+                    vnx[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(nib), xv, vnx[r]);
+                }
+            }
+
+            let hsum = |v: __m256| -> f32 {
+                let lo = _mm256_castps256_ps128(v);
+                let hi = _mm256_extractf128_ps(v, 1);
+                let s4 = _mm_add_ps(lo, hi);
+                let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 0x55));
+                _mm_cvtss_f32(s1)
+            };
+            let sxs = hsum(vsx);
+            for r in 0..NR {
+                let s = f16_to_f32(*rows[r].1.get_unchecked(g));
+                let b = f16_to_f32(*rows[r].2.get_unchecked(g));
+                out[r] += s * hsum(vnx[r]) + b * sxs;
+            }
+        }
+    }
+    out
+}
+
+/// Four rows at once, dispatching to whatever the target has.
+///
+/// Returns None when no four-row path exists, so the caller falls
+/// back to four separate `q4_dot` calls.
+#[inline]
+pub fn q4_dot4<const NR: usize>(
+    rows: [(&[u32], &[u16], &[u16]); NR],
+    x: &[f32],
+    group: usize,
+) -> Option<[f32; NR]> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2() {
+            // SAFETY: has_avx2() confirmed the instructions, and the
+            // caller's slices are the lengths q4_dot requires.
+            return Some(unsafe { q4_dot4_avx2(rows, x, group) });
+        }
+    }
+    let _ = (rows, x, group);
+    None
+}
