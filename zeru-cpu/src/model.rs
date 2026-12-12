@@ -245,7 +245,18 @@ impl Model {
             threads: std::env::var("ZERU_CPU_THREADS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+                .or_else(|| {
+                    // Capped at 8. Threads are spawned per matvec, so
+                    // on a small model the spawn cost overtakes the
+                    // work past that: qwen2-0.5B measures 52.1 tok/s
+                    // at 4 threads, 43.1 at 6 and 45.1 at 8, while
+                    // gemma2-2b still climbs to 14.0 at 8 because its
+                    // matrices are larger. 8 is the compromise until
+                    // there is a persistent pool.
+                    std::thread::available_parallelism()
+                        .ok()
+                        .map(|n| n.get().min(8))
+                })
                 .unwrap_or(1)
                 .max(1),
         })

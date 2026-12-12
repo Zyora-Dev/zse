@@ -87,6 +87,27 @@ pub fn f32_to_f16(v: f32) -> u16 {
 /// ```
 #[inline]
 pub fn q4_dot(words: &[u32], scales: &[u16], biases: &[u16], x: &[f32], group: usize) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // NEON is baseline on aarch64 -- no runtime check needed, and
+        // every Apple Silicon and ARM64 Windows machine has it.
+        // SAFETY: the slices are the lengths the scalar path requires,
+        // and the intrinsics below read within them.
+        return unsafe { q4_dot_neon(words, scales, biases, x, group) };
+    }
+    #[allow(unreachable_code)]
+    q4_dot_scalar(words, scales, biases, x, group)
+}
+
+/// The portable version. Also the reference the SIMD paths must match.
+#[inline]
+pub fn q4_dot_scalar(
+    words: &[u32],
+    scales: &[u16],
+    biases: &[u16],
+    x: &[f32],
+    group: usize,
+) -> f32 {
     let words_per_group = group / 8;
     let mut acc = 0.0f32;
     for (g, chunk) in words.chunks(words_per_group).enumerate() {
@@ -96,10 +117,8 @@ pub fn q4_dot(words: &[u32], scales: &[u16], biases: &[u16], x: &[f32], group: u
         let mut sx = 0.0f32;
         for (wi, &w) in chunk.iter().enumerate() {
             let base = (g * words_per_group + wi) * 8;
-            // Eight nibbles, low to high. Unrolled: the bounds check
-            // and the shift are both constant-folded this way.
             let xs = &x[base..base + 8];
-            nx += ((w) & 0xF) as f32 * xs[0]
+            nx += (w & 0xF) as f32 * xs[0]
                 + ((w >> 4) & 0xF) as f32 * xs[1]
                 + ((w >> 8) & 0xF) as f32 * xs[2]
                 + ((w >> 12) & 0xF) as f32 * xs[3]
@@ -109,7 +128,87 @@ pub fn q4_dot(words: &[u32], scales: &[u16], biases: &[u16], x: &[f32], group: u
                 + ((w >> 28) & 0xF) as f32 * xs[7];
             sx += xs[0] + xs[1] + xs[2] + xs[3] + xs[4] + xs[5] + xs[6] + xs[7];
         }
-        acc += s * nx + b * sx;
+        acc += s * nxs_fold(nx) + b * nxs_fold(sx);
+    }
+    acc
+}
+
+/// Identity, kept so the scalar path reads the same shape as the NEON
+/// one without an extra branch.
+#[inline(always)]
+fn nxs_fold(v: f32) -> f32 {
+    v
+}
+
+/// NEON: eight nibbles become two float32x4 vectors, multiplied into
+/// four-wide accumulators.
+///
+/// The win over the scalar loop is not the multiply -- it is that the
+/// eight adds per word become two vector adds, so the dependency chain
+/// is a quarter as long.
+///
+/// # Safety
+/// `words`, `scales` and `biases` must be sized as the scalar path
+/// requires, and `x` must hold `words.len() * 8` floats.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn q4_dot_neon(
+    words: &[u32],
+    scales: &[u16],
+    biases: &[u16],
+    x: &[f32],
+    group: usize,
+) -> f32 {
+    use core::arch::aarch64::*;
+
+    let words_per_group = group / 8;
+    let mut acc = 0.0f32;
+
+    for (g, chunk) in words.chunks(words_per_group).enumerate() {
+        let s = f16_to_f32(scales[g]);
+        let b = f16_to_f32(biases[g]);
+        // SAFETY: NEON is baseline on this target.
+        let mut vnx = unsafe { vdupq_n_f32(0.0) };
+        let mut vsx = unsafe { vdupq_n_f32(0.0) };
+
+        for (wi, &w) in chunk.iter().enumerate() {
+            let base = (g * words_per_group + wi) * 8;
+            // SAFETY: base + 8 <= x.len(), per the caller's contract.
+            let (xa, xb) = unsafe {
+                (
+                    vld1q_f32(x.as_ptr().add(base)),
+                    vld1q_f32(x.as_ptr().add(base + 4)),
+                )
+            };
+
+            // Nibbles 0..3 and 4..7, widened to f32 lanes.
+            let na = [
+                (w & 0xF) as f32,
+                ((w >> 4) & 0xF) as f32,
+                ((w >> 8) & 0xF) as f32,
+                ((w >> 12) & 0xF) as f32,
+            ];
+            let nb = [
+                ((w >> 16) & 0xF) as f32,
+                ((w >> 20) & 0xF) as f32,
+                ((w >> 24) & 0xF) as f32,
+                ((w >> 28) & 0xF) as f32,
+            ];
+            // SAFETY: both arrays are four contiguous f32.
+            let (vna, vnb) = unsafe { (vld1q_f32(na.as_ptr()), vld1q_f32(nb.as_ptr())) };
+
+            // SAFETY: all operands are initialised vectors.
+            unsafe {
+                vnx = vfmaq_f32(vnx, vna, xa);
+                vnx = vfmaq_f32(vnx, vnb, xb);
+                vsx = vaddq_f32(vsx, xa);
+                vsx = vaddq_f32(vsx, xb);
+            }
+        }
+
+        // SAFETY: horizontal adds over initialised vectors.
+        let (nxs, sxs) = unsafe { (vaddvq_f32(vnx), vaddvq_f32(vsx)) };
+        acc += s * nxs + b * sxs;
     }
     acc
 }
@@ -171,6 +270,48 @@ pub fn softmax(v: &mut [f32]) {
         let inv = 1.0 / sum;
         for x in v.iter_mut() {
             *x *= inv;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The SIMD path must agree with the scalar one. A backend that
+    /// quietly differs by architecture is worse than one that is
+    /// uniformly approximate: the same artifact would then produce
+    /// different text on an ARM laptop and an x86 one.
+    #[test]
+    fn simd_matches_scalar() {
+        let group = 64usize;
+        for cols in [64usize, 128, 256, 896, 2304] {
+            let words: Vec<u32> = (0..cols / 8)
+                .map(|i| (i as u32).wrapping_mul(2_654_435_761))
+                .collect();
+            let n_groups = cols / group;
+            let scales: Vec<u16> = (0..n_groups)
+                .map(|i| 0x3400u16.wrapping_add(i as u16))
+                .collect();
+            let biases: Vec<u16> = (0..n_groups)
+                .map(|i| 0x3000u16.wrapping_add(i as u16))
+                .collect();
+            let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.013).sin()).collect();
+
+            let a = q4_dot(&words, &scales, &biases, &x, group);
+            let b = q4_dot_scalar(&words, &scales, &biases, &x, group);
+            let rel = (a - b).abs() / b.abs().max(1e-6);
+            assert!(rel < 1e-5, "cols {cols}: dispatch {a} vs scalar {b}");
+        }
+    }
+
+    /// f16 round-trips through the conversion pair unchanged, which is
+    /// what lets a quantised weight read back as the compiler wrote it.
+    #[test]
+    fn f16_roundtrip() {
+        for bits in [0u16, 0x3c00, 0x3400, 0xbc00, 0x7bff, 0x0400, 0x8000] {
+            let v = f16_to_f32(bits);
+            assert_eq!(f32_to_f16(v), bits, "bits {bits:#06x} -> {v}");
         }
     }
 }
