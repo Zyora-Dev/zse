@@ -45,6 +45,12 @@ struct Layer {
     /// Gemma norms the attention and FFN outputs as well as the inputs.
     post_attn: Option<usize>,
     post_ffn: Option<usize>,
+    /// Learned additive biases on q/k/v. Qwen2 has them; most families
+    /// do not. They ride on a Prefetch with imm==2 because AttnQkv's
+    /// three tensor slots are already spent on norm1, q and k.
+    bias_q: Option<usize>,
+    bias_k: Option<usize>,
+    bias_v: Option<usize>,
 }
 
 pub struct Model {
@@ -87,6 +93,7 @@ impl Model {
         let mut pending: Vec<(usize, usize, usize)> = Vec::new(); // norm1, q, k
         let mut cur_v: usize = usize::MAX;
         let mut pend_ffn_norms: (Option<usize>, Option<usize>) = (None, None);
+        let mut pend_bias: (Option<usize>, Option<usize>, Option<usize>) = (None, None, None);
 
         let id = |raw: u32| -> Option<usize> {
             if raw == zeru_format::tape::INVALID_TENSOR {
@@ -124,7 +131,11 @@ impl Model {
                             down: usize::MAX,
                             post_attn: id(op.tensors[1]),
                             post_ffn: None,
+                            bias_q: pend_bias.0,
+                            bias_k: pend_bias.1,
+                            bias_v: pend_bias.2,
                         });
+                        pend_bias = (None, None, None);
                     }
                 }
                 OpKind::FfnDense => {
@@ -143,6 +154,9 @@ impl Model {
                         }
                         pend_ffn_norms = (None, None);
                     }
+                }
+                OpKind::Prefetch if op.imm == 2 => {
+                    pend_bias = (id(op.tensors[0]), id(op.tensors[1]), id(op.tensors[2]));
                 }
                 OpKind::Prefetch if op.imm == 3 => {
                     pend_ffn_norms = (id(op.tensors[0]), id(op.tensors[1]));
@@ -265,6 +279,7 @@ impl Model {
         let eps = s.rms_eps;
         let offset_one = h.flags & zeru_format::header::flags::NORM_OFFSET_ONE != 0;
         let gelu = h.flags & zeru_format::header::flags::GELU_ACTIVATION != 0;
+        let sandwich = h.flags & zeru_format::header::flags::SANDWICH_NORMS != 0;
         let pos = self.pos;
 
         // --- embedding -------------------------------------------
@@ -291,7 +306,15 @@ impl Model {
             // says whether to, since the value is derivable but the
             // decision is not.
             if h.flags & zeru_format::header::flags::SCALE_EMBEDDINGS != 0 {
-                let sc = (dm as f32).sqrt();
+                // Rounded to bf16 before use, as both GPU backends do:
+                // the reference implementation stores this constant at
+                // bf16 precision and the full-precision sqrt drifts.
+                let sc = {
+                    let v = (dm as f32).sqrt();
+                    let b = v.to_bits();
+                    let lsb = (b >> 16) & 1;
+                    f32::from_bits((b + 0x7fff + lsb) & 0xffff_0000)
+                };
                 for v in x.iter_mut() {
                     *v *= sc;
                 }
@@ -308,6 +331,21 @@ impl Model {
         let mut up = vec![0.0f32; ffn];
         let mut act = vec![0.0f32; ffn];
 
+        // ZERU_CPU_STAGE=<name> prints the first eight values of a
+        // layer-0 buffer and exits, matching ZERU_SERVE_STAGE on the
+        // Metal side so the two can be diffed stage by stage.
+        let stage = std::env::var("ZERU_CPU_STAGE").unwrap_or_default();
+        macro_rules! dump {
+            ($nm:literal, $buf:expr) => {
+                if stage == $nm {
+                    let n = $buf.len().min(8);
+                    eprintln!("  {:<10} {:?}", $nm, &$buf[..n]);
+                    std::process::exit(0);
+                }
+            };
+        }
+        dump!("embed", x);
+
         for li in 0..self.layers.len() {
             let l = &self.layers[li];
             let (norm1, q, k, v, o) = (l.norm1, l.q, l.k, l.v, l.o);
@@ -316,9 +354,30 @@ impl Model {
 
             rmsnorm(&x, self.vecf16(norm1), eps, offset_one, &mut xn);
 
+            if li == 0 {
+                dump!("norm1", xn);
+            }
             self.mat(q).matvec(&xn, group, &mut qb);
             self.mat(k).matvec(&xn, group, &mut kb);
             self.mat(v).matvec(&xn, group, &mut vb);
+            // Additive bias, where the family has one.
+            for (bid, buf) in [
+                (self.layers[li].bias_q, &mut qb),
+                (self.layers[li].bias_k, &mut kb),
+                (self.layers[li].bias_v, &mut vb),
+            ] {
+                if let Some(b) = bid {
+                    let bv = self.vecf16(b);
+                    for (i, v) in buf.iter_mut().enumerate() {
+                        *v += f16_to_f32(bv[i]);
+                    }
+                }
+            }
+            if li == 0 {
+                dump!("q", qb);
+                dump!("k", kb);
+                dump!("v", vb);
+            }
 
             for hh in 0..nh {
                 rope(&mut qb[hh * hd..(hh + 1) * hd], hd, pos, s.rope_theta);
@@ -327,6 +386,10 @@ impl Model {
                 rope(&mut kb[hh * hd..(hh + 1) * hd], hd, pos, s.rope_theta);
             }
 
+            if li == 0 {
+                dump!("rope_q", qb);
+                dump!("rope_k", kb);
+            }
             self.k_cache[li][pos * kvdim..(pos + 1) * kvdim].copy_from_slice(&kb);
             self.v_cache[li][pos * kvdim..(pos + 1) * kvdim].copy_from_slice(&vb);
 
@@ -376,18 +439,41 @@ impl Model {
                 }
             }
 
-            self.mat(o).matvec(&ao, group, &mut proj);
-            if let Some(pa) = post_attn {
-                let mut tmp = vec![0.0f32; dm];
-                rmsnorm(&proj, self.vecf16(pa), eps, offset_one, &mut tmp);
-                proj.copy_from_slice(&tmp);
+            if li == 0 {
+                dump!("attn", ao);
             }
-            for i in 0..dm {
-                x[i] += proj[i];
+            self.mat(o).matvec(&ao, group, &mut proj);
+            if sandwich {
+                // Gemma norms the attention OUTPUT and adds that to the
+                // residual, rather than norming the residual after. The
+                // weight is norm2, not post_attn -- post_attn and
+                // post_ffn carry the pre/post feedforward pair.
+                let mut tmp = vec![0.0f32; dm];
+                rmsnorm(&proj, self.vecf16(norm2), eps, offset_one, &mut tmp);
+                for i in 0..dm {
+                    x[i] += tmp[i];
+                }
+            } else {
+                if let Some(pa) = post_attn {
+                    let mut tmp = vec![0.0f32; dm];
+                    rmsnorm(&proj, self.vecf16(pa), eps, offset_one, &mut tmp);
+                    proj.copy_from_slice(&tmp);
+                }
+                for i in 0..dm {
+                    x[i] += proj[i];
+                }
             }
 
             // --- ffn ---------------------------------------------
-            rmsnorm(&x, self.vecf16(norm2), eps, offset_one, &mut xn);
+            // Under sandwich norms the pre-feedforward weight is the
+            // one carried in post_attn; otherwise norm2 is the FFN's
+            // input norm and was not used above.
+            let ffn_in_norm = if sandwich {
+                post_attn.unwrap_or(norm2)
+            } else {
+                norm2
+            };
+            rmsnorm(&x, self.vecf16(ffn_in_norm), eps, offset_one, &mut xn);
             self.mat(gt).matvec(&xn, group, &mut gate);
             self.mat(upi).matvec(&xn, group, &mut up);
             act_mul(&gate, &up, gelu, &mut act);
