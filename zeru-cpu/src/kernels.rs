@@ -639,6 +639,12 @@ pub fn q4_dot4<const NR: usize>(
     x: &[f32],
     group: usize,
 ) -> Option<[f32; NR]> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline here, and the caller's slices are
+        // the lengths q4_dot requires.
+        return Some(unsafe { q4_dot4_neon(rows, x, group) });
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
@@ -647,6 +653,78 @@ pub fn q4_dot4<const NR: usize>(
             return Some(unsafe { q4_dot4_avx2(rows, x, group) });
         }
     }
-    let _ = (rows, x, group);
-    None
+    #[allow(unreachable_code)]
+    {
+        let _ = (rows, x, group);
+        None
+    }
+}
+
+/// Four rows against one activation on NEON.
+///
+/// Same idea as the AVX2 version: the activation slice is loaded once
+/// and multiplied into every row's accumulator, so a matvec reads it
+/// once per four rows instead of once each.
+///
+/// NEON is 128-bit against AVX2's 256, so a word's eight nibbles need
+/// two vectors rather than one, and four rows means eight
+/// accumulators. That is still well inside the thirty-two v-registers
+/// aarch64 has -- where the same eight accumulators spilled AVX2's
+/// sixteen.
+///
+/// # Safety
+/// Each row's slices must be sized as the scalar path requires, and
+/// `x` must hold `words.len() * 8` floats.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn q4_dot4_neon<const NR: usize>(
+    rows: [(&[u32], &[u16], &[u16]); NR],
+    x: &[f32],
+    group: usize,
+) -> [f32; NR] {
+    use core::arch::aarch64::*;
+
+    let words_per_group = group / 8;
+    let n_groups = rows[0].1.len();
+    let mut out = [0.0f32; NR];
+
+    // SAFETY: NEON is baseline on aarch64, and every load below is
+    // inside the slices the caller guarantees.
+    unsafe {
+        for g in 0..n_groups {
+            let mut vnx_a = [vdupq_n_f32(0.0); NR];
+            let mut vnx_b = [vdupq_n_f32(0.0); NR];
+            let mut vsx = vdupq_n_f32(0.0);
+
+            for wi in 0..words_per_group {
+                let idx = g * words_per_group + wi;
+                let base = idx * 8;
+                // One activation load for all NR rows.
+                let xa = vld1q_f32(x.as_ptr().add(base));
+                let xb = vld1q_f32(x.as_ptr().add(base + 4));
+                vsx = vaddq_f32(vaddq_f32(vsx, xa), xb);
+
+                for r in 0..NR {
+                    let w = *rows[r].0.get_unchecked(idx);
+                    let vw = vdupq_n_u32(w);
+                    let mask = vdupq_n_u32(0xF);
+                    let sh_lo: [i32; 4] = [0, -4, -8, -12];
+                    let sh_hi: [i32; 4] = [-16, -20, -24, -28];
+                    let lo = vandq_u32(vshlq_u32(vw, vld1q_s32(sh_lo.as_ptr())), mask);
+                    let hi = vandq_u32(vshlq_u32(vw, vld1q_s32(sh_hi.as_ptr())), mask);
+                    vnx_a[r] = vfmaq_f32(vnx_a[r], vcvtq_f32_u32(lo), xa);
+                    vnx_b[r] = vfmaq_f32(vnx_b[r], vcvtq_f32_u32(hi), xb);
+                }
+            }
+
+            let sxs = vaddvq_f32(vsx);
+            for r in 0..NR {
+                let s = f16_to_f32(*rows[r].1.get_unchecked(g));
+                let b = f16_to_f32(*rows[r].2.get_unchecked(g));
+                let nxs = vaddvq_f32(vnx_a[r]) + vaddvq_f32(vnx_b[r]);
+                out[r] += s * nxs + b * sxs;
+            }
+        }
+    }
+    out
 }
