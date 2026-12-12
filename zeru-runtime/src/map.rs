@@ -119,6 +119,64 @@ impl Artifact {
         })
     }
 
+    /// The op tape, in execution order.
+    ///
+    /// Every backend needs this and the Metal one had its own copy,
+    /// which is how the CPU backend first walked the tape by hand and
+    /// got it wrong: a 24-layer model read as 169 layers because the
+    /// hand-rolled read_unaligned did not match the real stride.
+    /// One reader, shared, removes that class of bug.
+    pub fn ops(&self) -> &[zeru_format::tape::Op] {
+        let Some(bytes) = self.section(self.header.tape) else {
+            return &[];
+        };
+        // A TapeHeader precedes the ops -- n_ops and the decode entry
+        // point. Reading from byte 0 instead treats that header as an
+        // op and every subsequent one as misaligned, which is how a
+        // 24-layer model first read as 169 layers of a kind that does
+        // not exist.
+        let hdr_size = core::mem::size_of::<zeru_format::tape::TapeHeader>();
+        if bytes.len() < hdr_size {
+            return &[];
+        }
+        // SAFETY: the section is at least hdr_size bytes, checked above.
+        let th: zeru_format::tape::TapeHeader = unsafe {
+            core::ptr::read_unaligned(bytes.as_ptr() as *const zeru_format::tape::TapeHeader)
+        };
+        let avail = (bytes.len() - hdr_size) / core::mem::size_of::<zeru_format::tape::Op>();
+        let n = (th.n_ops as usize).min(avail);
+        // SAFETY: Op is repr(C) plain data, n entries fit in the
+        // section per the min above, and the mapping outlives the
+        // slice.
+        unsafe {
+            core::slice::from_raw_parts(
+                bytes.as_ptr().add(hdr_size) as *const zeru_format::tape::Op,
+                n,
+            )
+        }
+    }
+
+    /// The tensor table.
+    pub fn tensors(&self) -> &[zeru_format::tape::TensorDesc] {
+        let Some(bytes) = self.section(self.header.tensor_table) else {
+            return &[];
+        };
+        let n = bytes.len() / core::mem::size_of::<zeru_format::tape::TensorDesc>();
+        // SAFETY: as above.
+        unsafe {
+            core::slice::from_raw_parts(bytes.as_ptr() as *const zeru_format::tape::TensorDesc, n)
+        }
+    }
+
+    /// One tensor by id, or None when the id is INVALID_TENSOR or out
+    /// of range.
+    pub fn tensor(
+        &self,
+        id: zeru_format::tape::TensorId,
+    ) -> Option<&zeru_format::tape::TensorDesc> {
+        self.tensors().get(id as usize)
+    }
+
     pub fn header(&self) -> &Header {
         &self.header
     }

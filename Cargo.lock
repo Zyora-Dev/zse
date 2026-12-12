@@ -18,6 +18,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeru-cpu"
+version = "0.0.1"
+dependencies = [
+ "zeru-format",
+ "zeru-runtime",
+]
+
+[[package]]
 name = "zeru-format"
 version = "0.0.1"
 

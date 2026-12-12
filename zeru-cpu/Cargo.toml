@@ -1,0 +1,13 @@
+[package]
+name = "zeru-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zeru-format = { path = "../zeru-format" }
+zeru-runtime = { path = "../zeru-runtime" }
+
+[[bin]]
+name = "zeru-cpu-run"
+path = "src/bin/run.rs"

@@ -7,6 +7,7 @@ members = [
     "zeru-cachesim",
     "zeru-metal",
     "zeru-compile",
+    "zeru-cpu",
 ]
 
 # Inherited by every member with `edition.workspace = true`. Setting
