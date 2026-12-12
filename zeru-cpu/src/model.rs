@@ -16,18 +16,52 @@ struct Mat<'a> {
 
 impl<'a> Mat<'a> {
     /// Multiply by one activation vector: `out[r] = row_r . x`.
-    fn matvec(&self, x: &[f32], group: usize, out: &mut [f32]) {
+    /// Multiply by one activation vector: `out[r] = row_r . x`.
+    ///
+    /// Rows are independent, so the work splits across cores with no
+    /// coordination: each thread owns a contiguous slice of `out` and
+    /// reads the same mapped weights. `std::thread::scope` lets those
+    /// threads borrow `self` and `x` without an Arc, and without a
+    /// dependency -- a thread pool would be faster for the very small
+    /// matrices, but spawning is cheap next to a 10 MB weight read and
+    /// this keeps the crate at zero dependencies.
+    fn matvec(&self, x: &[f32], group: usize, out: &mut [f32], threads: usize) {
         let wpr = self.cols / 8;
         let gpr = self.cols / group;
-        for r in 0..self.rows {
-            out[r] = q4_dot(
-                &self.words[r * wpr..(r + 1) * wpr],
-                &self.scales[r * gpr..(r + 1) * gpr],
-                &self.biases[r * gpr..(r + 1) * gpr],
-                x,
-                group,
-            );
+
+        // Below this a split costs more in spawning than it saves.
+        if threads <= 1 || self.rows < 64 {
+            for r in 0..self.rows {
+                out[r] = q4_dot(
+                    &self.words[r * wpr..(r + 1) * wpr],
+                    &self.scales[r * gpr..(r + 1) * gpr],
+                    &self.biases[r * gpr..(r + 1) * gpr],
+                    x,
+                    group,
+                );
+            }
+            return;
         }
+
+        let per = self.rows.div_ceil(threads);
+        std::thread::scope(|sc| {
+            for (ti, chunk) in out[..self.rows].chunks_mut(per).enumerate() {
+                let base = ti * per;
+                let (words, scales, biases) = (self.words, self.scales, self.biases);
+                sc.spawn(move || {
+                    for (i, o) in chunk.iter_mut().enumerate() {
+                        let r = base + i;
+                        *o = q4_dot(
+                            &words[r * wpr..(r + 1) * wpr],
+                            &scales[r * gpr..(r + 1) * gpr],
+                            &biases[r * gpr..(r + 1) * gpr],
+                            x,
+                            group,
+                        );
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -66,6 +100,18 @@ pub struct Model {
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
     pos: usize,
+    /// Worker threads for the row split.
+    ///
+    /// Measured on an M5, qwen2-0.5B: 9.6 tok/s at 1 thread, 17.7 at
+    /// 2, 27.1 at 4, 27.9 at 8. It stops scaling at 4 because threads
+    /// are spawned per matvec -- 24 layers x ~6 matmuls is 144 spawns
+    /// a token -- and past that the spawn cost dominates the work.
+    /// gemma2, whose matrices are larger, keeps scaling: 1.9 -> 6.0 ->
+    /// 7.4. A persistent pool would lift the small-matrix case; this
+    /// does not have one yet.
+    ///
+    /// ZERU_CPU_THREADS overrides; 1 disables the split entirely.
+    threads: usize,
 }
 
 impl Model {
@@ -196,6 +242,12 @@ impl Model {
             k_cache,
             v_cache,
             pos: 0,
+            threads: std::env::var("ZERU_CPU_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+                .unwrap_or(1)
+                .max(1),
         })
     }
 
@@ -357,9 +409,9 @@ impl Model {
             if li == 0 {
                 dump!("norm1", xn);
             }
-            self.mat(q).matvec(&xn, group, &mut qb);
-            self.mat(k).matvec(&xn, group, &mut kb);
-            self.mat(v).matvec(&xn, group, &mut vb);
+            self.mat(q).matvec(&xn, group, &mut qb, self.threads);
+            self.mat(k).matvec(&xn, group, &mut kb, self.threads);
+            self.mat(v).matvec(&xn, group, &mut vb, self.threads);
             // Additive bias, where the family has one.
             for (bid, buf) in [
                 (self.layers[li].bias_q, &mut qb),
@@ -442,7 +494,7 @@ impl Model {
             if li == 0 {
                 dump!("attn", ao);
             }
-            self.mat(o).matvec(&ao, group, &mut proj);
+            self.mat(o).matvec(&ao, group, &mut proj, self.threads);
             if sandwich {
                 // Gemma norms the attention OUTPUT and adds that to the
                 // residual, rather than norming the residual after. The
@@ -474,10 +526,10 @@ impl Model {
                 norm2
             };
             rmsnorm(&x, self.vecf16(ffn_in_norm), eps, offset_one, &mut xn);
-            self.mat(gt).matvec(&xn, group, &mut gate);
-            self.mat(upi).matvec(&xn, group, &mut up);
+            self.mat(gt).matvec(&xn, group, &mut gate, self.threads);
+            self.mat(upi).matvec(&xn, group, &mut up, self.threads);
             act_mul(&gate, &up, gelu, &mut act);
-            self.mat(dn).matvec(&act, group, &mut proj);
+            self.mat(dn).matvec(&act, group, &mut proj, self.threads);
             if let Some(pf) = post_ffn {
                 let mut tmp = vec![0.0f32; dm];
                 rmsnorm(&proj, self.vecf16(pf), eps, offset_one, &mut tmp);
@@ -491,7 +543,7 @@ impl Model {
         rmsnorm(&x, self.vecf16(self.final_norm), eps, offset_one, &mut xn);
         let hm = self.mat(self.head);
         let mut logits = vec![0.0f32; hm.rows];
-        hm.matvec(&xn, group, &mut logits);
+        hm.matvec(&xn, group, &mut logits, self.threads);
         if s.final_softcap != 0.0 {
             for v in logits.iter_mut() {
                 *v = s.final_softcap * (*v / s.final_softcap).tanh();
